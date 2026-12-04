@@ -1365,12 +1365,45 @@ $narrow = Get-VerticalItemLayout -Left 0 -Top 0 -Width 30 -LineHeight 15 -Paddin
 Assert-Equal "$($narrow.Status.Width),$($narrow.Name.Width),$($narrow.Folder.Width)" '0,22,22' '経過より狭くても、状態の幅はマイナスにしない'
 $tiny = Get-VerticalItemLayout -Left 0 -Top 0 -Width 5 -LineHeight 15 -Padding 4 -ElapsedWidth 0 -Gap 8
 Assert-Equal "$($tiny.Status.Width),$($tiny.Elapsed.Width),$($tiny.Name.Width),$($tiny.Folder.Width)" '0,0,0,0' '余白より狭ければ、どれも 0'
+# 中の段の右端の、Claude Code か Codex かの印（D-175、D-179 の 1）
+$agentLayout = Get-VerticalItemLayout -Left 0 -Top 53 -Width 251 -LineHeight 15 -Padding 4 -ElapsedWidth 40 -Gap 8 -AgentWidth 43
+Assert-Equal (Format-Box $agentLayout.Name) '4,72,192,15' '印があれば、中の段のセッション名は、印の幅と間の分だけ狭める（重ならない）'
+Assert-Equal (Format-Box $agentLayout.Agent) '4,72,243,15' '印は、中の段の幅いっぱいの場所に、右寄せで描く'
+Assert-Equal "$(Format-Box $agentLayout.Status)|$(Format-Box $agentLayout.Elapsed)|$(Format-Box $agentLayout.Folder)" '4,57,195,15|4,57,243,15|4,87,243,15' '印があっても、上の段と下の段は変わらない'
+Assert-Equal (Format-Box $layout.Name) '4,72,243,15' '印がなければ（-AgentWidth を渡さなければ）、セッション名は幅いっぱいのまま'
+Assert-Equal (Get-VerticalItemLayout -Left 0 -Top 0 -Width 30 -LineHeight 15 -Padding 4 -ElapsedWidth 0 -Gap 8 -AgentWidth 43).Name.Width 0 '印より狭くても、セッション名の幅はマイナスにしない'
+
+Write-Host '== andon.ps1: Claude Code か Codex かの印（Get-AgentLabel / Get-HorizontalName）'
+$labels = @(
+    [pscustomobject]@{ Kind = 'interactive'; Agent = '' }
+    [pscustomobject]@{ Kind = 'background'; Agent = '' }
+    [pscustomobject]@{ Kind = 'codex'; Agent = '' }
+    [pscustomobject]@{ Kind = 'orca'; Agent = 'codex' }
+    [pscustomobject]@{ Kind = 'orca'; Agent = 'claude' }
+    [pscustomobject]@{ Kind = ''; Agent = '' }
+) | ForEach-Object { Get-AgentLabel $_ }
+Assert-Equal ($labels -join '|') 'Claude|Claude|Codex|Codex|Claude|Claude' '印は、Codex（hook の記録、Orca のリモートの codex）なら Codex、それ以外は Claude'
+Assert-Equal (Get-HorizontalName -Name 'api-refactor' -Label 'Claude') 'Claude · api-refactor' '横の一覧の「セッション」は、印を名前の前に付ける（D-179 の 2）'
+Assert-Equal (Get-HorizontalName -Name 'proj-a : main (2)' -Label 'Codex') 'Codex · proj-a : main (2)' 'Orca のリモートの名前にも、前に付ける'
+Assert-Equal (Get-HorizontalName -Name '' -Label 'Codex') 'Codex' '名前がなければ、印だけ（Codex のセッションには名前がない）'
+Assert-Equal (Get-HorizontalName -Name '  ' -Label 'Claude') 'Claude' '空白だけの名前も、ないものとして扱う'
+$labelEntry = [pscustomobject]@{ Key = 'codex:n'; Kind = 'codex'; Agent = ''; Status = 'waiting'; Unread = $true; Name = ''; Cwd = 'C:\work\proj'; WaitingFor = 'permission prompt'; AlertAt = $t0 }
+Assert-Equal (Get-AlertNotice -Entries @($labelEntry) -Now $t0).Text '許可待ち: proj' '通知の本文には、印を付けない（題で分かる。D-177）'
 
 # 縦の一覧は GUI の部分（ドットソースの境界より後ろ）で作るので、つなぎ方を本文で確かめる
 Assert-True ($andonText -match '\$lvV\.Activation = ''OneClick''') '縦の一覧も、1 回のクリックで開く（Activation = OneClick）'
 Assert-True ($andonText -match '\$lvV\.Add_ItemActivate\(') '縦の一覧も、行のクリックでセッションを開く（ItemActivate）'
 Assert-True ($andonText -match '\$lvV\.ContextMenuStrip = \$menu') '縦の一覧も、右クリックのメニューを出す'
 Assert-True ($andonText -match 'if \(\$script:Vertical\) \{ \$name = Get-VerticalName ') '縦の一覧の中の段は、Get-VerticalName で作る（名前がなければフォルダの名前）'
+Assert-True ($andonText -match '\$label = Get-AgentLabel \$e\s+if \(\$script:Vertical\) \{ \$name = Get-VerticalName -Name \$e\.Name -Cwd \$e\.Cwd \}\s+else \{ \$name = Get-HorizontalName -Name \$e\.Name -Label \$label \}') '横の一覧の「セッション」は、Get-HorizontalName で印を名前の前に付ける'
+Assert-True ($andonText -match 'if \(\$script:Vertical\) \{ \[void\]\$item\.SubItems\.Add\(\$label\) \}') '縦の一覧は、印を 5 つ目の SubItem に入れる（横の一覧には足さない）'
+$verticalItemAst = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-VerticalItem' }, $true)
+$verticalItemText = ''
+if ($verticalItemAst) { $verticalItemText = $verticalItemAst.Extent.Text }
+Assert-True ($verticalItemText -match '\$agent = \$item\.SubItems\[4\]\.Text') '縦の一覧の行は、5 つ目の SubItem から印を読む'
+Assert-True ($verticalItemText -match 'MeasureText\(\$g, \$agent, \$lvV\.Font, ') '印の幅は、セッション名と同じ字（太字にしない）で測る'
+Assert-True ($verticalItemText -match '-AgentWidth \$agentWidth') '印の幅を Get-VerticalItemLayout に渡し、セッション名を狭める'
+Assert-True ($verticalItemText -match 'DrawText\(\$g, \$agent, \$lvV\.Font, \(& \$toRect \$layout\.Agent\), \$fore,\s+\(\$flags -bor \[System\.Windows\.Forms\.TextFormatFlags\]::Right\)\)') '印は、中の段の右端に、行のほかの字と同じ色で右寄せで描く'
 Assert-True ($andonText -match '\$lvV\.BeginInvoke\(\[Action\] \{ Update-VerticalColumn \}\)') '縦の一覧の列は、一覧が大きさを変え終えてから合わせる（途中で変えると、横のスクロールバーが残る）'
 Assert-True ($andonText -match '\$lvV\.GetType\(\)\.GetProperty\(''DoubleBuffered''') '縦の一覧は二重バッファで描く（マウスを乗せた行を描き直すときに、ちらつかない）'
 Assert-True ($andonText -match '(?s)\$form\.Add_Layout\(\{.{0,600}?\$lvV\.Columns\[0\]\.Width = \$target') 'ウィンドウの幅を縮めるときは、一覧が縮む前に列を縮める（横のスクロールバーが一瞬出ない）'
@@ -2569,6 +2602,7 @@ $alert = Update-CodexState -Sessions @((New-CodexSession 'a' 'idle' 1), (New-Cod
 Assert-Equal $alert $false '初めて見た待機と実行中では知らせない'
 Assert-Equal "$(Get-StatusLabel $script:State['codex:a'])|$(Get-StatusLabel $script:State['codex:b'])" '待機|実行中' 'Codex のセッションの待機と実行中'
 Assert-Equal "$($script:State['codex:a'].Kind)|$($script:State['codex:a'].Sdk)" 'codex|False' 'Codex のセッションの Kind は codex。デーモンのセッションは隠さない'
+Assert-Equal "$(Get-AgentLabel $script:State['codex:a'])|$(Get-AgentLabel $script:State['1'])" 'Codex|Claude' 'hook の記録から作ったセッションの印は Codex、claude agents --json のセッションは Claude'
 Assert-Equal (Find-SessionWindow -Entry $script:State['codex:a'] -Processes @() -Windows @() -AppWindows @()) $null '共有のデーモンの Codex のセッションはウィンドウを探さない'
 $null = Update-CodexState -Sessions @((New-CodexSession 'a' 'idle' 1), (New-CodexSession 'b' 'busy' 1), (New-CodexSession 't' 'busy' 1 -Kind 'terminal' -HostPid 84)) -Now $t0
 Assert-Equal "$($script:State['codex:t'].HostPid)|$($script:State['codex:t'].HostStart)|$($script:State['codex:t'].HostKind)" '84|1|terminal' 'Codex のセッションに、Codex のプロセスと種類を覚える（ターミナルの中ならウィンドウを探す）'
@@ -2741,6 +2775,7 @@ $alert = Update-OrcaRemoteState -Sessions @((New-RemoteSession 'a:1' 'idle' 11 -
 Assert-Equal "$alert|$(Get-StatusLabel $script:State[$ka1])|$(Get-StatusLabel $script:State[$ka2])|$($script:State.ContainsKey($ka3))" 'True|待機|完了|False' '実行中を見ないまま次の完了になったら（時刻が変わった）、知らせる。既読にした完了は、変わらなければ既読のまま。一覧にないものは消す'
 Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t2).Title 'Codex が完了しました' 'リモートの Codex の通知の題'
 Assert-Equal "$(Get-SessionAgent $script:State[$ka2])|$(Get-SessionAgent $script:State[$ka1])" 'codex|claude' 'リモートのセッションのエージェントの種類'
+Assert-Equal "$(Get-AgentLabel $script:State[$ka2])|$(Get-AgentLabel $script:State[$ka1])" 'Codex|Claude' 'リモートのセッションの印は、Orca が返すエージェントの種類（agentType）で決める'
 $t3 = $t0.AddSeconds(80)
 $alert = Update-OrcaRemoteState -Sessions @((New-RemoteSession 'a:1' 'busy' 40), (New-RemoteSession 'a:2' 'idle' 26)) -EnvId $envA -EnvName 'Work Laptop' -Now $t3
 Assert-Equal "$alert|$(Get-StatusLabel $script:State[$ka1])|$(Get-StatusLabel $script:State[$ka2])" 'False|実行中|完了' '完了でない待機（中断など）に時刻だけ変わっても、知らせず、未確認の完了はそのまま'
