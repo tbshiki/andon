@@ -24,7 +24,8 @@
       busy（実行中）の行は薄い緑にする。shell は、確認したあとは、実行中より白っぽい緑で「シェル実行中」と出す（並びは実行中と同じ）。
     - shell のセッションで、裏のシェルの全部の下に TCP で待ち受けるプロセス（dev サーバー）があれば、確認したあとは「待機（サーバー）」として
       待機と同じに出す。トレイのメニューの「dev サーバーは待機として出す」で切り替え（既定はオン。HKCU に覚える）、行の右クリックの
-      「待機として出す」で、そのセッションだけ逆にする（セッションが終わるまで覚える。dev サーバーでなければ「待機（シェル）」）。
+      「待機として出す」で、そのセッションだけ逆にする（そのセッションが終わるか、andon を終了するまで覚える。dev サーバーでなければ
+      「待機（シェル）」）。
       見分けに使うプロセスの一覧と、待ち受けるポートの持ち主は、shell のセッションがあるときだけ、Windows の API で読む。
     - VS Code の拡張機能のパネルなど、SDK から動かしているセッションは、待機中（確認済み）なら出さない。
       拡張機能は、パネルを閉じても claude を終了させず、待機中のまま残すため。
@@ -38,7 +39,10 @@
       覚えた位置が画面の外なら、一番近い画面に収める。読めなければ既定（主画面の右下）。
     - トレイのメニューの「テーマ」で、ライト・ダーク・Windows に合わせる（既定）を選ぶ。選んだものも同じ場所に覚える。
       Windows に合わせるときは、Windows のアプリ モードが変わったら、すぐに塗り直す。ライトは、これまでと同じ見た目。
-    - トレイのメニューの「縦表示」で、1 件を 3 段（上の段に状態と経過、中の段にセッション名、下の段にフォルダ）で出す一覧に切り替える。
+    - 一覧には、セッションが Claude Code か Codex かの印（「Claude」「Codex」）を付ける。横の一覧は「セッション」の列の名前の前に
+      （「Claude · 名前」。名前がなければ印だけ）、縦表示は中の段の右端に出す。Orca のリモートのセッションは、Orca が返すエージェントの
+      種類で決める。通知は変えない（題で分かる）。
+    - トレイのメニューの「縦表示」で、1 件を 3 段（上の段に状態と経過、中の段にセッション名と印、下の段にフォルダ）で出す一覧に切り替える。
       縦に細長いウィンドウ向け。フォルダが入りきらなければ、途中を「…」で省略して最後のフォルダ名を残す。選んだものも同じ場所に覚える。
       切り替えても、ウィンドウの位置と大きさは変えない。
     - 新しい待ちや完了が出たとき、このウィンドウが前面になければ Windows の通知を出す。
@@ -106,7 +110,7 @@ param(
 )
 
 # 版（MAJOR.MINOR.PATCH）。Release の tag（v<版>）と同じにする。install.ps1 はこの行から版を読む
-$script:AndonVersion = '0.3.4'
+$script:AndonVersion = '0.3.5'
 # 新しい版を確かめる GitHub のリポジトリ
 $script:AndonRepository = 'tbshiki/andon'
 
@@ -1186,10 +1190,26 @@ function Get-SessionModes {
 }
 
 function Get-SessionAgent {
-    <# Orca がターミナルに付けるエージェントの種類（orca terminal list --json の agentIdentity）のうち、このセッションのもの #>
+    <# Orca がターミナルに付けるエージェントの種類（orca terminal list --json の agentIdentity）のうち、このセッションのもの。
+       一覧の印（Get-AgentLabel）も、これで決める #>
     param($Entry)
     if ($Entry.Kind -eq 'codex' -or $Entry.Agent -eq 'codex') { return 'codex' }
     return 'claude'
+}
+
+function Get-AgentLabel {
+    <# 一覧に付ける、セッションが Claude Code か Codex かの印（D-175、D-176）。Codex なら Codex、それ以外は Claude #>
+    param($Entry)
+    if ((Get-SessionAgent $Entry) -eq 'codex') { return 'Codex' }
+    return 'Claude'
+}
+
+function Get-HorizontalName {
+    <# 横の一覧の「セッション」の列の文。印（Get-AgentLabel）を名前の前に付ける（「Claude · 名前」。D-179 の 2）。
+       名前がなければ（空白だけも）、印だけ #>
+    param([string]$Name, [string]$Label)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $Label }
+    return '{0} · {1}' -f $Label, $Name
 }
 
 function ConvertFrom-OrcaTerminalList {
@@ -1785,7 +1805,7 @@ function Get-WindowPlacement {
 
 # ---------------------------------------------------------------------------
 # 縦表示（トレイのメニューの「縦表示」。D-35、D-74〜D-79）。1 件を 3 段で出す。上の段に状態（左）と経過（右端）、
-# 中の段にセッション名、下の段にフォルダ。設定の Vertical に 1（縦）か 0（横）を書く。行は GUI の部分で描く（Show-VerticalItem）
+# 中の段にセッション名（左）と Claude Code か Codex かの印（右端。D-175）、下の段にフォルダ。設定の Vertical に 1（縦）か 0（横）を書く。行は GUI の部分で描く（Show-VerticalItem）
 # ---------------------------------------------------------------------------
 
 function Get-VerticalName {
@@ -1810,17 +1830,22 @@ function Get-VerticalRowHeight {
 function Get-VerticalItemLayout {
     <# 縦表示の 1 件の中で、字を置く場所（Left、Top、Width、Height）。$Left、$Top、$Width は、行の場所と幅。
        上の段は、状態を左に、経過を右端に置く（経過は、上の段の幅いっぱいの場所に右寄せで描く）。状態は、経過の幅（$ElapsedWidth）と
-       間（$Gap）の分だけ狭めて、重ならないようにする。中の段はセッション名、下の段はフォルダ。幅が足りなければ 0 で止める #>
-    param([int]$Left, [int]$Top, [int]$Width, [int]$LineHeight, [int]$Padding, [int]$ElapsedWidth, [int]$Gap)
+       間（$Gap）の分だけ狭めて、重ならないようにする。中の段は、セッション名を左に、Claude Code か Codex かの印を右端に置く
+       （印は、中の段の幅いっぱいの場所に右寄せで描く。D-175、D-179 の 1）。セッション名は、印の幅（$AgentWidth）と間の分だけ狭める。
+       下の段はフォルダ。幅が足りなければ 0 で止める #>
+    param([int]$Left, [int]$Top, [int]$Width, [int]$LineHeight, [int]$Padding, [int]$ElapsedWidth, [int]$Gap, [int]$AgentWidth = 0)
     $x = $Left + $Padding
     $w = [Math]::Max(0, $Width - 2 * $Padding)
     $y = $Top + $Padding
     $statusWidth = $w
     if ($ElapsedWidth -gt 0) { $statusWidth = [Math]::Max(0, $w - $ElapsedWidth - $Gap) }
+    $nameWidth = $w
+    if ($AgentWidth -gt 0) { $nameWidth = [Math]::Max(0, $w - $AgentWidth - $Gap) }
     return [pscustomobject]@{
         Status  = [pscustomobject]@{ Left = $x; Top = $y; Width = $statusWidth; Height = $LineHeight }
         Elapsed = [pscustomobject]@{ Left = $x; Top = $y; Width = $w; Height = $LineHeight }
-        Name    = [pscustomobject]@{ Left = $x; Top = $y + $LineHeight; Width = $w; Height = $LineHeight }
+        Name    = [pscustomobject]@{ Left = $x; Top = $y + $LineHeight; Width = $nameWidth; Height = $LineHeight }
+        Agent   = [pscustomobject]@{ Left = $x; Top = $y + $LineHeight; Width = $w; Height = $LineHeight }
         Folder  = [pscustomobject]@{ Left = $x; Top = $y + 2 * $LineHeight; Width = $w; Height = $LineHeight }
     }
 }
@@ -3292,7 +3317,7 @@ $lv.Add_DrawSubItem({ param($source, $e) $e.DrawDefault = $true })
 
 function Show-VerticalItem {
     <# 縦表示の 1 件を 3 段で描く（D-78、D-79）。上の段に状態と経過（待ちと完了は太字）。中の段にセッション名（入りきらなければ末尾を
-       「…」で省略）、下の段にフォルダ（入りきらなければ途中を「…」で省略して最後のフォルダ名を残す。D-75）。中と下の段は太字にしない。
+       「…」で省略）と、右端に Claude Code か Codex かの印（D-175）、下の段にフォルダ（入りきらなければ途中を「…」で省略して最後のフォルダ名を残す。D-75）。中と下の段は太字にしない。
        行の下に区切りの線を引く。選んだ行は、一覧にフォーカスがあるときだけ Windows の強調色にする（横の一覧と同じ。
        開いたあとは選択を外すので、強調色は残らない。Clear-ListSelection）。
        マウスを乗せた行は、色の組の Hover にする（D-77） #>
@@ -3324,15 +3349,23 @@ function Show-VerticalItem {
         $elapsed = ''
         $name = ''
         $folder = ''
+        $agent = ''
         if ($item.SubItems.Count -gt 1) { $elapsed = $item.SubItems[1].Text }
         if ($item.SubItems.Count -gt 2) { $name = $item.SubItems[2].Text }
         if ($item.SubItems.Count -gt 3) { $folder = $item.SubItems[3].Text }
+        if ($item.SubItems.Count -gt 4) { $agent = $item.SubItems[4].Text }
+        $unbounded = New-Object System.Drawing.Size([int]::MaxValue, [int]::MaxValue)
         $elapsedWidth = 0
         if ($elapsed) {
-            $elapsedWidth = [System.Windows.Forms.TextRenderer]::MeasureText($g, $elapsed, $item.Font, (New-Object System.Drawing.Size([int]::MaxValue, [int]::MaxValue)), $flags).Width
+            $elapsedWidth = [System.Windows.Forms.TextRenderer]::MeasureText($g, $elapsed, $item.Font, $unbounded, $flags).Width
+        }
+        # 中の段の右端の印（Claude か Codex。D-175、D-179 の 1）。セッション名と同じ字（太字にしない）で描く
+        $agentWidth = 0
+        if ($agent) {
+            $agentWidth = [System.Windows.Forms.TextRenderer]::MeasureText($g, $agent, $lvV.Font, $unbounded, $flags).Width
         }
         $layout = Get-VerticalItemLayout -Left $rect.Left -Top $rect.Top -Width $rect.Width -LineHeight $script:VerticalLine `
-            -Padding $script:VerticalPadding -ElapsedWidth $elapsedWidth -Gap $script:VerticalGap
+            -Padding $script:VerticalPadding -ElapsedWidth $elapsedWidth -Gap $script:VerticalGap -AgentWidth $agentWidth
         $toRect = { param($r) New-Object System.Drawing.Rectangle($r.Left, $r.Top, $r.Width, $r.Height) }
         [System.Windows.Forms.TextRenderer]::DrawText($g, $item.Text, $item.Font, (& $toRect $layout.Status), $fore,
             ($flags -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
@@ -3343,6 +3376,10 @@ function Show-VerticalItem {
         if ($name) {
             [System.Windows.Forms.TextRenderer]::DrawText($g, $name, $lvV.Font, (& $toRect $layout.Name), $fore,
                 ($flags -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
+        }
+        if ($agent) {
+            [System.Windows.Forms.TextRenderer]::DrawText($g, $agent, $lvV.Font, (& $toRect $layout.Agent), $fore,
+                ($flags -bor [System.Windows.Forms.TextFormatFlags]::Right))
         }
         if ($folder) {
             [System.Windows.Forms.TextRenderer]::DrawText($g, $folder, $lvV.Font, (& $toRect $layout.Folder), $fore,
@@ -3436,11 +3473,14 @@ function Update-ListView {
         if ($e.Since) { $elapsed = Format-Elapsed ($now - $e.Since) }
         $item = New-Object System.Windows.Forms.ListViewItem((Get-StatusLabel $e))
         [void]$item.SubItems.Add($elapsed)
-        # 縦の中の段は、名前がなければフォルダの名前にする（Show-VerticalItem が描く）
-        $name = $e.Name
+        # 縦の中の段は、名前がなければフォルダの名前にする（Show-VerticalItem が描く）。
+        # Claude Code か Codex かの印は、横では名前の前に付け、縦では中の段の右端に描く（5 つ目の SubItem。D-175、D-179）
+        $label = Get-AgentLabel $e
         if ($script:Vertical) { $name = Get-VerticalName -Name $e.Name -Cwd $e.Cwd }
+        else { $name = Get-HorizontalName -Name $e.Name -Label $label }
         [void]$item.SubItems.Add($name)
         [void]$item.SubItems.Add((Get-EntryFolder $e))
+        if ($script:Vertical) { [void]$item.SubItems.Add($label) }
         $item.Tag = $e.Key
         # 行の色はテーマの色の組（Get-ThemePalette）から。実行中は見てほしい行ではないので、太字にしない
         $style = Get-RowStyle -Palette $script:Palette -Entry $e
