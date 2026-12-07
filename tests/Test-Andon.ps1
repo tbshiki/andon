@@ -148,6 +148,46 @@ $noStart = New-Session 8 'idle'
 $null = Update-SessionState -Sessions @($noStart) -Now $t0.AddSeconds(20)
 Assert-Equal $script:State['8'].Unread $true 'startedAt がなければ PID だけで見分ける（busy から idle で完了）'
 
+# ---------------------------------------------------------------------------
+Write-Host '== Get-SessionName / Get-CwdLeaf（Claude Code が自動で付けた claude-xx の名前）'
+Assert-Equal (Get-SessionName -Name 'claude-a1' -Cwd 'C:\work\日本語のフォルダ') '日本語のフォルダ' 'claude- と 16 進の 2 文字だけの名前は、作業フォルダの名前にする'
+Assert-Equal (Get-SessionName -Name 'claude-02' -Cwd 'C:\work\日本語のフォルダ\') '日本語のフォルダ' 'cwd の末尾の区切りは無視する'
+Assert-Equal (Get-SessionName -Name 'claude-a1' -Cwd '\\server\share\日本語') '日本語' '共有フォルダの中でも、最後のフォルダの名前'
+Assert-Equal (Get-SessionName -Name 'claude-a1' -Cwd 'C:\') 'claude-a1' 'ドライブの直下で、フォルダの名前が取れなければ name のまま'
+Assert-Equal (Get-SessionName -Name 'claude-a1' -Cwd '') 'claude-a1' 'cwd がなければ name のまま'
+Assert-Equal (Get-SessionName -Name 'claude-review' -Cwd 'C:\work\日本語のフォルダ') 'claude-review' 'claude- で始まるだけの名前（利用者が付けたもの）は変えない'
+Assert-Equal (Get-SessionName -Name 'claude-a1c' -Cwd 'C:\work\日本語のフォルダ') 'claude-a1c' '16 進が 3 文字なら変えない'
+Assert-Equal (Get-SessionName -Name 'claude-5' -Cwd 'C:\work\日本語のフォルダ') 'claude-5' '16 進が 1 文字なら変えない'
+Assert-Equal (Get-SessionName -Name 'claude-5g' -Cwd 'C:\work\日本語のフォルダ') 'claude-5g' '16 進でない文字なら変えない'
+Assert-Equal (Get-SessionName -Name 'Claude-A1' -Cwd 'C:\work\日本語のフォルダ') 'Claude-A1' '大文字は変えない（Claude Code が付ける名前は小文字）'
+Assert-Equal (Get-SessionName -Name "claude-a1`n" -Cwd 'C:\work\日本語のフォルダ') "claude-a1`n" '末尾に改行があれば変えない'
+Assert-Equal (Get-SessionName -Name 'x claude-a1' -Cwd 'C:\work\日本語のフォルダ') 'x claude-a1' '途中に claude-xx があるだけなら変えない'
+Assert-Equal (Get-SessionName -Name 'backend-29' -Cwd 'C:\work\backend') 'backend-29' 'フォルダの名前から付いた名前は変えない'
+Assert-Equal (Get-SessionName -Name '' -Cwd 'C:\work\backend') '' '名前がなければ空のまま（縦表示と通知が、フォルダの名前にする）'
+Assert-Equal (Get-CwdLeaf 'C:\work\backend') 'backend' 'Get-CwdLeaf: 最後のフォルダの名前'
+Assert-Equal (Get-CwdLeaf 'C:\work\backend/') 'backend' 'Get-CwdLeaf: 末尾の / も無視する'
+Assert-Equal (Get-CwdLeaf 'C:\') '' 'Get-CwdLeaf: ドライブの直下は空'
+Assert-Equal (Get-CwdLeaf '') '' 'Get-CwdLeaf: cwd がなければ空'
+
+# Update-SessionState を通すと、一覧（横・縦）と通知の名前が、フォルダの名前になる
+$script:State = @{}
+$autoNamed = New-Session 21 'busy'; $autoNamed.name = 'claude-a1'; $autoNamed.cwd = 'C:\work\日本語のフォルダ'
+$userNamed = New-Session 22 'busy'; $userNamed.name = 'claude-review'; $userNamed.cwd = 'C:\work\日本語のフォルダ'
+$null = Update-SessionState -Sessions @($autoNamed, $userNamed) -Now $t0
+Assert-Equal $script:State['21'].Name '日本語のフォルダ' 'Update-SessionState: 自動で付いた claude-xx の名前は、フォルダの名前にする'
+Assert-Equal $script:State['21'].Cwd 'C:\work\日本語のフォルダ' 'Update-SessionState: cwd はそのまま'
+Assert-Equal $script:State['22'].Name 'claude-review' 'Update-SessionState: 利用者が付けた名前は変えない'
+$autoNamed.status = 'idle'
+$null = Update-SessionState -Sessions @($autoNamed, $userNamed) -Now $t0.AddSeconds(5)
+$autoNotice = Get-AlertNotice -Entries @($script:State['21']) -Now $t0.AddSeconds(5)
+Assert-Equal $autoNotice.Text '完了: 日本語のフォルダ' '通知の本文も、フォルダの名前'
+Assert-Equal (Get-HorizontalName -Name $script:State['21'].Name -Label (Get-AgentLabel $script:State['21'])) 'Claude · 日本語のフォルダ' '横の一覧は「Claude · フォルダの名前」'
+Assert-Equal (Get-VerticalName -Name $script:State['21'].Name -Cwd $script:State['21'].Cwd) '日本語のフォルダ' '縦表示の中の段も、フォルダの名前'
+$autoNamed.cwd = 'C:\work\別の日本語'
+$null = Update-SessionState -Sessions @($autoNamed, $userNamed) -Now $t0.AddSeconds(10)
+Assert-Equal $script:State['21'].Name '別の日本語' 'Update-SessionState: 取り込むたびに、今の cwd で決め直す'
+$script:State = @{}
+
 Assert-Equal (Get-Rank ([pscustomobject]@{ Status = 'waiting'; Unread = $false })) 0 '並び順: 待ちが先頭'
 Assert-Equal (Get-Rank ([pscustomobject]@{ Status = 'idle'; Unread = $true })) 1 '並び順: 完了が次'
 Assert-Equal (Get-Rank ([pscustomobject]@{ Status = 'busy'; Unread = $false })) 2 '並び順: 実行中'
