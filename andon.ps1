@@ -47,6 +47,8 @@
     - トレイのメニューの「縦表示」で、1 件を 3 段（上の段に状態と経過、中の段にセッション名と印、下の段にフォルダ）で出す一覧に切り替える。
       縦に細長いウィンドウ向け。フォルダが入りきらなければ、途中を「…」で省略して最後のフォルダ名を残す。選んだものも同じ場所に覚える。
       切り替えても、ウィンドウの位置と大きさは変えない。
+    - 縦表示の行にマウスを乗せて止めると、その行の中身（状態と経過、印とセッション名、フォルダ）を、省略せずに小さな窓で出す。
+      マウスを行から外すか、クリックすると消す。乗せたままでも、10 秒で消す。窓は、出しても前面のウィンドウを変えず、マウスを受けない。
     - 新しい待ちや完了が出たとき、このウィンドウが前面になければ Windows の通知を出す。
       セッションは 2 つのグループに分け、トレイのメニューの「ターミナルのセッション」と「Orca のセッション」で、それぞれ
       「表示して通知する」「表示するだけ（通知しない）」「表示しない」を選ぶ。選んだものも同じ場所に覚える。
@@ -1697,7 +1699,8 @@ function Resolve-AndonTheme {
 
 function Get-ThemePalette {
     <# 色の組。Rows は、並び順（Get-Rank）ごとの行の背景（Back）、字（Fore）、太字（Bold）と、縦表示でマウスを乗せたときの背景（Hover。
-       ライトは少し暗く、ダークは少し明るく。D-77）。RowLine は、縦表示の行の区切りの線。$null の色は既定のまま #>
+       ライトは少し暗く、ダークは少し明るく。D-77）。RowLine は、縦表示の行の区切りの線。Tip、TipText、TipBorder は、マウスを乗せた行の
+       中身を出す小さな窓の地、字、枠（どちらのテーマでも色を持つ）。$null の色は既定のまま #>
     param([string]$Theme)
     if ($Theme -eq 'Dark') {
         return [pscustomobject]@{
@@ -1707,6 +1710,7 @@ function Get-ThemePalette {
             Header = @(43, 43, 43); HeaderText = @(235, 235, 235); HeaderLine = @(70, 70, 70)
             Button = @(55, 55, 55); ButtonHover = @(70, 70, 70); ButtonBorder = @(90, 90, 90)
             Menu = @(43, 43, 43); MenuText = @(235, 235, 235); MenuDisabled = @(130, 130, 130); MenuSelected = @(65, 65, 65); MenuBorder = @(70, 70, 70)
+            Tip = @(43, 43, 43); TipText = @(235, 235, 235); TipBorder = @(100, 100, 100)
             # Hover は、背景に白を 12% 重ねた色。待機は、灰色の字が読める（コントラスト比 4.5 以上の）明るさに留める
             Rows = @{
                 0 = [pscustomobject]@{ Back = @(110, 38, 38); Fore = @(255, 255, 255); Bold = $true; Hover = @(127, 64, 64) }    # 待ち: 暗い赤
@@ -1725,6 +1729,7 @@ function Get-ThemePalette {
         Header = $null; HeaderText = $null; HeaderLine = $null
         Button = $null; ButtonHover = $null; ButtonBorder = $null
         Menu = $null; MenuText = $null; MenuDisabled = $null; MenuSelected = $null; MenuBorder = $null
+        Tip = @(255, 255, 255); TipText = @(40, 40, 40); TipBorder = @(118, 118, 118)
         # Hover は、背景（待機は白）に黒を 7% 重ねた色
         Rows = @{
             0 = [pscustomobject]@{ Back = @(255, 210, 210); Fore = $null; Bold = $true; Hover = @(237, 195, 195) }
@@ -1872,6 +1877,91 @@ function Get-VerticalItemLayout {
         Agent   = [pscustomobject]@{ Left = $x; Top = $y + $LineHeight; Width = $w; Height = $LineHeight }
         Folder  = [pscustomobject]@{ Left = $x; Top = $y + 2 * $LineHeight; Width = $w; Height = $LineHeight }
     }
+}
+
+# ---------------------------------------------------------------------------
+# マウスを乗せた行の中身を出す小さな窓。一覧の行にマウスを乗せて止めると、その行の中身を、省略せずに出す
+# （縦表示の下の段のフォルダは、入りきらなければ途中を省略するので、全体を読めるようにする）。
+# Windows Forms の ToolTip は使わない。一覧（ListView）に SetToolTip で付けた文字を変えると、ToolTip が自分の窓を壊し、
+# そのあとは何も出なくなる（.NET Framework 4.8 と .NET 10 で見た動き）。行ごとに文字を変えるので、andon が自分の窓を出す。
+# 窓の型はここで定義し、窓を出す・消すのは GUI の部分で行う（Show-HoverTip）
+# ---------------------------------------------------------------------------
+
+function Get-HoverTipText {
+    <# 行にマウスを乗せたときに出す文。行の中身を、縦表示の 3 段と同じ並びの 3 行で、省略せずに出す。
+       1 行目に状態と経過（経過がなければ状態だけ）、2 行目に Claude Code か Codex かの印とセッション名（横の一覧の「セッション」の列と同じ。
+       名前がなければ印だけ）、3 行目にフォルダ（一覧の「フォルダ」と同じ。なければ出さない） #>
+    param($Entry, [datetime]$Now)
+    if ($null -eq $Entry) { return '' }
+    $first = Get-StatusLabel $Entry
+    if ($Entry.Since) { $first = '{0} · {1}' -f $first, (Format-Elapsed ($Now - $Entry.Since)) }
+    $lines = @($first, (Get-HorizontalName -Name $Entry.Name -Label (Get-AgentLabel $Entry)))
+    $folder = Get-EntryFolder $Entry
+    if (-not [string]::IsNullOrWhiteSpace($folder)) { $lines += $folder }
+    return ($lines -join "`n")
+}
+
+function Get-HoverTipLocation {
+    <# 窓を置く場所（左上の Left、Top）。カーソル（$CursorX、$CursorY）の下に、左端をカーソルに揃えて置く
+       （$Below だけ下。カーソルの絵に重ならないように）。画面の作業領域（$Area の Left、Top、Width、Height）の右にはみ出すなら、
+       はみ出さない所まで左へ寄せる。下にはみ出すなら、カーソルの上（$Above だけ上）に置く。andon は画面の右下に置くことが多いので、
+       どちらもよく起きる。それでも入りきらなければ、作業領域の左と上に揃える #>
+    param([int]$CursorX, [int]$CursorY, [int]$Width, [int]$Height, $Area, [int]$Below, [int]$Above)
+    $x = $CursorX
+    $y = $CursorY + $Below
+    if ($x + $Width -gt $Area.Left + $Area.Width) { $x = $Area.Left + $Area.Width - $Width }
+    if ($y + $Height -gt $Area.Top + $Area.Height) { $y = $CursorY - $Above - $Height }
+    if ($x -lt $Area.Left) { $x = $Area.Left }
+    if ($y -lt $Area.Top) { $y = $Area.Top }
+    return [pscustomobject]@{ Left = [int]$x; Top = [int]$y }
+}
+
+function Get-FormsTypeReferences {
+    <# Windows Forms の型を継ぐ型を Add-Type で組み立てるときに、参照するアセンブリ。PowerShell 7（.NET）では、Windows Forms の型が
+       別のアセンブリに分かれているので、それも加える。まだ読み込まれていなければ、名前で読み込む（Windows PowerShell 5.1 には
+       ないものなので、読み込めなければ飛ばす） #>
+    $refs = @([System.Windows.Forms.Form].Assembly.Location, [System.Drawing.Color].Assembly.Location, [System.Drawing.Graphics].Assembly.Location,
+        [System.ComponentModel.Component].Assembly.Location)
+    foreach ($n in 'System.Windows.Forms.Primitives', 'System.Drawing.Primitives', 'System.ComponentModel.Primitives', 'System.Runtime', 'netstandard', 'System.Private.Windows.Core') {
+        $a = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq $n } | Select-Object -First 1
+        if (-not $a) { try { $a = [Reflection.Assembly]::Load($n) } catch { $a = $null } }
+        if ($a -and $a.Location) { $refs += $a.Location }
+    }
+    return @($refs | Sort-Object -Unique)
+}
+
+function Initialize-HoverTipType {
+    <# マウスを乗せた行の中身を出す窓の型（AndonTipWindow）を定義する。ふつうのフォームと違うのは 3 つ。
+       出しても前面のウィンドウを変えない（andon は、ほかのウィンドウで作業しながら見るので、フォーカスを取らない）。
+       ほかのウィンドウの手前に出て、Alt+Tab とタスクバーに出ない。マウスを受けない（窓がカーソルの下に来ても、マウスは下の一覧に
+       そのまま届く。受けると、一覧からマウスが外れたことになって窓が消え、また出るのを繰り返す）。
+       Windows PowerShell 5.1 は C# 5 でコンパイルするので、それより新しい書き方を使わない #>
+    if ('AndonTipWindow' -as [type]) { return }
+    # 公開のメソッドもプロパティもない型なので、Windows PowerShell 5.1 の Add-Type は警告を出す。出さないようにする
+    Add-Type -ReferencedAssemblies (Get-FormsTypeReferences) -ErrorAction Stop -WarningAction SilentlyContinue -TypeDefinition @'
+using System;
+using System.Windows.Forms;
+public class AndonTipWindow : Form {
+    public AndonTipWindow() {
+        // 画面の外で描いてから一度に出す（文字を差し替えるときに、ちらつかない）
+        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get {
+            CreateParams cp = base.CreateParams;
+            // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+            cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008;
+            return cp;
+        }
+    }
+    protected override void WndProc(ref Message m) {
+        // WM_NCHITTEST には HTTRANSPARENT を返す（Windows のツールチップと同じ）
+        if (m.Msg == 0x0084) { m.Result = new IntPtr(-1); return; }
+        base.WndProc(ref m);
+    }
+}
+'@
 }
 
 # ---------------------------------------------------------------------------
@@ -3203,14 +3293,7 @@ function Get-DarkMenuRenderer {
     if ($script:DarkMenuFailed) { return $null }
     try {
         if (-not ('AndonMenuRenderer' -as [type])) {
-            # PowerShell 7（.NET）では、Windows Forms の型が別のアセンブリに分かれているので、それも参照に加える
-            $refs = @([System.Windows.Forms.Form].Assembly.Location, [System.Drawing.Color].Assembly.Location, [System.Drawing.Graphics].Assembly.Location,
-                [System.ComponentModel.Component].Assembly.Location)
-            foreach ($n in 'System.Windows.Forms.Primitives', 'System.Drawing.Primitives', 'System.ComponentModel.Primitives', 'System.Runtime', 'netstandard', 'System.Private.Windows.Core') {
-                $a = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq $n } | Select-Object -First 1
-                if ($a -and $a.Location) { $refs += $a.Location }
-            }
-            Add-Type -ReferencedAssemblies @($refs | Sort-Object -Unique) -ErrorAction Stop -TypeDefinition @'
+            Add-Type -ReferencedAssemblies (Get-FormsTypeReferences) -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -3448,8 +3531,15 @@ $lvV.Add_MouseMove({
         $index = -1
         if ($hit) { $index = $hit.Index }
         Set-VerticalHot -Index $index
+        try { Update-HoverRow -List $lvV -Point $mouse.Location } catch { }   # 窓を出せなくても、一覧は使える
     })
-$lvV.Add_MouseLeave({ Set-VerticalHot -Index -1 })
+$lvV.Add_MouseLeave({
+        Set-VerticalHot -Index -1
+        try { Clear-HoverRow } catch { }
+    })
+# クリック（右クリックも）したら、行の中身を出す窓を消す。ホイールで行が動いたら、乗せている行を忘れる（次にマウスを動かしたときに見直す）
+$lvV.Add_MouseDown({ try { Hide-HoverTip } catch { } })
+$lvV.Add_MouseWheel({ try { Clear-HoverRow } catch { } })
 # 選んだ行は、フォーカスがあるときだけ強調色で描くので、フォーカスが変わったら描き直す
 $lvV.Add_GotFocus({ $lvV.Invalidate() })
 $lvV.Add_LostFocus({ $lvV.Invalidate() })
@@ -3478,6 +3568,164 @@ function Get-SelectedEntry {
     if ($list.SelectedItems.Count -eq 0) { return $null }
     return $script:State[[string]$list.SelectedItems[0].Tag]
 }
+
+# ---------------------------------------------------------------------------
+# マウスを乗せた行の中身を出す小さな窓（Get-HoverTipText、Initialize-HoverTipType）。いまは、縦の一覧にだけつないでいる。
+# 行の上でマウスを止めると、少し待って出す。行から外す、クリックする、ホイールを回す、ウィンドウを隠すと消す。
+# 乗せたままでも、しばらくすると消す（マウスを置いたまま、ほかのウィンドウで作業することがあるため。動かせば、また出る）。
+# 乗せている行は、行の番号ではなくセッションのキーで覚える（一覧は作り直すので、同じ番号が別の行を指すことがある）
+# ---------------------------------------------------------------------------
+$script:HoverTip = $null       # 窓。作れなければ $null のまま（何も出さずに続ける）
+$script:HoverKey = $null       # マウスを乗せている行のセッションのキー。行の上になければ $null
+$script:HoverPoint = $null     # 最後に見たマウスの場所（一覧の中の座標）。動いていない MouseMove を見分ける
+$script:HoverCursor = $null    # 窓を出したときのカーソルの場所（画面の座標）。文字を差し替えるときも、同じ場所を基に置く
+$script:HoverTipText = ''
+# 画面の幅より長い行は折り返す（TextBoxControl は、空白のないパスも字の途中で折り返す）。& はそのまま出す
+$script:HoverTipFlags = [System.Windows.Forms.TextFormatFlags]'NoPrefix, WordBreak, TextBoxControl'
+$script:HoverTipPadX = [int](6 * $scale)
+$script:HoverTipPadY = [int](4 * $scale)
+$script:HoverShowMs = 500      # 行の上で止めてから、出すまで
+$script:HoverReshowMs = 100    # 出しているときに別の行へ動かしてから、出し直すまで
+$hoverShowTimer = New-Object System.Windows.Forms.Timer
+$hoverHideTimer = New-Object System.Windows.Forms.Timer
+$hoverHideTimer.Interval = 10000   # 出してから、乗せたままでも消すまで
+try {
+    Initialize-HoverTipType
+    $tipWindow = New-Object AndonTipWindow
+    $tipWindow.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+    $tipWindow.ShowInTaskbar = $false
+    $tipWindow.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $tipWindow.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+    $tipWindow.Font = $form.Font
+    $tipWindow.Add_Paint({
+            param($source, $e)
+            try {
+                $r = $source.ClientRectangle
+                $pen = New-Object System.Drawing.Pen((ConvertTo-ThemeColor $script:Palette.TipBorder))
+                try { $e.Graphics.DrawRectangle($pen, 0, 0, $r.Width - 1, $r.Height - 1) }
+                finally { $pen.Dispose() }
+                $rect = New-Object System.Drawing.Rectangle($script:HoverTipPadX, $script:HoverTipPadY,
+                    [Math]::Max(0, $r.Width - 2 * $script:HoverTipPadX), [Math]::Max(0, $r.Height - 2 * $script:HoverTipPadY))
+                [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $script:HoverTipText, $source.Font, $rect, $source.ForeColor, $script:HoverTipFlags)
+            }
+            catch { }   # 描けなくても、andon は動き続ける
+        })
+    $script:HoverTip = $tipWindow
+}
+catch { $script:HoverTip = $null }   # 型を組み立てられなければ、何も出さない
+
+function Hide-HoverTip {
+    <# 窓を消す。出すのを待っているなら、やめる。乗せている行は覚えたまま（同じ行の中でマウスを動かせば、また出る） #>
+    $hoverShowTimer.Stop()
+    $hoverHideTimer.Stop()
+    if ($script:HoverTip -and $script:HoverTip.Visible) { $script:HoverTip.Visible = $false }
+}
+
+function Get-HoverKey {
+    <# いま、カーソルの下にある行のセッションのキー。andon を隠しているとき、一覧の行の上にないときは $null #>
+    if (-not $form.Visible) { return $null }
+    $list = Get-ActiveList
+    $at = $list.PointToClient([System.Windows.Forms.Cursor]::Position)
+    if (-not $list.ClientRectangle.Contains($at)) { return $null }
+    $hit = $list.GetItemAt($at.X, $at.Y)
+    if (-not $hit) { return $null }
+    return [string]$hit.Tag
+}
+
+function Show-HoverTip {
+    <# マウスを乗せている行（$script:HoverKey）の中身を、窓に出す。-Refresh なら、出している窓の文字だけを差し替える
+       （一覧を作り直したとき。経過や状態が変わる）。場所は、出したときのカーソルの場所から決める（Get-HoverTipLocation） #>
+    param([switch]$Refresh)
+    $w = $script:HoverTip
+    if (-not $w) { return }
+    if ($Refresh -and -not $w.Visible) { return }
+    $entry = $null
+    if ($script:HoverKey) { $entry = $script:State[[string]$script:HoverKey] }
+    $text = Get-HoverTipText -Entry $entry -Now (Get-Date)
+    if (-not $text) { Hide-HoverTip; return }
+    if ($Refresh -and $text -ceq $script:HoverTipText) { return }
+    if (-not $Refresh -or $null -eq $script:HoverCursor) { $script:HoverCursor = [System.Windows.Forms.Cursor]::Position }
+    $cursor = $script:HoverCursor
+    $area = [System.Windows.Forms.Screen]::FromPoint($cursor).WorkingArea
+    $room = New-Object System.Drawing.Size([Math]::Max(1, $area.Width - 2 * $script:HoverTipPadX), [int]::MaxValue)
+    $size = [System.Windows.Forms.TextRenderer]::MeasureText($text, $w.Font, $room, $script:HoverTipFlags)
+    $width = [Math]::Min($area.Width, $size.Width + 2 * $script:HoverTipPadX)
+    $height = [Math]::Min($area.Height, $size.Height + 2 * $script:HoverTipPadY)
+    $at = Get-HoverTipLocation -CursorX $cursor.X -CursorY $cursor.Y -Width $width -Height $height -Area $area `
+        -Below ([int](22 * $scale)) -Above ([int](4 * $scale))
+    $script:HoverTipText = $text
+    $w.BackColor = ConvertTo-ThemeColor $script:Palette.Tip
+    $w.ForeColor = ConvertTo-ThemeColor $script:Palette.TipText
+    $w.SetBounds($at.Left, $at.Top, $width, $height)
+    $w.Invalidate()
+    if (-not $w.Visible) {
+        $w.Visible = $true
+        $hoverHideTimer.Stop()
+        $hoverHideTimer.Start()
+    }
+}
+
+function Set-HoverRow {
+    <# マウスを乗せている行を、キー $Key の行（行の上になければ $null）に変える。出していた窓は消す。行の上なら、少し待ってから出す。
+       出していたところから別の行へ動かしたときは、短く待つ（行から行へ動かすと、すぐ次の行のものに変わる） #>
+    param($Key)
+    $shown = [bool]($script:HoverTip -and $script:HoverTip.Visible)
+    Hide-HoverTip
+    $script:HoverKey = $Key
+    if (-not $Key -or -not $script:HoverTip) { return }
+    $hoverShowTimer.Interval = $script:HoverShowMs
+    if ($shown) { $hoverShowTimer.Interval = $script:HoverReshowMs }
+    $hoverShowTimer.Start()
+}
+
+function Clear-HoverRow {
+    <# マウスが一覧から外れたとき、行が動いたとき（ホイール、縦と横の切り替え）、andon を隠したときに呼ぶ。
+       窓を消して、乗せている行とマウスの場所を忘れる #>
+    Set-HoverRow -Key $null
+    $script:HoverPoint = $null
+}
+
+function Update-HoverRow {
+    <# 一覧の上でマウスが動いたときに呼ぶ。$Point は、一覧の中の座標 #>
+    param($List, [System.Drawing.Point]$Point)
+    if (-not $script:HoverTip) { return }
+    # 一覧を作り直したときなどは、マウスが動いていなくても MouseMove が来る。動いていなければ、何もしない
+    if ($null -ne $script:HoverPoint -and $script:HoverPoint -eq $Point) { return }
+    $script:HoverPoint = $Point
+    $hit = $List.GetItemAt($Point.X, $Point.Y)
+    $key = $null
+    if ($hit) { $key = [string]$hit.Tag }
+    if ($key -ne $script:HoverKey) { Set-HoverRow -Key $key; return }
+    # 同じ行の中で動いた。まだ出していなければ、止まるまで待ち直す。出していれば、そのまま
+    if ($key -and -not $script:HoverTip.Visible) {
+        $hoverShowTimer.Stop()
+        $hoverShowTimer.Interval = $script:HoverShowMs
+        $hoverShowTimer.Start()
+    }
+}
+
+function Sync-HoverTip {
+    <# 一覧を作り直したあとに呼ぶ。窓を出しているか、出すのを待っているときだけ見る。行の並びが変わって、カーソルの下が別の行に
+       なっていたら、その行に変える（行がなくなっていたら消す）。同じ行なら、文字だけ差し替える #>
+    if (-not $script:HoverTip) { return }
+    if (-not $script:HoverTip.Visible -and -not $hoverShowTimer.Enabled) { return }
+    $key = Get-HoverKey
+    if ($key -ne $script:HoverKey) { Set-HoverRow -Key $key; return }
+    Show-HoverTip -Refresh
+}
+
+$hoverShowTimer.Add_Tick({
+        $hoverShowTimer.Stop()
+        try {
+            # 待っているあいだに、カーソルの下が変わっていないかを見直す（andon を隠したときは、MouseLeave が来ないことがある）
+            $key = Get-HoverKey
+            if ($key -ne $script:HoverKey) { Set-HoverRow -Key $key; return }
+            # マウスのボタンを押しているあいだ（スクロールバーを動かしているときなど）は出さない
+            if ($key -and [System.Windows.Forms.Control]::MouseButtons -eq [System.Windows.Forms.MouseButtons]::None) { Show-HoverTip }
+        }
+        catch { try { Hide-HoverTip } catch { } }   # 出せなくても、andon は動き続ける
+    })
+$hoverHideTimer.Add_Tick({ try { Hide-HoverTip } catch { } })
 
 function Update-ListView {
     $now = Get-Date
@@ -3516,6 +3764,8 @@ function Update-ListView {
     }
     $list.EndUpdate()
     if ($script:Vertical) { Update-VerticalColumn }
+    # マウスを乗せた行の中身を出しているなら、作り直した一覧に合わせる。合わせられなくても、一覧は出す
+    try { Sync-HoverTip } catch { }
 
     $pending = @($entries | Where-Object { (Get-Rank $_) -le 1 }).Count
     if ($pending -gt 0) { $form.Text = "andon - 待ち $pending 件" } else { $form.Text = 'andon' }
@@ -3566,6 +3816,7 @@ function Set-AllRead {
 function Update-ListLayout {
     <# 縦表示か横表示かに合わせて、表示する一覧を入れ替え、中身を入れ直す。ウィンドウの位置と大きさは変えない（D-76） #>
     $script:VerticalHot = -1
+    try { Clear-HoverRow } catch { }
     $hide = $lvV
     if ($script:Vertical) { $hide = $lv }
     $hide.Visible = $false
@@ -3999,8 +4250,13 @@ $miExit.Add_Click({
 $form.Add_Resize({
         if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) { $form.Hide() }
     })
-# 隠したら、縦の一覧でマウスを乗せている行を忘れる（隠すときは、MouseLeave が来ないことがある）
-$form.Add_VisibleChanged({ if (-not $form.Visible) { $script:VerticalHot = -1 } })
+# 隠したら、縦の一覧でマウスを乗せている行を忘れ、行の中身を出す窓も消す（隠すときは、MouseLeave が来ないことがある）
+$form.Add_VisibleChanged({
+        if (-not $form.Visible) {
+            $script:VerticalHot = -1
+            try { Clear-HoverRow } catch { }
+        }
+    })
 # × や Alt+F4（SC_CLOSE）では終わらずにトレイに隠れる。終了はトレイのメニューから。
 # ログオフや、ほかのプログラムが WM_CLOSE で閉じる（taskkill など）ときは UserClosing にならないので、そのまま終わる
 $form.Add_FormClosing({
@@ -4140,6 +4396,10 @@ $form.Add_FormClosed({
         $script:OrcaTimer.Stop()
         try { Stop-OrcaTabSwitch } catch { }
         try { Stop-OrcaRemotePoll } catch { }
+        # マウスを乗せた行の中身を出す窓も片付ける
+        $hoverShowTimer.Stop()
+        $hoverHideTimer.Stop()
+        if ($script:HoverTip) { try { $script:HoverTip.Dispose() } catch { } }
         # 消さずに終わると、マウスを重ねるまでトレイにアイコンが残る
         $tray.Visible = $false
         $tray.Dispose()
