@@ -1595,6 +1595,40 @@ $tipLeave = [regex]::Match($andonText, '(?s)\$lvV\.Add_MouseLeave\(\{.*?\r?\n   
 Assert-True ($tipLeave -match 'Clear-HoverRow') '縦の一覧からマウスが外れたら、窓を消す'
 Assert-True ($andonText -match '\$lvV\.Add_MouseDown\(\{ try \{ Hide-HoverTip \} catch \{ \} \}\)') 'クリック（右クリックも）したら、窓を消す'
 Assert-True ($andonText -match '\$lvV\.Add_MouseWheel\(\{ try \{ Clear-HoverRow \} catch \{ \} \}\)') 'ホイールで行が動いたら、乗せている行を忘れる'
+# 横の一覧にも、同じ窓をつなぐ
+$tipMoveWide = [regex]::Match($andonText, '(?s)\$lv\.Add_MouseMove\(\{.*?\r?\n    \}\)').Value
+Assert-True ($tipMoveWide -match 'Update-HoverRow -List \$lv -Point \$mouse\.Location') '横の一覧の上でマウスが動いたら、乗せている行を見直す'
+Assert-True ($andonText -match '\$lv\.Add_MouseLeave\(\{ try \{ Clear-HoverRow \} catch \{ \} \}\)') '横の一覧からマウスが外れたら、窓を消す'
+Assert-True ($andonText -match '\$lv\.Add_MouseDown\(\{ try \{ Hide-HoverTip \} catch \{ \} \}\)') '横の一覧でも、クリック（右クリックも）したら、窓を消す'
+Assert-True ($andonText -match '\$lv\.Add_MouseWheel\(\{ try \{ Clear-HoverRow \} catch \{ \} \}\)') '横の一覧でも、ホイールで行が動いたら、乗せている行を忘れる'
+Assert-True ((Get-AndonFunctionText 'Get-HoverKey') -match '\$list = Get-ActiveList\r?\n\s+\$at = \$list\.PointToClient') 'カーソルの下の行は、表示している方の一覧（縦か横）で見る'
+Assert-True ($andonText -match '(?m)^\$lv\.FullRowSelect = \$true\r?$') '横の一覧は、行のどの列の上でも、その行が取れる設定にしている（FullRowSelect）'
+# 横の一覧と同じ作りの一覧で、フォルダの列（4 列目）の上でも、その行が取れること。窓は出さない
+$tipWideForm = New-Object System.Windows.Forms.Form
+$tipWideList = New-Object System.Windows.Forms.ListView
+try {
+    $tipWideForm.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+    $tipWideList.View = [System.Windows.Forms.View]::Details
+    $tipWideList.FullRowSelect = $true
+    $tipWideList.Size = New-Object System.Drawing.Size(700, 300)
+    foreach ($w in 80, 70, 170, 300) { [void]$tipWideList.Columns.Add('x', $w) }
+    $tipWideItem = New-Object System.Windows.Forms.ListViewItem('a')
+    foreach ($s in 'b', 'c', 'C:\work\backend') { [void]$tipWideItem.SubItems.Add($s) }
+    $tipWideItem.Tag = 'k1'
+    [void]$tipWideList.Items.Add($tipWideItem)
+    $tipWideForm.Controls.Add($tipWideList)
+    $null = $tipWideForm.Handle
+    $null = $tipWideList.Handle
+    $tipWideRow = $tipWideList.GetItemRect(0)
+    $tipWideY = $tipWideRow.Top + [int]($tipWideRow.Height / 2)
+    $tipWideX = $tipWideList.Columns[0].Width + $tipWideList.Columns[1].Width + $tipWideList.Columns[2].Width + [int]($tipWideList.Columns[3].Width / 2)
+    $tipWideHit = $tipWideList.GetItemAt($tipWideX, $tipWideY)
+    Assert-Equal $(if ($tipWideHit) { [string]$tipWideHit.Tag } else { '' }) 'k1' '横の一覧では、フォルダの列の上でも、その行が取れる'
+    Assert-True ($null -eq $tipWideList.GetItemAt($tipWideRow.Right + 20, $tipWideY)) '列の右の、何もない所では、行は取れない'
+    $tipWideList.FullRowSelect = $false
+    Assert-True ($null -eq $tipWideList.GetItemAt($tipWideX, $tipWideY)) 'FullRowSelect がなければ、フォルダの列の上では行が取れない（この確かめが、空振りしていないこと）'
+}
+finally { $tipWideList.Dispose(); $tipWideForm.Dispose() }
 Assert-True ((Get-AndonFunctionText 'Update-ListView') -match 'try \{ Sync-HoverTip \} catch \{ \}') '一覧を作り直したら、出している窓を合わせる（合わせられなくても、一覧は出す）'
 Assert-True ((Get-AndonFunctionText 'Update-ListLayout') -match 'Clear-HoverRow') '縦と横を切り替えたら、窓を消す'
 Assert-True ($andonText -match '(?s)\$form\.Add_VisibleChanged\(\{.{0,200}?Clear-HoverRow') 'andon を隠したら、窓を消す（隠すときは、MouseLeave が来ないことがある）'
