@@ -1464,8 +1464,187 @@ Assert-True ($themeAdd -ge 0 -and $verticalAdd -gt $themeAdd -and $exitAdd -gt $
 
 Assert-True ($andonText.Contains("`$miShow = `$trayMenu.Items.Add('andon を表示')")) 'トレイのメニューの、ウィンドウを出す項目は「andon を表示」（D-164）'
 
-Write-Host '== andon.ps1: セッションのグループの扱い（D-156〜D-162）'
 function Get-AndonFunctionText { param([string]$Name) $f = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }.GetNewClosure(), $true); if ($f) { return $f.Extent.Text }; return '' }
+
+Write-Host '== andon.ps1: マウスを乗せた行の中身を出す窓（Get-HoverTipText / Get-HoverTipLocation / Initialize-HoverTipType）'
+function New-TipEntry {
+    param([string]$Status = 'waiting', [string]$WaitingFor = 'permission prompt', [bool]$Unread = $true, [string]$Name = 'api-refactor', [string]$Cwd = 'C:\work\backend',
+        $Since = $t0.AddMinutes(-3), [string]$Kind = 'interactive', $Remote = $null)
+    return [pscustomobject]@{ Key = '5'; Kind = $Kind; Agent = ''; Status = $Status; WaitingFor = $WaitingFor; Unread = $Unread; Name = $Name; Cwd = $Cwd; Since = $Since; Remote = $Remote }
+}
+$tipEntry = New-TipEntry
+Assert-Equal (Get-HoverTipText -Entry $tipEntry -Now $t0) "許可待ち · 3分`nClaude · api-refactor`nC:\work\backend" '出す文は 3 行。状態と経過、印とセッション名、フォルダ'
+$tipLines = @((Get-HoverTipText -Entry $tipEntry -Now $t0) -split "`n")
+Assert-Equal $tipLines[0] ('{0} · {1}' -f (Get-StatusLabel $tipEntry), (Format-Elapsed ($t0 - $tipEntry.Since))) '1 行目は、一覧の状態と経過と同じ文字'
+Assert-Equal $tipLines[1] (Get-HorizontalName -Name $tipEntry.Name -Label (Get-AgentLabel $tipEntry)) '2 行目は、横の一覧の「セッション」の列と同じ文字'
+Assert-Equal $tipLines[2] (Get-EntryFolder $tipEntry) '3 行目は、一覧の「フォルダ」と同じ文字'
+$tipLongCwd = 'C:\work\' + (@(1..30 | ForEach-Object { 'folder-with-a-long-name-{0:00}' -f $_ }) -join '\')
+Assert-True ((Get-HoverTipText -Entry (New-TipEntry -Cwd $tipLongCwd) -Now $t0).EndsWith("`n" + $tipLongCwd)) '長いフォルダも、省略せずに全部出す'
+Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Cwd 'C:\work\R&D\proj a') -Now $t0).Split("`n")[2] 'C:\work\R&D\proj a' 'フォルダの & と空白は、そのまま出す'
+Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Status 'idle' -WaitingFor '' -Unread $false -Name '' -Cwd 'C:\work\proj' -Since $null -Kind 'codex') -Now $t0) "待機`nCodex`nC:\work\proj" '経過がなければ状態だけ、名前がなければ印だけ'
+Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Status 'busy' -WaitingFor '' -Unread $false -Cwd '' -Since $t0.AddSeconds(-12)) -Now $t0) "実行中 · 12秒`nClaude · api-refactor" 'フォルダがなければ、3 行目は出さない'
+$tipRemote = New-TipEntry -Status 'busy' -WaitingFor '' -Unread $false -Name 'proj-a : main' -Cwd '/home/dev/proj-a' -Since $t0.AddHours(-2).AddMinutes(-7) -Kind 'orca' -Remote ([pscustomobject]@{ EnvName = 'build-box' })
+Assert-Equal (Get-HoverTipText -Entry $tipRemote -Now $t0) "実行中 · 2時間7分`nClaude · proj-a : main`nbuild-box: /home/dev/proj-a" 'Orca のリモートのセッションは、一覧と同じく、ペアリング先の名前をフォルダの前に付ける'
+Assert-Equal (Get-HoverTipText -Entry $null -Now $t0) '' '行がなければ（セッションが終わったあと）、何も出さない'
+
+function Format-TipAt { param($P) return '{0},{1}' -f $P.Left, $P.Top }
+function Get-TipAt { param([int]$X, [int]$Y, [int]$Width = 300, [int]$Height = 60, $Area = $tipArea) return Get-HoverTipLocation -CursorX $X -CursorY $Y -Width $Width -Height $Height -Area $Area -Below 22 -Above 4 }
+$tipArea = [pscustomobject]@{ Left = 0; Top = 0; Width = 1920; Height = 1040 }
+Assert-Equal (Format-TipAt (Get-TipAt 500 300)) '500,322' '窓は、カーソルの下に、左端をカーソルに揃えて置く'
+Assert-Equal (Format-TipAt (Get-TipAt 1800 300)) '1620,322' '右にはみ出すなら、はみ出さない所まで左へ寄せる'
+Assert-Equal (Format-TipAt (Get-TipAt 500 1020)) '500,956' '下にはみ出すなら、カーソルの上に置く'
+Assert-Equal (Format-TipAt (Get-TipAt 1900 1030)) '1620,966' '画面の右下（andon の既定の位置）では、左へ寄せて、カーソルの上に置く'
+Assert-Equal (Format-TipAt (Get-TipAt 1620 958)) '1620,980' 'ちょうど収まるなら、動かさない'
+foreach ($at in @(@(500, 300), @(1800, 300), @(500, 1020), @(1900, 1030))) {
+    $p = Get-TipAt $at[0] $at[1]
+    Assert-True ($at[1] -lt $p.Top -or $at[1] -ge $p.Top + 60) "収まるときは、窓がカーソルに重ならない（カーソル $($at -join ',')）"
+}
+Assert-Equal (Format-TipAt (Get-TipAt 500 300 -Width 2500)) '0,322' '作業領域より幅が広ければ、左に揃える'
+Assert-Equal (Format-TipAt (Get-TipAt 500 300 -Height 2000)) '500,0' '作業領域より高ければ、上に揃える'
+Assert-Equal (Format-TipAt (Get-TipAt -X (-100) -Y 500 -Area([pscustomobject]@{ Left = -1920; Top = 0; Width = 1920; Height = 1040 }))) '-300,522' '主画面の左の画面でも、その画面の作業領域に収める'
+Assert-Equal (Format-TipAt (Get-TipAt 4400 1190 -Area ([pscustomobject]@{ Left = 1920; Top = -200; Width = 2560; Height = 1400 }))) '4180,1126' '主画面と上端の違う画面でも、その画面の作業領域に収める'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Assert-Equal (Format-TipAt (Get-TipAt 1900 1030 -Area (New-Object System.Drawing.Rectangle(0, 0, 1920, 1040)))) '1620,966' '作業領域は、Screen.WorkingArea（Rectangle）のまま渡せる'
+
+foreach ($p in @($light, $dark)) {
+    Assert-True ($p.Tip -and $p.TipText -and $p.TipBorder) "$($p.Name) は、窓の地、字、枠の色を持つ（ライトでも、Windows の既定に任せない）"
+    $ratio = Get-ContrastRatio -Fore $p.TipText -Back $p.Tip
+    Assert-True ($ratio -ge 4.5) ("{0} の窓の字は読める（コントラスト比 {1:0.0} が 4.5 以上）" -f $p.Name, $ratio)
+    $ratio = Get-ContrastRatio -Fore $p.TipBorder -Back $p.Tip
+    Assert-True ($ratio -ge 2) ("{0} の窓の枠は、地と見分けられる（コントラスト比 {1:0.0} が 2 以上）" -f $p.Name, $ratio)
+}
+
+# 窓の型。Windows PowerShell 5.1 と PowerShell 7 の両方で組み立てられること（組み立てられないと、andon は何も出さずに続けるので、気付けない）
+Assert-Equal @(Get-FormsTypeReferences | Where-Object { -not (Test-Path -LiteralPath $_) }).Count 0 '型を組み立てるときに参照するアセンブリは、どれもある'
+Assert-True (@(Get-FormsTypeReferences) -contains [System.Windows.Forms.Form].Assembly.Location) '参照に、Windows Forms のアセンブリが入る'
+$tipTypeError = ''
+try {
+    Initialize-HoverTipType
+    Initialize-HoverTipType   # 2 回目は何もしない（定義し直さない）
+}
+catch { $tipTypeError = $_.Exception.Message }
+Assert-Equal $tipTypeError '' '窓の型を、エラーなく組み立てられる'
+$tipType = 'AndonTipWindow' -as [type]
+Assert-True ($tipType -and $tipType.IsSubclassOf([System.Windows.Forms.Form])) '窓の型（AndonTipWindow）は、フォームを継ぐ'
+if ($tipType) {
+    $tipWindow = New-Object AndonTipWindow
+    try {
+        $nonPublic = [Reflection.BindingFlags]'Instance, NonPublic'
+        Assert-Equal ($tipType.GetProperty('ShowWithoutActivation', $nonPublic).GetValue($tipWindow, $null)) $true '窓は、出すときに前面のウィンドウを変えない（ShowWithoutActivation）'
+        $tipParams = $tipType.GetProperty('CreateParams', $nonPublic).GetValue($tipWindow, $null)
+        Assert-Equal ('0x{0:X8}' -f ($tipParams.ExStyle -band 0x08000088)) '0x08000088' '窓は、クリックしても前面にならず、Alt+Tab に出ず、ほかのウィンドウの手前に出る（WS_EX_NOACTIVATE、WS_EX_TOOLWINDOW、WS_EX_TOPMOST）'
+        $tipMessage = New-Object object[] 1
+        $tipMessage[0] = [System.Windows.Forms.Message]::Create([IntPtr]::Zero, 0x0084, [IntPtr]::Zero, [IntPtr]::Zero)
+        [void]$tipType.GetMethod('WndProc', $nonPublic).Invoke($tipWindow, $tipMessage)
+        Assert-Equal ([long]$tipMessage[0].Result) ([long]-1) '窓は、マウスを受けない（WM_NCHITTEST に HTTRANSPARENT を返す）'
+        Assert-True ([bool]$tipType.GetMethod('RaiseWithoutActivation')) '窓は、一番手前へ上げるメソッド（RaiseWithoutActivation）を持つ'
+        $tipWindow.RaiseWithoutActivation()
+        Assert-Equal $tipWindow.IsHandleCreated $false '出す前に上げても、何もしない（窓を作らない）'
+    }
+    finally { $tipWindow.Dispose() }
+
+    # 重なりの順。andon は「常に手前」なので、andon をクリックしたあとは、andon のほうが上になる。フォーカスを取らない出し方は
+    # 重なりの順を変えないので、出し直した窓は andon の下に隠れる。上げれば、andon の上に出ること。
+    # 画面の外に、フォーカスを取らない窓を 2 つ重ねて出して確かめる（下の窓が andon の代わり）。マウスもフォーカスも動かさない
+    Add-Type -Namespace AndonTest -Name TipOrder -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+'@
+    function Test-TipAbove {
+        # $Lower から上へ（GW_HWNDPREV = 3）たどって、$Upper があるか
+        param([IntPtr]$Upper, [IntPtr]$Lower)
+        $h = $Lower
+        for ($i = 0; $i -lt 10000; $i++) {
+            $h = [AndonTest.TipOrder]::GetWindow($h, 3)
+            if ($h -eq [IntPtr]::Zero) { return $false }
+            if ($h -eq $Upper) { return $true }
+        }
+        return $false
+    }
+    $tipUnder = New-Object AndonTipWindow
+    $tipOver = New-Object AndonTipWindow
+    $script:TipActivated = 0
+    try {
+        foreach ($w in @($tipUnder, $tipOver)) {
+            $w.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+            $w.ShowInTaskbar = $false
+            $w.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+            $w.Add_Activated({ $script:TipActivated++ })
+        }
+        $tipUnder.SetBounds(-30000, -30000, 200, 100)
+        $tipOver.SetBounds(-29950, -29950, 200, 100)
+        $tipUnder.Visible = $true
+        $tipOver.Visible = $true
+        Assert-True (Test-TipAbove $tipOver.Handle $tipUnder.Handle) '初めて出した窓は、先に出ていた「常に手前」のウィンドウの上に出る'
+        $tipOver.Visible = $false
+        # 下の窓を、「常に手前」の一番上へ上げる（andon をクリックしたときに起きること。HWND_TOPMOST、SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE）
+        [void][AndonTest.TipOrder]::SetWindowPos($tipUnder.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x0013)
+        $tipOver.Visible = $true
+        Assert-Equal (Test-TipAbove $tipOver.Handle $tipUnder.Handle) $false '出し直しただけでは、上になったウィンドウの下に隠れる（この確かめが、空振りしていないこと）'
+        $tipOver.RaiseWithoutActivation()
+        Assert-True (Test-TipAbove $tipOver.Handle $tipUnder.Handle) '上げると、上になったウィンドウの手前に出る'
+        Assert-Equal $script:TipActivated 0 '出しても、上げても、フォーカスを取らない'
+    }
+    finally { $tipOver.Dispose(); $tipUnder.Dispose() }
+}
+
+# 窓を出す・消すのは GUI の部分（ドットソースの境界より後ろ）なので、つなぎ方を本文で確かめる
+$tipMove = [regex]::Match($andonText, '(?s)\$lvV\.Add_MouseMove\(\{.*?\r?\n    \}\)').Value
+Assert-True ($tipMove -match 'Update-HoverRow -List \$lvV -Point \$mouse\.Location') '縦の一覧の上でマウスが動いたら、乗せている行を見直す'
+$tipLeave = [regex]::Match($andonText, '(?s)\$lvV\.Add_MouseLeave\(\{.*?\r?\n    \}\)').Value
+Assert-True ($tipLeave -match 'Clear-HoverRow') '縦の一覧からマウスが外れたら、窓を消す'
+Assert-True ($andonText -match '\$lvV\.Add_MouseDown\(\{ try \{ Hide-HoverTip \} catch \{ \} \}\)') 'クリック（右クリックも）したら、窓を消す'
+Assert-True ($andonText -match '\$lvV\.Add_MouseWheel\(\{ try \{ Clear-HoverRow \} catch \{ \} \}\)') 'ホイールで行が動いたら、乗せている行を忘れる'
+# 横の一覧にも、同じ窓をつなぐ
+$tipMoveWide = [regex]::Match($andonText, '(?s)\$lv\.Add_MouseMove\(\{.*?\r?\n    \}\)').Value
+Assert-True ($tipMoveWide -match 'Update-HoverRow -List \$lv -Point \$mouse\.Location') '横の一覧の上でマウスが動いたら、乗せている行を見直す'
+Assert-True ($andonText -match '\$lv\.Add_MouseLeave\(\{ try \{ Clear-HoverRow \} catch \{ \} \}\)') '横の一覧からマウスが外れたら、窓を消す'
+Assert-True ($andonText -match '\$lv\.Add_MouseDown\(\{ try \{ Hide-HoverTip \} catch \{ \} \}\)') '横の一覧でも、クリック（右クリックも）したら、窓を消す'
+Assert-True ($andonText -match '\$lv\.Add_MouseWheel\(\{ try \{ Clear-HoverRow \} catch \{ \} \}\)') '横の一覧でも、ホイールで行が動いたら、乗せている行を忘れる'
+Assert-True ((Get-AndonFunctionText 'Get-HoverKey') -match '\$list = Get-ActiveList\r?\n\s+\$at = \$list\.PointToClient') 'カーソルの下の行は、表示している方の一覧（縦か横）で見る'
+Assert-True ($andonText -match '(?m)^\$lv\.FullRowSelect = \$true\r?$') '横の一覧は、行のどの列の上でも、その行が取れる設定にしている（FullRowSelect）'
+# 横の一覧と同じ作りの一覧で、フォルダの列（4 列目）の上でも、その行が取れること。窓は出さない
+$tipWideForm = New-Object System.Windows.Forms.Form
+$tipWideList = New-Object System.Windows.Forms.ListView
+try {
+    $tipWideForm.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+    $tipWideList.View = [System.Windows.Forms.View]::Details
+    $tipWideList.FullRowSelect = $true
+    $tipWideList.Size = New-Object System.Drawing.Size(700, 300)
+    foreach ($w in 80, 70, 170, 300) { [void]$tipWideList.Columns.Add('x', $w) }
+    $tipWideItem = New-Object System.Windows.Forms.ListViewItem('a')
+    foreach ($s in 'b', 'c', 'C:\work\backend') { [void]$tipWideItem.SubItems.Add($s) }
+    $tipWideItem.Tag = 'k1'
+    [void]$tipWideList.Items.Add($tipWideItem)
+    $tipWideForm.Controls.Add($tipWideList)
+    $null = $tipWideForm.Handle
+    $null = $tipWideList.Handle
+    $tipWideRow = $tipWideList.GetItemRect(0)
+    $tipWideY = $tipWideRow.Top + [int]($tipWideRow.Height / 2)
+    $tipWideX = $tipWideList.Columns[0].Width + $tipWideList.Columns[1].Width + $tipWideList.Columns[2].Width + [int]($tipWideList.Columns[3].Width / 2)
+    $tipWideHit = $tipWideList.GetItemAt($tipWideX, $tipWideY)
+    Assert-Equal $(if ($tipWideHit) { [string]$tipWideHit.Tag } else { '' }) 'k1' '横の一覧では、フォルダの列の上でも、その行が取れる'
+    Assert-True ($null -eq $tipWideList.GetItemAt($tipWideRow.Right + 20, $tipWideY)) '列の右の、何もない所では、行は取れない'
+    $tipWideList.FullRowSelect = $false
+    Assert-True ($null -eq $tipWideList.GetItemAt($tipWideX, $tipWideY)) 'FullRowSelect がなければ、フォルダの列の上では行が取れない（この確かめが、空振りしていないこと）'
+}
+finally { $tipWideList.Dispose(); $tipWideForm.Dispose() }
+Assert-True ((Get-AndonFunctionText 'Update-ListView') -match 'try \{ Sync-HoverTip \} catch \{ \}') '一覧を作り直したら、出している窓を合わせる（合わせられなくても、一覧は出す）'
+Assert-True ((Get-AndonFunctionText 'Update-ListLayout') -match 'Clear-HoverRow') '縦と横を切り替えたら、窓を消す'
+Assert-True ($andonText -match '(?s)\$form\.Add_VisibleChanged\(\{.{0,200}?Clear-HoverRow') 'andon を隠したら、窓を消す（隠すときは、MouseLeave が来ないことがある）'
+Assert-True ($andonText -match '(?s)\$form\.Add_FormClosed\(\{.{0,400}?\$hoverShowTimer\.Stop\(\).{0,200}?\$script:HoverTip\.Dispose\(\)') '終了するとき、待っている timer を止めて、窓を片付ける'
+$tipShow = Get-AndonFunctionText 'Show-HoverTip'
+Assert-True ($tipShow -match 'Get-HoverTipText -Entry \$entry ' -and $tipShow -match 'Get-HoverTipLocation ') '窓の文と場所は、Get-HoverTipText と Get-HoverTipLocation で決める'
+Assert-True ($tipShow -match '\$script:State\[\[string\]\$script:HoverKey\]') '窓に出す行は、行の番号ではなく、セッションのキーで引く'
+Assert-True ($tipShow -match '(?s)\$w\.Visible = \$true.*\r?\n    \$w\.RaiseWithoutActivation\(\)\r?\n\}$') '窓を出したら（文字を差し替えたときも）、一番手前へ上げる（andon が「常に手前」でも、andon の下に隠れない）'
+Assert-True ((Get-AndonFunctionText 'Update-HoverRow') -match '\$key = \[string\]\$hit\.Tag') '乗せている行は、セッションのキーで覚える（一覧を作り直すと、同じ番号が別の行を指すことがある）'
+Assert-True ((Get-AndonFunctionText 'Sync-HoverTip') -match 'if \(\$key -ne \$script:HoverKey\) \{ Set-HoverRow -Key \$key; return \}') '一覧を作り直してカーソルの下が別の行になったら、その行に変える'
+Assert-True ($andonText -match '(?s)try \{\s+Initialize-HoverTipType\s+\$tipWindow = New-Object AndonTipWindow.*?\r?\n\}\r?\ncatch \{ \$script:HoverTip = \$null \}') '窓の型を組み立てられなければ、何も出さずに続ける'
+$tipSetToolTip = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -eq 'SetToolTip' }, $true))
+Assert-Equal $tipSetToolTip.Count 0 'Windows Forms の ToolTip を一覧に付けない（付けた文字を変えると、ToolTip が自分の窓を壊す）'
+Assert-True ((Get-AndonFunctionText 'Get-DarkMenuRenderer') -match 'Add-Type -ReferencedAssemblies \(Get-FormsTypeReferences\) ') 'ダークのメニューを描く型も、同じ参照で組み立てる'
+
+Write-Host '== andon.ps1: セッションのグループの扱い（D-156〜D-162）'
 $localSessionsAdd = $andonText.IndexOf('$trayMenu.Items.Add($miLocalSessions)')
 $orcaSessionsAdd = $andonText.IndexOf('$trayMenu.Items.Add($miOrcaSessions)')
 $codexAdd = $andonText.IndexOf('$trayMenu.Items.Add($miCodex)')
