@@ -42,6 +42,8 @@
     - 一覧には、セッションが Claude Code か Codex かの印（「Claude」「Codex」）を付ける。横の一覧は「セッション」の列の名前の前に
       （「Claude · 名前」。名前がなければ印だけ）、縦表示は中の段の右端に出す。Orca のリモートのセッションは、Orca が返すエージェントの
       種類で決める。通知は変えない（題で分かる）。
+    - Claude Code が自動で付けた「claude-a1」のような名前（英数字のない、日本語だけなどのフォルダで動かしたときに付く）は、一覧と通知で、
+      作業フォルダの名前に置き換えて出す。
     - トレイのメニューの「縦表示」で、1 件を 3 段（上の段に状態と経過、中の段にセッション名と印、下の段にフォルダ）で出す一覧に切り替える。
       縦に細長いウィンドウ向け。フォルダが入りきらなければ、途中を「…」で省略して最後のフォルダ名を残す。選んだものも同じ場所に覚える。
       切り替えても、ウィンドウの位置と大きさは変えない。
@@ -216,6 +218,30 @@ function Get-SessionFileStatus {
     return $null
 }
 
+function Get-CwdLeaf {
+    <# 作業フォルダ $Cwd の最後のフォルダの名前。末尾の区切りは無視する。ドライブの直下など、取れなければ空 #>
+    param([string]$Cwd)
+    if (-not $Cwd) { return '' }
+    $leaf = ''
+    try { $leaf = [IO.Path]::GetFileName($Cwd.TrimEnd('\', '/')) }
+    catch { }   # パスに使えない文字があれば、取れないものとする
+    if (-not $leaf) { return '' }
+    return $leaf
+}
+
+function Get-SessionName {
+    <# claude agents --json の name から、一覧と通知に出すセッション名を作る。ふつうは name のまま。
+       Claude Code が自動で付けた「claude-」と 16 進の 2 文字だけの名前（claude-a1 など）は、作業フォルダの名前にする。
+       Claude Code は名前を作業フォルダの名前の英数字から作り、英数字がない（日本語だけの）フォルダでは claude を使うため
+       （Claude Code の出力を見比べて推し量った決まり）。「claude-」で始まるだけの名前（利用者が付けた claude-review など）は変えない。
+       フォルダの名前が取れなければ name のまま #>
+    param([string]$Name, [string]$Cwd)
+    if ($Name -cnotmatch '^claude-[0-9a-f]{2}\z') { return $Name }
+    $leaf = Get-CwdLeaf $Cwd
+    if (-not $leaf) { return $Name }
+    return $leaf
+}
+
 function Update-SessionState {
     <# claude agents --json の一覧を取り込み、新しく「待ち」か「完了」になったセッションがあれば $true を返す。
        Codex のセッション（キーが codex: で始まるもの）は Update-CodexState が、Orca のリモートのセッション（キーが orca: で
@@ -248,8 +274,8 @@ function Update-SessionState {
             if ($entry.Unread) { $alert = $true }
         }
         elseif (Set-EntryStatus -Entry $entry -Status $status -Now $Now) { $alert = $true }
-        $entry.Name = [string](Get-JsonValue $s 'name')
         $entry.Cwd = [string](Get-JsonValue $s 'cwd')
+        $entry.Name = Get-SessionName -Name ([string](Get-JsonValue $s 'name')) -Cwd $entry.Cwd
         $entry.Kind = [string](Get-JsonValue $s 'kind')
         $entry.WaitingFor = [string](Get-JsonValue $s 'waitingFor')
         if ($null -ne $startedAt) { $entry.StartedAt = $startedAt }
@@ -1814,10 +1840,8 @@ function Get-VerticalName {
     param([string]$Name, [string]$Cwd)
     if (-not [string]::IsNullOrWhiteSpace($Name)) { return $Name }
     if (-not $Cwd) { return '' }
-    $leaf = ''
-    try { $leaf = [IO.Path]::GetFileName($Cwd.TrimEnd('\', '/')) }
-    catch { }   # パスに使えない文字があれば、cwd のまま出す
-    if (-not $leaf) { return $Cwd }
+    $leaf = Get-CwdLeaf $Cwd
+    if (-not $leaf) { return $Cwd }   # 取れなければ（パスに使えない文字があるときも）、cwd のまま出す
     return $leaf
 }
 
