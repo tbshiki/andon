@@ -1537,8 +1537,55 @@ if ($tipType) {
         $tipMessage[0] = [System.Windows.Forms.Message]::Create([IntPtr]::Zero, 0x0084, [IntPtr]::Zero, [IntPtr]::Zero)
         [void]$tipType.GetMethod('WndProc', $nonPublic).Invoke($tipWindow, $tipMessage)
         Assert-Equal ([long]$tipMessage[0].Result) ([long]-1) '窓は、マウスを受けない（WM_NCHITTEST に HTTRANSPARENT を返す）'
+        Assert-True ([bool]$tipType.GetMethod('RaiseWithoutActivation')) '窓は、一番手前へ上げるメソッド（RaiseWithoutActivation）を持つ'
+        $tipWindow.RaiseWithoutActivation()
+        Assert-Equal $tipWindow.IsHandleCreated $false '出す前に上げても、何もしない（窓を作らない）'
     }
     finally { $tipWindow.Dispose() }
+
+    # 重なりの順。andon は「常に手前」なので、andon をクリックしたあとは、andon のほうが上になる。フォーカスを取らない出し方は
+    # 重なりの順を変えないので、出し直した窓は andon の下に隠れる。上げれば、andon の上に出ること。
+    # 画面の外に、フォーカスを取らない窓を 2 つ重ねて出して確かめる（下の窓が andon の代わり）。マウスもフォーカスも動かさない
+    Add-Type -Namespace AndonTest -Name TipOrder -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+'@
+    function Test-TipAbove {
+        # $Lower から上へ（GW_HWNDPREV = 3）たどって、$Upper があるか
+        param([IntPtr]$Upper, [IntPtr]$Lower)
+        $h = $Lower
+        for ($i = 0; $i -lt 10000; $i++) {
+            $h = [AndonTest.TipOrder]::GetWindow($h, 3)
+            if ($h -eq [IntPtr]::Zero) { return $false }
+            if ($h -eq $Upper) { return $true }
+        }
+        return $false
+    }
+    $tipUnder = New-Object AndonTipWindow
+    $tipOver = New-Object AndonTipWindow
+    $script:TipActivated = 0
+    try {
+        foreach ($w in @($tipUnder, $tipOver)) {
+            $w.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+            $w.ShowInTaskbar = $false
+            $w.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+            $w.Add_Activated({ $script:TipActivated++ })
+        }
+        $tipUnder.SetBounds(-30000, -30000, 200, 100)
+        $tipOver.SetBounds(-29950, -29950, 200, 100)
+        $tipUnder.Visible = $true
+        $tipOver.Visible = $true
+        Assert-True (Test-TipAbove $tipOver.Handle $tipUnder.Handle) '初めて出した窓は、先に出ていた「常に手前」のウィンドウの上に出る'
+        $tipOver.Visible = $false
+        # 下の窓を、「常に手前」の一番上へ上げる（andon をクリックしたときに起きること。HWND_TOPMOST、SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE）
+        [void][AndonTest.TipOrder]::SetWindowPos($tipUnder.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x0013)
+        $tipOver.Visible = $true
+        Assert-Equal (Test-TipAbove $tipOver.Handle $tipUnder.Handle) $false '出し直しただけでは、上になったウィンドウの下に隠れる（この確かめが、空振りしていないこと）'
+        $tipOver.RaiseWithoutActivation()
+        Assert-True (Test-TipAbove $tipOver.Handle $tipUnder.Handle) '上げると、上になったウィンドウの手前に出る'
+        Assert-Equal $script:TipActivated 0 '出しても、上げても、フォーカスを取らない'
+    }
+    finally { $tipOver.Dispose(); $tipUnder.Dispose() }
 }
 
 # 窓を出す・消すのは GUI の部分（ドットソースの境界より後ろ）なので、つなぎ方を本文で確かめる
@@ -1555,6 +1602,7 @@ Assert-True ($andonText -match '(?s)\$form\.Add_FormClosed\(\{.{0,400}?\$hoverSh
 $tipShow = Get-AndonFunctionText 'Show-HoverTip'
 Assert-True ($tipShow -match 'Get-HoverTipText -Entry \$entry ' -and $tipShow -match 'Get-HoverTipLocation ') '窓の文と場所は、Get-HoverTipText と Get-HoverTipLocation で決める'
 Assert-True ($tipShow -match '\$script:State\[\[string\]\$script:HoverKey\]') '窓に出す行は、行の番号ではなく、セッションのキーで引く'
+Assert-True ($tipShow -match '(?s)\$w\.Visible = \$true.*\r?\n    \$w\.RaiseWithoutActivation\(\)\r?\n\}$') '窓を出したら（文字を差し替えたときも）、一番手前へ上げる（andon が「常に手前」でも、andon の下に隠れない）'
 Assert-True ((Get-AndonFunctionText 'Update-HoverRow') -match '\$key = \[string\]\$hit\.Tag') '乗せている行は、セッションのキーで覚える（一覧を作り直すと、同じ番号が別の行を指すことがある）'
 Assert-True ((Get-AndonFunctionText 'Sync-HoverTip') -match 'if \(\$key -ne \$script:HoverKey\) \{ Set-HoverRow -Key \$key; return \}') '一覧を作り直してカーソルの下が別の行になったら、その行に変える'
 Assert-True ($andonText -match '(?s)try \{\s+Initialize-HoverTipType\s+\$tipWindow = New-Object AndonTipWindow.*?\r?\n\}\r?\ncatch \{ \$script:HoverTip = \$null \}') '窓の型を組み立てられなければ、何も出さずに続ける'

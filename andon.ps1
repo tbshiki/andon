@@ -1935,13 +1935,17 @@ function Initialize-HoverTipType {
        出しても前面のウィンドウを変えない（andon は、ほかのウィンドウで作業しながら見るので、フォーカスを取らない）。
        ほかのウィンドウの手前に出て、Alt+Tab とタスクバーに出ない。マウスを受けない（窓がカーソルの下に来ても、マウスは下の一覧に
        そのまま届く。受けると、一覧からマウスが外れたことになって窓が消え、また出るのを繰り返す）。
+       RaiseWithoutActivation は、窓を「常に手前」のウィンドウの中の一番上へ上げる。andon も「常に手前」なので、andon を
+       クリックしたあとは andon のほうが上になり、フォーカスを取らずに出した窓は andon の下に隠れる。出すたびに呼ぶ。
        Windows PowerShell 5.1 は C# 5 でコンパイルするので、それより新しい書き方を使わない #>
     if ('AndonTipWindow' -as [type]) { return }
-    # 公開のメソッドもプロパティもない型なので、Windows PowerShell 5.1 の Add-Type は警告を出す。出さないようにする
-    Add-Type -ReferencedAssemblies (Get-FormsTypeReferences) -ErrorAction Stop -WarningAction SilentlyContinue -TypeDefinition @'
+    Add-Type -ReferencedAssemblies (Get-FormsTypeReferences) -ErrorAction Stop -TypeDefinition @'
 using System;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 public class AndonTipWindow : Form {
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     public AndonTipWindow() {
         // 画面の外で描いてから一度に出す（文字を差し替えるときに、ちらつかない）
         SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
@@ -1959,6 +1963,12 @@ public class AndonTipWindow : Form {
         // WM_NCHITTEST には HTTRANSPARENT を返す（Windows のツールチップと同じ）
         if (m.Msg == 0x0084) { m.Result = new IntPtr(-1); return; }
         base.WndProc(ref m);
+    }
+    public void RaiseWithoutActivation() {
+        // まだ窓を作っていなければ、何もしない（作るときに、一番上に出る）
+        if (!IsHandleCreated) { return; }
+        // HWND_TOPMOST。SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE（場所と大きさは変えず、フォーカスも取らない）
+        SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
     }
 }
 '@
@@ -3663,6 +3673,8 @@ function Show-HoverTip {
         $hoverHideTimer.Stop()
         $hoverHideTimer.Start()
     }
+    # フォーカスを取らない出し方は、重なりの順を変えない。andon が上になっていたら、窓は andon の下に隠れるので、一番上へ上げる
+    $w.RaiseWithoutActivation()
 }
 
 function Set-HoverRow {
