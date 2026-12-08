@@ -433,6 +433,54 @@ Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t3 -Quiet @
 Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t3 -Quiet $null).Key '4' 'Quiet が $null でも、これまでと同じ'
 
 # ---------------------------------------------------------------------------
+Write-Host '== デバイス表示用の状態の書き出し（Get-DeviceStateModel / Export-AndonDeviceState / Remove-AndonDeviceState）'
+$deviceNow = [datetime]'2026-01-01T12:00:00'
+$deviceEntries = @(
+    (New-StateEntry -Key '101' -Status 'waiting' -StartedAt $null -Now $deviceNow),
+    (New-StateEntry -Key '102' -Status 'busy' -StartedAt $null -Now $deviceNow),
+    (New-StateEntry -Key '103' -Status 'shell' -StartedAt $null -Now $deviceNow)
+)
+$deviceEntries[0].Name = 'alpha'; $deviceEntries[0].Cwd = 'C:\work\alpha'; $deviceEntries[0].WaitingFor = 'permission prompt'
+$deviceEntries[0].Since = $deviceNow.AddMinutes(-3)
+$deviceEntries[1].Name = ''; $deviceEntries[1].Cwd = 'C:\work\beta'
+$deviceEntries[2].Name = 'gamma'; $deviceEntries[2].Cwd = 'C:\work\gamma'; $deviceEntries[2].Kind = 'codex'
+$model = Get-DeviceStateModel -Entries $deviceEntries -Now $deviceNow
+Assert-Equal $model.v 1 'デバイス表示: 形式の版'
+Assert-Equal $model.alert 'waiting' 'デバイス表示: 全体の状態は待ち'
+Assert-Equal $model.pending 1 'デバイス表示: 待ち・完了の件数'
+Assert-Equal $model.rows.Count 3 'デバイス表示: 行の数'
+Assert-Equal $model.rows[0].label '許可待ち' 'デバイス表示: 許可待ちの文'
+Assert-Equal $model.rows[0].style 0 'デバイス表示: 待ちの色の番号'
+Assert-Equal $model.rows[0].since ([long]([DateTimeOffset]$deviceNow.AddMinutes(-3)).ToUnixTimeSeconds()) 'デバイス表示: Since は Unix 秒'
+Assert-Equal $model.rows[1].name 'beta' 'デバイス表示: 名前がなければフォルダの名前'
+Assert-Equal $model.rows[2].style 'shell' 'デバイス表示: 確認した shell は shell の色'
+Assert-Equal $model.rows[2].agent 'Codex' 'デバイス表示: Codex の印'
+$modelEmpty = Get-DeviceStateModel -Entries @() -Now $deviceNow
+Assert-Equal $modelEmpty.alert 'none' 'デバイス表示: セッションがなければ none'
+Assert-Equal $modelEmpty.rows.Count 0 'デバイス表示: セッションがなければ行なし'
+
+$deviceDir = Join-Path ([IO.Path]::GetTempPath()) ('andon-device-test-' + [Guid]::NewGuid().ToString('N'))
+$devicePath = Join-Path $deviceDir 'state.json'
+try {
+    Export-AndonDeviceState -Entries $deviceEntries -Now $deviceNow -Path $devicePath
+    Assert-True (Test-Path -LiteralPath $devicePath) 'デバイス表示: 状態ファイルが書かれる'
+    $written = [IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8)
+    $parsed = $written | ConvertFrom-Json
+    Assert-Equal $parsed.rows[0].label '許可待ち' 'デバイス表示: 書かれた JSON が読める'
+    Export-AndonDeviceState -Entries $deviceEntries -Now $deviceNow.AddMinutes(5) -Path $devicePath
+    Assert-Equal ([IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8)) $written 'デバイス表示: 中身が同じなら書き直さない（now だけの違いでは書かない）'
+    $deviceEntries[1].Status = 'idle'; $deviceEntries[1].Unread = $true
+    Export-AndonDeviceState -Entries $deviceEntries -Now $deviceNow.AddMinutes(6) -Path $devicePath
+    Assert-True (([IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8)) -cne $written) 'デバイス表示: 状態が変われば書き直す'
+    Remove-AndonDeviceState -Path $devicePath
+    Assert-True (-not (Test-Path -LiteralPath $devicePath)) 'デバイス表示: 消すとファイルがなくなる'
+    Remove-AndonDeviceState -Path $devicePath
+    Assert-True (-not (Test-Path -LiteralPath $devicePath)) 'デバイス表示: ないファイルを消しても失敗しない'
+}
+finally {
+    if (Test-Path -LiteralPath $deviceDir) { Remove-Item -LiteralPath $deviceDir -Recurse -Force }
+}
+
 Write-Host '== 点滅を止める（Get-VSCodeRootName / Test-VSCodeWindowTitle / Get-PendingFlashKeys）'
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj\proj.code-workspace') 'proj' 'workspace はファイル名から拡張子を除いたもの'
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj') 'proj' 'フォルダはフォルダ名'
@@ -1193,6 +1241,17 @@ try {
     Assert-Equal (Read-AndonSettings -Key $settingsKey).OrcaNotify $null 'OrcaNotify が 0 か 1 でなければ使わない'
     New-ItemProperty -LiteralPath $settingsKey -Name 'OrcaNotify' -PropertyType String -Value '1' -Force | Out-Null
     Assert-Equal (Read-AndonSettings -Key $settingsKey).OrcaNotify $null 'DWORD でない OrcaNotify は使わない'
+
+    # デバイス表示用の状態を書き出すか。0 か 1 の DWORD だけを使い、ほかは既定（書き出さない）にする
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).DeviceExport $null 'DeviceExport を覚えていなければ $null（書き出さない）'
+    Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ DeviceExport = 1 })
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).DeviceExport $true 'DeviceExport が 1 なら書き出す'
+    Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ DeviceExport = 0 })
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).DeviceExport $false 'DeviceExport が 0 なら書き出さない'
+    Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ DeviceExport = 2 })
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).DeviceExport $null 'DeviceExport が 0 か 1 でなければ使わない'
+    New-ItemProperty -LiteralPath $settingsKey -Name 'DeviceExport' -PropertyType String -Value '1' -Force | Out-Null
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).DeviceExport $null 'DWORD でない DeviceExport は使わない'
 
     # グループの扱い（D-161 の 2）。0（表示しない）、1（表示するだけ）、2（表示して通知する）
     $s = Read-AndonSettings -Key $settingsKey

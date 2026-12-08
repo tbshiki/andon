@@ -123,6 +123,7 @@ $script:AndonRepository = 'tbshiki/andon'
 # ---------------------------------------------------------------------------
 
 $script:State = @{}        # pid -> エントリ
+$script:DeviceStateLast = $null   # デバイス表示用に最後に書いた状態（now を除く）。同じなら書き直さない（Export-AndonDeviceState）
 
 function Get-JsonValue {
     param($Object, [string]$Name)
@@ -1633,7 +1634,7 @@ function Read-AndonSettings {
             if ($names -contains 'OrcaRemote' -and $item.GetValueKind('OrcaRemote') -eq [Microsoft.Win32.RegistryValueKind]::String) {
                 $remoteText = [string]$item.GetValue('OrcaRemote')
             }
-            foreach ($name in 'Left', 'Top', 'Width', 'Height', 'TopMost', 'Theme', 'Vertical', 'OrcaNotify', 'LocalSessions', 'OrcaSessions', 'ServerIdle') {
+            foreach ($name in 'Left', 'Top', 'Width', 'Height', 'TopMost', 'Theme', 'Vertical', 'OrcaNotify', 'LocalSessions', 'OrcaSessions', 'ServerIdle', 'DeviceExport') {
                 if ($names -notcontains $name) { continue }
                 if ($item.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { continue }
                 $raw[$name] = [int]$item.GetValue($name)
@@ -1643,7 +1644,7 @@ function Read-AndonSettings {
     catch { $raw = @{}; $remoteText = $null }
     $s = [pscustomobject]@{
         Left = $null; Top = $null; Width = $null; Height = $null; TopMost = $null; Theme = $null; Vertical = $null; OrcaNotify = $null; OrcaRemote = @()
-        LocalSessions = $null; OrcaSessions = $null; ServerIdle = $null
+        LocalSessions = $null; OrcaSessions = $null; ServerIdle = $null; DeviceExport = $null
     }
     $s.OrcaRemote = ConvertFrom-OrcaRemoteSetting $remoteText   # 配列で返る（@() で包むと、配列の配列になる）
     if ($raw.ContainsKey('Left') -and $raw.ContainsKey('Top') -and
@@ -1660,6 +1661,8 @@ function Read-AndonSettings {
     if ($raw.ContainsKey('OrcaNotify') -and ($raw['OrcaNotify'] -eq 0 -or $raw['OrcaNotify'] -eq 1)) { $s.OrcaNotify = ($raw['OrcaNotify'] -eq 1) }
     # 「dev サーバーは待機として出す」（D-172。既定はオン）
     if ($raw.ContainsKey('ServerIdle') -and ($raw['ServerIdle'] -eq 0 -or $raw['ServerIdle'] -eq 1)) { $s.ServerIdle = ($raw['ServerIdle'] -eq 1) }
+    # 「デバイス表示用の状態を書き出す」（既定はオフ）
+    if ($raw.ContainsKey('DeviceExport') -and ($raw['DeviceExport'] -eq 0 -or $raw['DeviceExport'] -eq 1)) { $s.DeviceExport = ($raw['DeviceExport'] -eq 1) }
     # グループの扱いは 0（表示しない）、1（表示するだけ）、2（表示して通知する）
     foreach ($name in 'LocalSessions', 'OrcaSessions') {
         if ($raw.ContainsKey($name) -and $raw[$name] -ge 0 -and $raw[$name] -le 2) { $s.$name = $raw[$name] }
@@ -2377,6 +2380,75 @@ function Get-EntryFolder {
     param($Entry)
     if ($Entry.Remote -and $Entry.Remote.EnvName) { return ('{0}: {1}' -f $Entry.Remote.EnvName, $Entry.Cwd) }
     return [string]$Entry.Cwd
+}
+
+function Get-DeviceStateModel {
+    <# デバイス表示（USB で繋いだ小型画面など、andon の外の表示）に出す状態の写し。
+       Update-ListView が画面用に作った表示対象の並び（Test-SessionVisible で絞り、Get-Rank と Since で
+       並べたもの）をそのまま使うので、一覧やトレイのアイコンと食い違わない。
+       行の色は style（Get-RowStyle と同じ決め方。並び順 0〜3 と、確認した shell）で渡し、色そのものは
+       表示する側が持つ。経過は表示する側が数えるので、Since は Unix 秒で出す（書き出しを、状態が
+       変わったときだけにするため）。書くのは状態・名前・フォルダ・時刻だけで、プロンプトや返事の
+       文字は含まない #>
+    param([object[]]$Entries, [datetime]$Now)
+    $rows = @(foreach ($e in $Entries) {
+        $style = Get-Rank $e
+        if ($e.Status -eq 'shell' -and -not $e.Unread -and -not $e.ShellIdle) { $style = 'shell' }
+        [ordered]@{
+            key    = [string]$e.Key
+            rank   = Get-Rank $e
+            style  = $style
+            label  = Get-StatusLabel $e
+            agent  = Get-AgentLabel $e
+            name   = Get-VerticalName -Name $e.Name -Cwd $e.Cwd
+            folder = Get-EntryFolder $e
+            since  = if ($e.Since) { [long]([DateTimeOffset]$e.Since).ToUnixTimeSeconds() } else { $null }
+            unread = [bool]$e.Unread
+        }
+    })
+    return [ordered]@{
+        v       = 1
+        now     = [long]([DateTimeOffset]$Now).ToUnixTimeSeconds()
+        alert   = Get-AlertLevel $Entries
+        pending = @($Entries | Where-Object { (Get-Rank $_) -le 1 }).Count
+        rows    = $rows
+    }
+}
+
+function Get-AndonDeviceStatePath {
+    <# デバイス表示用の状態ファイル。Codex の記録（%LOCALAPPDATA%\andon\codex）と同じ置き場所の流儀 #>
+    return Join-Path $env:LOCALAPPDATA 'andon\device\state.json'
+}
+
+function Export-AndonDeviceState {
+    <# デバイス表示用の状態を書く。中身が前と同じなら書かない（now は毎回変わるので、比べるときは外す）。
+       一時ファイルに書いてから置き換えるので、読む側が途中の内容を読むことはない。
+       失敗しても andon は動き続ける。$Path はテストで書く先を変えるため #>
+    param([object[]]$Entries, [datetime]$Now, [string]$Path = (Get-AndonDeviceStatePath))
+    try {
+        $model = Get-DeviceStateModel -Entries $Entries -Now $Now
+        $json = $model | ConvertTo-Json -Depth 5 -Compress
+        $model.Remove('now')
+        $compare = $model | ConvertTo-Json -Depth 5 -Compress
+        if ($compare -eq $script:DeviceStateLast) { return }
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
+        $tmp = $Path + '.tmp'
+        [IO.File]::WriteAllText($tmp, $json, [Text.Encoding]::UTF8)
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
+        $script:DeviceStateLast = $compare
+    }
+    catch { }
+}
+
+function Remove-AndonDeviceState {
+    <# デバイス表示用の状態ファイルを消す。書き出しをオフにしたときと、andon を終了するときに呼ぶ。
+       読む側は、ファイルが無いあいだ表示を止める。$Path はテストで書く先を変えるため #>
+    param([string]$Path = (Get-AndonDeviceStatePath))
+    try {
+        if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+    }
+    catch { }
+    $script:DeviceStateLast = $null
 }
 
 function ConvertFrom-OrcaRemoteSetting {
@@ -3144,6 +3216,9 @@ $miOrcaRemote = New-Object System.Windows.Forms.ToolStripMenuItem('Orca のリ�
 # 返事が終わって dev サーバーだけが動いているセッションを、確認したあと待機として出す（D-171、D-172）
 $miServerIdle = New-Object System.Windows.Forms.ToolStripMenuItem('dev サーバーは待機として出す')
 [void]$trayMenu.Items.Add($miServerIdle)
+# デバイス表示（USB で繋いだ小型画面など）用の状態を、ローカルのファイルに書き出す
+$miDevice = New-Object System.Windows.Forms.ToolStripMenuItem('デバイス表示用の状態を書き出す')
+[void]$trayMenu.Items.Add($miDevice)
 $miTheme = New-Object System.Windows.Forms.ToolStripMenuItem('テーマ')
 $miThemeItems = @()
 foreach ($choice in @(@{ Text = 'ライト'; Name = 'Light' }, @{ Text = 'ダーク'; Name = 'Dark' }, @{ Text = 'Windows に合わせる'; Name = 'System' })) {
@@ -3171,6 +3246,7 @@ $script:OrcaMode = $sessionModes.Orca
 $script:OrcaRemoteIds = @($script:Settings.OrcaRemote)   # 選んだペアリング先。既定は、どれも選んでいない
 # 「dev サーバーは待機として出す」（D-171、D-172）。既定はオン。見分けに使う型を作れなければ、見分けない（シェル実行中のまま）
 $script:ServerIdle = $script:Settings.ServerIdle -ne $false
+$script:DeviceExport = $script:Settings.DeviceExport -eq $true   # デバイス表示用の状態を書き出すか（既定はオフ）
 $script:ShellProbeReady = $false
 try { Initialize-ShellProbeType; $script:ShellProbeReady = $true } catch { $script:ShellProbeReady = $false }
 
@@ -3798,6 +3874,9 @@ function Update-ListView {
         if (-not $script:AppIcon) { $form.Icon = $icon }
     }
     if ($tray.Text -ne $form.Text) { $tray.Text = $form.Text }
+
+    # デバイス表示用に、画面と同じ並びを書き出す（中身が変わったときだけ書く）
+    if ($script:DeviceExport) { Export-AndonDeviceState -Entries $entries -Now $now }
 }
 
 function Save-WindowSettings {
@@ -4144,6 +4223,7 @@ $trayMenu.Add_Opening({
         foreach ($mi in $miThemeItems) { $mi.Checked = ([string]$mi.Tag -eq $script:ThemeChoice) }
         $miVertical.Checked = $script:Vertical
         $miServerIdle.Checked = $script:ServerIdle
+        $miDevice.Checked = $script:DeviceExport
         $miServerIdle.Enabled = $script:ShellProbeReady   # 見分けに使う型を作れなければ、選べない
         $orcaRunning = $false
         try { $orcaRunning = @(Get-OrcaWindowList).Count -gt 0 } catch { $orcaRunning = $false }
@@ -4211,6 +4291,13 @@ $miServerIdle.Add_Click({
         catch { }   # 覚えられなくても、今の andon の表示は変える
         Update-ShellIdle -Entries @($script:State.Values) -AutoIdle $script:ServerIdle
         Update-ListView
+    })
+# 「デバイス表示用の状態を書き出す」を切り替えたら、覚えて、オンならすぐ書き出し、オフなら消す
+$miDevice.Add_Click({
+        $script:DeviceExport = -not $script:DeviceExport
+        try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ DeviceExport = [int]$script:DeviceExport }) }
+        catch { }   # 覚えられなくても、今の andon の書き出しは変える
+        if ($script:DeviceExport) { Update-ListView } else { Remove-AndonDeviceState }
     })
 # 縦表示を切り替えたら、覚えて一覧を入れ替える
 $miVertical.Add_Click({
@@ -4288,6 +4375,7 @@ $form.Add_FormClosing({
             return
         }
         Save-WindowSettings   # 終わる前に保存する
+        Remove-AndonDeviceState   # デバイス表示に古い状態が残らないよう、書き出した状態を消す
     })
 
 $script:PollTask = $null
