@@ -42,9 +42,9 @@
 ## Git 運用
 
 - このリポジトリの Git 運用（ブランチ作成、コミット、マージ）は AI が主体的に行ってよい。
-- 基本の流れは「（必要なら作業用ブランチを作成）→ 日本語でコミット」まで。タスクが完了しても、その場では `main` へマージしない。
-- コミットメッセージは Conventional Commits 形式（`type: short description`）を使う。主な type は `feat`（機能追加）、`fix`（修正）、`docs`（文書）、`chore`（雑務・設定）、`refactor`（リファクタリング）、`test`（テスト）とする。
-- 例: `feat: 待ちの件数をタスクバーに表示`、`fix: 空白を含むパスでウィンドウを開けない`、`chore: AI開発ガイドラインを更新`
+- 基本の流れは「（必要なら作業用ブランチを作成）→ 英語でコミット」まで。タスクが完了しても、その場では `main` へマージしない。
+- コミットメッセージは英語で書き、Conventional Commits 形式（`type: short description`）を使う。主な type は `feat`（機能追加）、`fix`（修正）、`docs`（文書）、`chore`（雑務・設定）、`refactor`（リファクタリング）、`test`（テスト）とする。マージのコミットは `chore: merge <ブランチ名>` とする。
+- 例: `feat: show the waiting count on the taskbar`、`fix: window does not open for paths with spaces`、`chore: update AI development guidelines`、`chore: merge feat/waiting-count`
 - コミットメッセージの末尾に、作業した AI の `Co-Authored-By:` 行を付ける。モデル名は実行中のモデルのものを使う。
 - コミット後は、ユーザーから別途止める指示がない限り、作業ブランチをリモートへプッシュする。外部公開操作のため、実行環境の承認が必要な場合はその承認を求める。
 - `main` へのマージは、これまでと異なるタスクを開始するタイミングで行う。次の依頼が現在の作業ブランチと無関係な場合、AI は現在の変更をコミット済みか確認し、作業ブランチを `main` へ `--no-ff` でマージしてから、新しい作業ブランチを作成して次の作業とコミットを行う。関連する続きの場合は、マージせず現在のブランチで継続する。
