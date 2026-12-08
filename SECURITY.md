@@ -38,7 +38,7 @@
 - ウィンドウの位置と大きさ、「常に手前」、テーマ、縦表示、デバイス表示用の状態を書き出すか、ターミナルのセッションと Orca のセッションの扱い、選んだ Orca のペアリング先の ID を、`HKCU\Software\tbshiki\andon` に書き、起動したときに読む（数値と、ペアリング先の ID の並びだけ。読めない値は使わない）。バージョン 0.3.2 の「Orca のセッションも通知する」の値は、引き継ぐために読む（書かない）
 - テーマを「Windows に合わせる」にしているときは、Windows のアプリ モード（`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` の `AppsUseLightTheme`）を読む（書かない）
 - トレイのメニューの「ログオン時に起動」を選んだときだけ、スタートアップのフォルダに `andon.lnk`（スタートメニューの `andon` のショートカットの写し）を作る、または消す。あわせて、タスク マネージャーの有効・無効の記録（`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder` の値 `andon.lnk`）を消す。インストールした andon だけが行い、clone から動かしている andon は行わない
-- トレイのメニューの「デバイス表示用の状態を書き出す」を選んだときだけ、表示中のセッションの状態・名前・フォルダ・状態が変わった時刻を、`%LOCALAPPDATA%\andon\device\state.json` に書く（プロンプトや返事の中身は書かない）。状態が変わったときだけ、一時ファイル経由で置き換える。チェックを外したときと、andon を終了するときに消す。ネットワークには送らない
+- トレイのメニューの「デバイス表示用の状態を書き出す」を選んだときだけ、表示中のセッションの状態・名前・フォルダ・状態が変わった時刻を、`%LOCALAPPDATA%\andon\device\state.json` に書く（プロンプトや返事の中身は書かない）。状態が変わったときだけ、一時ファイル経由で置き換える。チェックを外したときと、andon を終了するときに、一時ファイルと合わせて消す。ファイルを読む側が開いていて消せなかったときは、読む側が閉じたあとか、次に起動したときに消す。ネットワークには送らない
 - 名前付きのイベント `Local\andon-exit` の合図を受けたら終了する（同じ Windows のセッションのプロセスなら、andon を終了できる）
 - 起動して少し後と、その後 1 日 1 回、`https://api.github.com/repos/tbshiki/andon/releases/latest` を取得して、新しいバージョンがあるかを確かめる。送るのは普通の HTTP の要求（User-Agent は `andon/<バージョン>`）だけで、セッションやファイルの情報は送らない。`-NoUpdateCheck` を付けたときと、`andon.ps1` の隣に `.git` があるときは確かめない
 - アップデートするかを尋ねる画面（通知のクリックか、トレイの「アップデート」で出る）で「アップデートする」を選んだときだけ、そのバージョンの `andon-<バージョン>.zip` を、このリポジトリの Release から落とす。使うのは、公開済みで immutable の Release だけ。zip が、Release が示す sha256 と同じかを確かめてから一時フォルダ（`%TEMP%\andon-update-*`）に展開し、新しいバージョンの `install.ps1` を実行するコンソールを開いて、andon は終了する
