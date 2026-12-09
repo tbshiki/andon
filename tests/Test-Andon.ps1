@@ -472,6 +472,41 @@ try {
     $deviceEntries[1].Status = 'idle'; $deviceEntries[1].Unread = $true
     Export-AndonDeviceState -Entries $deviceEntries -Now $deviceNow.AddMinutes(6) -Path $devicePath
     Assert-True (([IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8)) -cne $written) 'デバイス表示: 状態が変われば書き直す'
+    Assert-Equal ([int]([IO.File]::ReadAllBytes($devicePath)[0])) 0x7B 'デバイス表示: BOM を付けない（先頭のバイトは {）'
+    $deviceEntries[0].Name = 'Alpha'
+    Export-AndonDeviceState -Entries $deviceEntries -Now $deviceNow.AddMinutes(7) -Path $devicePath
+    Assert-True (([IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8)) -cmatch '"name":"Alpha"') 'デバイス表示: 大文字と小文字だけの違いでも書き直す'
+
+    # 読む側がファイルを開いたままのとき。andon の画面の部分と同じく、エラーで止めない設定（Continue）で呼ぶ
+    $deviceEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $deviceReader = New-Object IO.FileStream($devicePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $deviceEntries[0].Name = 'held'
+            Export-AndonDeviceState -Entries $deviceEntries -Now $deviceNow.AddMinutes(8) -Path $devicePath
+            Assert-True (([IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8)) -cmatch '"name":"Alpha"') 'デバイス表示: 読む側が開いているあいだは、置き換えられない'
+        }
+        finally { $deviceReader.Dispose() }
+        Export-AndonDeviceState -Entries $deviceEntries -Now $deviceNow.AddMinutes(9) -Path $devicePath
+        Assert-True (([IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8)) -cmatch '"name":"held"') 'デバイス表示: 置き換えられなかった分は、次に呼ばれたときに書く'
+
+        $deviceReader = New-Object IO.FileStream($devicePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            [IO.File]::WriteAllText($devicePath + '.tmp', 'x')
+            Remove-AndonDeviceState -Path $devicePath
+            Assert-True (Test-Path -LiteralPath $devicePath) 'デバイス表示: 読む側が開いているあいだは、消せない'
+            Assert-Equal $script:DeviceStateLeft $true 'デバイス表示: 消せなかったことを覚える'
+            Assert-True (-not (Test-Path -LiteralPath ($devicePath + '.tmp'))) 'デバイス表示: 一時ファイルも消す'
+        }
+        finally { $deviceReader.Dispose() }
+        Remove-AndonDeviceState -Path $devicePath
+        Assert-True (-not (Test-Path -LiteralPath $devicePath)) 'デバイス表示: 読む側が閉じたあとに呼び直すと、消える'
+        Assert-Equal $script:DeviceStateLeft $false 'デバイス表示: 消せたら、覚えた印を戻す'
+    }
+    finally { $ErrorActionPreference = $deviceEap }
+    Export-AndonDeviceState -Entries $deviceEntries -Now $deviceNow.AddMinutes(10) -Path $devicePath
+    Assert-True (Test-Path -LiteralPath $devicePath) 'デバイス表示: 消したあとは、中身が同じでも書き直す'
     Remove-AndonDeviceState -Path $devicePath
     Assert-True (-not (Test-Path -LiteralPath $devicePath)) 'デバイス表示: 消すとファイルがなくなる'
     Remove-AndonDeviceState -Path $devicePath
@@ -1093,6 +1128,10 @@ Assert-Equal (Test-AndonRunning -MutexName $mutexName) $false '調べるため�
 $andonText = Get-Content -LiteralPath (Join-Path $root 'andon.ps1') -Raw -Encoding UTF8
 Assert-True ($andonText.Contains("'Local\andon'")) 'andon.ps1 は、install.ps1 が見る mutex（Local\andon）を使う'
 Assert-True ($andonText.Contains("'Local\andon-exit'")) 'andon.ps1 は、install.ps1 が送る合図（Local\andon-exit）を受ける'
+Assert-True ($andonText -match '(?m)^\s+if \(\$script:DeviceExport\) \{ Export-AndonDeviceState -Entries \$entries -Now \$now \}\r?\n\s+elseif \(\$script:DeviceStateLeft\) \{ Remove-AndonDeviceState \}') 'デバイス表示: 書き出しがオフで、消せずに残ったファイルがあるあいだは、一覧を作るたびに消し直す'
+$deviceMutexAt = $andonText.IndexOf('if (-not $createdNew) { return }')
+$deviceStartupAt = $andonText.IndexOf('Remove-AndonDeviceState   # 起動したときに、前回の残りを消す')
+Assert-True ($deviceMutexAt -ge 0 -and $deviceStartupAt -gt $deviceMutexAt) 'デバイス表示: 起動したときに、前回の残りを消す。二重起動の確かめより後に置く（テストと 2 つ目の起動は、実際のファイルに触れない）'
 
 Write-Host '== VS Code がなくても起動する・セッションを映しているウィンドウを開く'
 Assert-Equal ($andonText.Contains("MessageBox]::Show('VS Code の code.cmd")) $false 'VS Code（code.cmd）が見つからなくても起動する（メッセージを出して終わらない）'

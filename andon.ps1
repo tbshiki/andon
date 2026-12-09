@@ -124,6 +124,7 @@ $script:AndonRepository = 'tbshiki/andon'
 
 $script:State = @{}        # pid -> エントリ
 $script:DeviceStateLast = $null   # デバイス表示用に最後に書いた状態（now を除く）。同じなら書き直さない（Export-AndonDeviceState）
+$script:DeviceStateLeft = $false   # デバイス表示用の状態ファイルを、消せずに残したか。真のあいだ、一覧を作るたびに消し直す（Remove-AndonDeviceState）
 
 function Get-JsonValue {
     param($Object, [string]$Name)
@@ -2421,8 +2422,9 @@ function Get-AndonDeviceStatePath {
 }
 
 function Export-AndonDeviceState {
-    <# デバイス表示用の状態を書く。中身が前と同じなら書かない（now は毎回変わるので、比べるときは外す）。
+    <# デバイス表示用の状態を、BOM なしの UTF-8 の JSON で書く。中身が前と同じなら書かない（now は毎回変わるので、比べるときは外す）。
        一時ファイルに書いてから置き換えるので、読む側が途中の内容を読むことはない。
+       読む側がファイルを開いていて置き換えられなかったときは、書いたことにしない。次に呼ばれたときに、もう一度書く。
        失敗しても andon は動き続ける。$Path はテストで書く先を変えるため #>
     param([object[]]$Entries, [datetime]$Now, [string]$Path = (Get-AndonDeviceStatePath))
     try {
@@ -2430,24 +2432,35 @@ function Export-AndonDeviceState {
         $json = $model | ConvertTo-Json -Depth 5 -Compress
         $model.Remove('now')
         $compare = $model | ConvertTo-Json -Depth 5 -Compress
-        if ($compare -eq $script:DeviceStateLast) { return }
+        # 名前やフォルダの、大文字と小文字だけの違いも、変わったものとして書く
+        if ($compare -ceq $script:DeviceStateLast) { return }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
         $tmp = $Path + '.tmp'
-        [IO.File]::WriteAllText($tmp, $json, [Text.Encoding]::UTF8)
-        Move-Item -LiteralPath $tmp -Destination $Path -Force
+        # [Text.Encoding]::UTF8 は BOM を付ける。BOM があると、JSON として読めない読み手がある
+        [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        # andon は $ErrorActionPreference を変えていないので、-ErrorAction Stop で、置き換えられなかったときを catch に入れる
+        Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
         $script:DeviceStateLast = $compare
     }
     catch { }
 }
 
 function Remove-AndonDeviceState {
-    <# デバイス表示用の状態ファイルを消す。書き出しをオフにしたときと、andon を終了するときに呼ぶ。
-       読む側は、ファイルが無いあいだ表示を止める。$Path はテストで書く先を変えるため #>
+    <# デバイス表示用の状態ファイルと、その一時ファイルを消す。起動したとき、書き出しをオフにしたとき、andon を終了するときに呼ぶ。
+       読む側は、ファイルが無いあいだ表示を止める。
+       読む側がファイルを開いていて消せなかったら、$script:DeviceStateLeft を真にする。真のあいだ、一覧を作るたびに呼び直す（Update-ListView）。
+       終了するときに消せなかった分は、次に起動したときに消す。$Path はテストで書く先を変えるため #>
     param([string]$Path = (Get-AndonDeviceStatePath))
-    try {
-        if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+    $left = $false
+    foreach ($file in $Path, ($Path + '.tmp')) {
+        try {
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction Stop }
+        }
+        catch { }
+        # 消せたかは、例外があったかではなく、ファイルが残っているかで決める
+        try { if (Test-Path -LiteralPath $file) { $left = $true } } catch { $left = $true }
     }
-    catch { }
+    $script:DeviceStateLeft = $left
     $script:DeviceStateLast = $null
 }
 
@@ -3247,6 +3260,7 @@ $script:OrcaRemoteIds = @($script:Settings.OrcaRemote)   # 選んだペアリン
 # 「dev サーバーは待機として出す」（D-171、D-172）。既定はオン。見分けに使う型を作れなければ、見分けない（シェル実行中のまま）
 $script:ServerIdle = $script:Settings.ServerIdle -ne $false
 $script:DeviceExport = $script:Settings.DeviceExport -eq $true   # デバイス表示用の状態を書き出すか（既定はオフ）
+Remove-AndonDeviceState   # 起動したときに、前回の残りを消す（andon が落ちたときや、読む側が開いていて消せなかったとき）。オンなら、最初の一覧で書き直す
 $script:ShellProbeReady = $false
 try { Initialize-ShellProbeType; $script:ShellProbeReady = $true } catch { $script:ShellProbeReady = $false }
 
@@ -3875,8 +3889,10 @@ function Update-ListView {
     }
     if ($tray.Text -ne $form.Text) { $tray.Text = $form.Text }
 
-    # デバイス表示用に、画面と同じ並びを書き出す（中身が変わったときだけ書く）
+    # デバイス表示用に、画面と同じ並びを書き出す（中身が変わったときだけ書く）。
+    # オフのときは、消せずに残ったファイルがあるあいだだけ、消し直す
     if ($script:DeviceExport) { Export-AndonDeviceState -Entries $entries -Now $now }
+    elseif ($script:DeviceStateLeft) { Remove-AndonDeviceState }
 }
 
 function Save-WindowSettings {
