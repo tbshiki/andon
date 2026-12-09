@@ -1701,6 +1701,14 @@ function Resolve-AndonTheme {
     return 'Light'
 }
 
+function Set-MenuRenderer {
+    <# メニューを描くものを入れる。$null なら、Windows の既定の描き方に戻す。
+       既定に戻すときに RenderMode へ ManagerRenderMode を入れると、前に入れたものがメニューの中に残る。次に同じものを入れても
+       「前と同じ」として何も起きず、ダークに戻したのに、メニューだけ明るいままになる。$null を入れれば、中に残らない #>
+    param($Menu, $Renderer)
+    $Menu.Renderer = $Renderer
+}
+
 function Get-ThemePalette {
     <# 色の組。Rows は、並び順（Get-Rank）ごとの行の背景（Back）、字（Fore）、太字（Bold）と、縦表示でマウスを乗せたときの背景（Hover。
        ライトは少し暗く、ダークは少し明るく。D-77）。RowLine は、縦表示の行の区切りの線。Tip、TipText、TipBorder は、マウスを乗せた行の
@@ -3491,8 +3499,7 @@ function Update-AndonTheme {
     $renderer = $null
     if ($dark) { $renderer = Get-DarkMenuRenderer }
     foreach ($m in @($trayMenu, $menu, $miTheme.DropDown, $miLocalSessions.DropDown, $miOrcaSessions.DropDown)) {
-        if ($renderer) { $m.Renderer = $renderer }
-        else { $m.RenderMode = [System.Windows.Forms.ToolStripRenderMode]::ManagerRenderMode }
+        Set-MenuRenderer -Menu $m -Renderer $renderer   # $null（ライトか、組み立てられなかったとき）なら、既定の描き方
     }
     Update-ListView
     $lv.Invalidate()
