@@ -1,16 +1,19 @@
 ﻿<#
 .SYNOPSIS
-andon のデバイス表示用ブリッジ。state.json を読み、USB シリアルで CoreS3 へ送る。
+andon のデバイス表示のブリッジ。state.json を読み、USB シリアルで端末（CoreS3 など）へ送る。
 
 .DESCRIPTION
 andon が %LOCALAPPDATA%\andon\device\state.json に書いた状態を、改行区切りの JSON で
 COM ポートへ送る。2 秒ごとにハートビートも送る。ネットワークは使わない。
 送る前に {"t":"who"} で名乗りを求め、{"t":"hello","device":"<名前>"} と答えた端末にだけ送る
-（protocol.md）。ほかの目的で挿した ESP32 のボードに、セッションの名前やフォルダを送らないため。
+（devices/protocol.md）。ほかの目的で挿した ESP32 のボードに、セッションの名前やフォルダを送らないため。
 USB を抜くと送信は止まり、繋ぎ直すとポートを探し直して再開する。
 state.json が無いあいだ（andon の書き出しがオフ、または andon 終了後）と、形が違うあいだは何も送らない
 （端末は 6 秒で接続待ちになる）。状態は、変わったときのほか、30 秒ごとにも送り直す。
-すでに動いていれば、何もせずに終了コード 2 で終わる。
+
+andon は、トレイのメニューの「外部デバイスに表示する」がオンのあいだ、このブリッジを -ParentPid 付きで動かす。
+ブリッジは、andon が終了したとき（落ちたときも）と、止める合図（名前付きのイベント）を受けたときに終了する。
+ほかのブリッジが動いていれば、10 秒待っても終わらなければ、終了コード 2 で終わる。
 
 .PARAMETER Port
 使う COM ポート（例: COM5）。省略すると Espressif の USB（VID_303A）から探す。
@@ -18,18 +21,25 @@ state.json が無いあいだ（andon の書き出しがオフ、または andon
 
 .PARAMETER PollMs
 state.json の変化を見る間隔（ミリ秒）。
+
+.PARAMETER ParentPid
+andon のプロセスの番号。このプロセスが終わったら、ブリッジも終了する。0 なら見ない（手で起動したとき）。
 #>
 [CmdletBinding()]
 param(
     [string]$Port = '',
     [ValidateRange(100, 5000)]
-    [int]$PollMs = 500
+    [int]$PollMs = 500,
+    [int]$ParentPid = 0
 )
 
 $ErrorActionPreference = 'Stop'
 
 $script:StatePath = Join-Path $env:LOCALAPPDATA 'andon\device\state.json'
 $script:LogPath = Join-Path $env:LOCALAPPDATA 'andon\device\bridge.log'
+# 二重起動を防ぐミューテックスと、andon が止めるときに送る合図。どちらも同じログオンのセッションの中だけ
+$script:MutexName = 'Local\andon-bridge'
+$script:StopEventName = 'Local\andon-device-bridge-stop'
 
 function Write-BridgeLog {
     param([string]$Text)
@@ -54,8 +64,41 @@ $script:RetrySilentSeconds = 300
 $script:RetryOpenFailedSeconds = 15
 # 状態が変わらなくても送り直す間隔。端末が状態の行を取りこぼしたり、端末だけが起動し直したりしても、戻るように
 $script:ResendSeconds = 30
-# 端末が受ける 1 行の上限（protocol.md）
+# 端末が受ける 1 行の上限（devices/protocol.md）
 $script:MaxLineBytes = 16384
+# Espressif の機器を WMI で探し直す間隔。COM ポートの一覧が変わったときは、すぐ探す（WMI は 1 回 0.5 秒ほどかかる）
+$script:PortScanSeconds = 60
+
+# 止めるかの判断に使うもの。メインの流れで入れる（テストでは入れない）
+$script:StopEvent = $null    # andon が止めるときに Set する、名前付きのイベント
+$script:Parent = $null       # andon のプロセス（HasExited を見る）
+$script:StopReason = ''      # 止めると決めた理由（空なら、まだ止めない）
+
+function Test-BridgeStop {
+    <# 止めるときなら $true。理由を $script:StopReason に残す #>
+    if ($script:StopReason) { return $true }
+    if ($script:StopEvent -and $script:StopEvent.WaitOne(0)) { $script:StopReason = '止める合図を受けた'; return $true }
+    if ($script:Parent -and $script:Parent.HasExited) { $script:StopReason = 'andon が終了した'; return $true }
+    return $false
+}
+
+function Wait-Bridge {
+    <# Milliseconds だけ待つ。そのあいだも、止める合図と andon の終了を 0.25 秒ごとに見る。止めるなら $true を返す #>
+    param([int]$Milliseconds)
+    $left = $Milliseconds
+    while ($true) {
+        if (Test-BridgeStop) { return $true }
+        if ($left -le 0) { return $false }
+        $step = [Math]::Min(250, $left)
+        if ($script:StopEvent) {
+            if ($script:StopEvent.WaitOne($step)) { $script:StopReason = '止める合図を受けた'; return $true }
+        }
+        else {
+            Start-Sleep -Milliseconds $step
+        }
+        $left -= $step
+    }
+}
 
 function Select-PortToTry {
     <# 試すポートを返す。Rejected は ポート -> 試し直してよくなる時刻（秒。Now と同じ時計）。
@@ -67,6 +110,14 @@ function Select-PortToTry {
     return @($Candidates | Where-Object {
         $_ -and ($Present -contains $_) -and -not ($Rejected.ContainsKey($_) -and $Now -lt $Rejected[$_])
     })
+}
+
+function Test-PortScanDue {
+    <# WMI で探し直すか。COM ポートの一覧（名前だけ。安く取れる）が前に探したときと違えばすぐ、同じなら ScanSeconds ごと #>
+    param([string[]]$Present, [string[]]$LastPresent, [double]$SinceScan, [double]$ScanSeconds = $script:PortScanSeconds)
+    $now = (@($Present) | Sort-Object) -join ','
+    $last = (@($LastPresent) | Sort-Object) -join ','
+    return ($now -cne $last) -or ($SinceScan -ge $ScanSeconds)
 }
 
 function Read-DeviceState {
@@ -102,8 +153,7 @@ function Find-DevicePort {
     <# Espressif（ESP32）の USB シリアルの COM ポートを、すべて返す。無ければ空 #>
     $ports = @()
     try {
-        $devices = Get-CimInstance Win32_PnPEntity -ErrorAction Stop |
-            Where-Object { $_.DeviceID -like 'USB\VID_303A*' -and $_.Name -match '\(COM(\d+)\)' }
+        $devices = Get-CimInstance Win32_PnPEntity -Filter "DeviceID LIKE 'USB\\VID_303A%'" -OperationTimeoutSec 10 -ErrorAction Stop
         foreach ($d in $devices) {
             if ($d.Name -match '\(COM(\d+)\)') { $ports += ('COM' + $Matches[1]) }
         }
@@ -121,13 +171,13 @@ function Get-HelloDevice {
         if (-not $t.StartsWith('{')) { continue }
         try { $doc = $t | ConvertFrom-Json -ErrorAction Stop } catch { continue }
         $name = $doc.device
-        if ($doc.t -eq 'hello' -and $name -is [string] -and $name -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$') { return $name }
+        if ($doc.t -ceq 'hello' -and $name -is [string] -and $name -cmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,31}\z') { return $name }
     }
     return $null
 }
 
 function Wait-DeviceHello {
-    <# 開いたポートに名乗りを求め、答えた端末の名前を返す。TimeoutMs のあいだに答えなければ $null #>
+    <# 開いたポートに名乗りを求め、答えた端末の名前を返す。TimeoutMs のあいだに答えなければ（止めるときも）$null #>
     param($Serial, [int]$TimeoutMs = $script:HelloTimeoutMs, [int]$StepMs = 100)
     $received = ''
     $elapsed = 0
@@ -141,7 +191,7 @@ function Wait-DeviceHello {
         $name = Get-HelloDevice $received
         if ($name) { return $name }
         if ($received.Length -gt 65536) { $received = $received.Substring($received.Length - 4096) }
-        Start-Sleep -Milliseconds $StepMs
+        if (Wait-Bridge $StepMs) { return $null }
         $elapsed += $StepMs
     }
     return $null
@@ -159,6 +209,12 @@ function Open-DevicePort {
     return $serial
 }
 
+function Close-DevicePort {
+    param($Serial)
+    try { if ($Serial) { $Serial.Close() } } catch { }
+    try { if ($Serial) { $Serial.Dispose() } } catch { }
+}
+
 function Send-Line {
     <# 1 行を送る。CoreS3 の USB シリアルの受け口は 256 バイトほどしか溜められないので、
        状態（数百バイト）を一度に送ると、画面を描いているあいだに溢れて、行が壊れる。
@@ -171,118 +227,155 @@ function Send-Line {
     }
 }
 
+function Connect-BridgeDevice {
+    <# Candidates のうち試してよいポートを順に開き、名乗った端末のポートを返す。無ければ $null。
+       Rejected（ポート -> 試し直してよくなる時刻）を更新する。名乗らなければ RetrySilentSeconds、
+       開けなければ RetryOpenFailedSeconds。ログは、断ったのが初めてのときだけ書く。Open はテストで差し替える #>
+    param([string[]]$Candidates, [hashtable]$Rejected, [string[]]$Present, [double]$Now,
+          [scriptblock]$Open = { param($Name) Open-DevicePort $Name })
+    foreach ($name in (Select-PortToTry $Candidates $Rejected $Present $Now)) {
+        if (Test-BridgeStop) { return $null }
+        $known = $Rejected.ContainsKey($name)
+        $s = $null
+        try {
+            $s = & $Open $name
+        }
+        catch {
+            if (-not $known) { Write-BridgeLog ('開けない: ' + $name + ' ' + $_.Exception.Message) }
+            $Rejected[$name] = $Now + $script:RetryOpenFailedSeconds
+            continue
+        }
+        $device = $null
+        try { $device = Wait-DeviceHello $s } catch { }
+        if ($device) {
+            $Rejected.Remove($name)
+            Write-BridgeLog ('接続: ' + $name + '（' + $device + '）')
+            return $s
+        }
+        Close-DevicePort $s
+        if (Test-BridgeStop) { return $null }   # 待っているあいだに止めると決めた。断ったことにはしない
+        if (-not $known) { Write-BridgeLog ('名乗らないので送らない: ' + $name) }
+        $Rejected[$name] = $Now + $script:RetrySilentSeconds
+    }
+    return $null
+}
+
+function New-BridgeContext {
+    <# 送った状態を覚えておくもの。繋ぎ直したら作り直す（ハートビートと今の状態を、すぐ送る） #>
+    return @{ LastSent = ''; LastSentAt = -1e9; LastHeartbeat = -1e9; StateOk = $false; LastProblem = '' }
+}
+
+function Invoke-BridgeTick {
+    <# 1 回分: 端末から届いたものを読み捨て、state.json を読み、要るならハートビートと状態を送る。
+       送ってよい状態があるあいだだけ、ハートビートを先に、状態をそのあとに送る。無いあいだは何も送らず、
+       端末は 6 秒で接続待ちになる。ポートの操作の失敗は例外のまま返す（呼ぶ側が閉じて探し直す） #>
+    param($Serial, [hashtable]$Context, [string]$StatePath, [double]$Now)
+    $null = $Serial.ReadExisting()
+    $state = Read-DeviceState $StatePath
+    switch ($state.Status) {
+        'ok' { $Context.StateOk = $true; $Context.LastProblem = '' }
+        'busy' { }   # この回は飛ばす。前の判断のまま
+        'missing' { $Context.StateOk = $false; $Context.LastSent = ''; $Context.LastProblem = '' }
+        default {
+            # 形が違う・大きすぎる。中身はセッションの名前やフォルダを含むので、ログには書かない
+            $Context.StateOk = $false
+            $Context.LastSent = ''
+            $problem = $state.Status + ' ' + $state.Bytes
+            if ($problem -ne $Context.LastProblem) {
+                if ($state.Status -eq 'toolarge') { Write-BridgeLog ('state.json が大きすぎるので送らない（' + $state.Bytes + ' バイト）') }
+                else { Write-BridgeLog ('state.json の形が違うので送らない（' + $state.Bytes + ' バイト）') }
+                $Context.LastProblem = $problem
+            }
+        }
+    }
+    if (-not $Context.StateOk) { return }
+    if ($Now - $Context.LastHeartbeat -ge 2) {
+        Send-Line $Serial ('{"t":"hb","now":' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + '}')
+        $Context.LastHeartbeat = $Now
+    }
+    if ($state.Status -eq 'ok' -and (Test-StateDue $state.Json $Context.LastSent ($Now - $Context.LastSentAt))) {
+        Send-Line $Serial ('{"t":"state","state":' + $state.Json + '}')
+        $Context.LastSent = $state.Json
+        $Context.LastSentAt = $Now
+    }
+}
+
 # テストからドットソースで読むときは、ここまで（関数だけを読む）
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-# 二重起動を防ぐ
-$mutex = New-Object System.Threading.Mutex($false, 'Local\andon-bridge')
-try { $owned = $mutex.WaitOne(0) }
+# 二重起動を防ぐ。andon を起動し直したときやアップデートのときは、前のブリッジが終わるまで少し待つ
+$mutex = New-Object System.Threading.Mutex($false, $script:MutexName)
+try { $owned = $mutex.WaitOne(10000) }
 catch [System.Threading.AbandonedMutexException] { $owned = $true }   # 前のブリッジが強制終了された
 if (-not $owned) {
-    Write-Host 'andon-bridge はすでに動いています。'
+    Write-BridgeLog 'ほかのブリッジが動いているので終了する'
+    Write-Host 'andon のブリッジは、すでに動いています。'
     $mutex.Dispose()
     exit 2
 }
+
+if ($ParentPid -gt 0) {
+    try { $script:Parent = [Diagnostics.Process]::GetProcessById($ParentPid) }
+    catch {
+        Write-BridgeLog ('andon（PID ' + $ParentPid + '）が見つからないので終了する')
+        $mutex.ReleaseMutex()
+        $mutex.Dispose()
+        exit 3
+    }
+}
+# 止める合図。andon は、この名前のイベントを開いて Set する。前の合図が残っていれば消す。
+# 立てたら立ったままの形にする（一度見たら消える形だと、どこかで見て捨てたときに、止まらなくなる）。
+# 前のブリッジが合図を見てミューテックスを放したあとに、ここで消すので、前のブリッジの止め方は変わらない
+$script:StopEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $script:StopEventName)
+[void]$script:StopEvent.Reset()
 
 Write-BridgeLog '起動'
 # 間隔は PC の時計ではなく経過で測る（夏時間の切り替えや時計の手直しで、時刻が戻っても止まらないように）
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $serial = $null
-$lastSent = ''
-$lastSentAt = -1e9
-$lastHeartbeat = -1e9
-$stateOk = $false
-$lastProblem = ''
-$rejected = @{}   # 名乗らなかった・開けなかったポート -> 試し直してよくなる時刻（$clock の秒）
+$context = New-BridgeContext
+$rejected = @{}        # 名乗らなかった・開けなかったポート -> 試し直してよくなる時刻（$clock の秒）
+$candidates = @()      # WMI で見つけた Espressif のポート
+$lastPresent = $null   # 前に WMI で探したときの COM ポートの一覧
+$lastScan = -1e9
 
 try {
-    while ($true) {
+    while (-not (Test-BridgeStop)) {
         try {
             # 繋がっていなければ、探して開き、名乗った端末にだけ繋ぐ
             if ($null -eq $serial -or -not $serial.IsOpen) {
+                Close-DevicePort $serial
                 $serial = $null
-                $candidates = @($Port)
-                if (-not $Port) { $candidates = @(Find-DevicePort) }
                 $present = @([System.IO.Ports.SerialPort]::GetPortNames())
-                foreach ($name in (Select-PortToTry $candidates $rejected $present $clock.Elapsed.TotalSeconds)) {
-                    $s = $null
-                    $known = $rejected.ContainsKey($name)   # 前にも断った（ログは 1 回だけ書く）
-                    try {
-                        $s = Open-DevicePort $name
-                    }
-                    catch {
-                        if (-not $known) { Write-BridgeLog ('開けない: ' + $name + ' ' + $_.Exception.Message) }
-                        $rejected[$name] = $clock.Elapsed.TotalSeconds + $script:RetryOpenFailedSeconds
-                        continue
-                    }
-                    $device = $null
-                    try { $device = Wait-DeviceHello $s } catch { }
-                    if ($device) {
-                        $serial = $s
-                        $rejected.Remove($name)
-                        Write-BridgeLog ('接続: ' + $name + '（' + $device + '）')
-                        break
-                    }
-                    if (-not $known) { Write-BridgeLog ('名乗らないので送らない: ' + $name) }
-                    $rejected[$name] = $clock.Elapsed.TotalSeconds + $script:RetrySilentSeconds
-                    try { $s.Close(); $s.Dispose() } catch { }
+                if ($Port) {
+                    $candidates = @($Port)
                 }
-                if (-not $serial) { Start-Sleep -Seconds 3; continue }
-                # 繋ぎ直したら、ハートビート（時計）と今の状態をすぐ送る
-                $lastSent = ''
-                $lastHeartbeat = -1e9
+                elseif ($null -eq $lastPresent -or (Test-PortScanDue $present $lastPresent ($clock.Elapsed.TotalSeconds - $lastScan))) {
+                    $candidates = @(Find-DevicePort)
+                    $lastPresent = $present
+                    $lastScan = $clock.Elapsed.TotalSeconds
+                }
+                $serial = Connect-BridgeDevice $candidates $rejected $present $clock.Elapsed.TotalSeconds
+                if (-not $serial) { [void](Wait-Bridge 3000); continue }
+                $context = New-BridgeContext
             }
-
-            # 端末から届いたもの（名乗りの残りなど）は読み捨てる
-            $null = $serial.ReadExisting()
-
-            $now = $clock.Elapsed.TotalSeconds
-            $state = Read-DeviceState $script:StatePath
-            switch ($state.Status) {
-                'ok' { $stateOk = $true; $lastProblem = '' }
-                'busy' { }   # この回は飛ばす。前の判断のまま
-                'missing' { $stateOk = $false; $lastSent = ''; $lastProblem = '' }
-                default {
-                    # 形が違う・大きすぎる。中身はセッションの名前やフォルダを含むので、ログには書かない
-                    $stateOk = $false
-                    $lastSent = ''
-                    $problem = $state.Status + ' ' + $state.Bytes
-                    if ($problem -ne $lastProblem) {
-                        if ($state.Status -eq 'toolarge') { Write-BridgeLog ('state.json が大きすぎるので送らない（' + $state.Bytes + ' バイト）') }
-                        else { Write-BridgeLog ('state.json の形が違うので送らない（' + $state.Bytes + ' バイト）') }
-                        $lastProblem = $problem
-                    }
-                }
-            }
-
-            # 送ってよい状態があるあいだだけ、ハートビートを先に、状態をそのあとに送る。
-            # 無いあいだは何も送らず、端末は 6 秒で接続待ちになる
-            if ($stateOk) {
-                if ($now - $lastHeartbeat -ge 2) {
-                    Send-Line $serial ('{"t":"hb","now":' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + '}')
-                    $lastHeartbeat = $now
-                }
-                if ($state.Status -eq 'ok' -and (Test-StateDue $state.Json $lastSent ($now - $lastSentAt))) {
-                    Send-Line $serial ('{"t":"state","state":' + $state.Json + '}')
-                    $lastSent = $state.Json
-                    $lastSentAt = $now
-                }
-            }
+            Invoke-BridgeTick $serial $context $script:StatePath $clock.Elapsed.TotalSeconds
         }
         catch {
             # ここに来るのはポートの操作の失敗（USB を抜いたなど）。閉じて、探し直す
             Write-BridgeLog ('送信で失敗: ' + $_.Exception.Message)
-            try { if ($serial) { $serial.Close() } } catch { }
-            try { if ($serial) { $serial.Dispose() } } catch { }
+            Close-DevicePort $serial
             $serial = $null
-            Start-Sleep -Seconds 2
+            $lastPresent = $null   # 抜いたなら一覧が変わる。すぐ探し直す
+            [void](Wait-Bridge 2000)
         }
-        Start-Sleep -Milliseconds $PollMs
+        [void](Wait-Bridge $PollMs)
     }
 }
 finally {
-    try { if ($serial) { $serial.Close() } } catch { }
-    Write-BridgeLog '終了'
+    Close-DevicePort $serial
+    if ($script:StopReason) { Write-BridgeLog ('終了（' + $script:StopReason + '）') } else { Write-BridgeLog '終了' }
+    try { $script:StopEvent.Dispose() } catch { }
     $mutex.ReleaseMutex()
     $mutex.Dispose()
 }
