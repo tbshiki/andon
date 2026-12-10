@@ -27,10 +27,10 @@
     「インストールされているアプリ」から消すとき（登録したアンインストールのコマンド）に付ける。
 
 .EXAMPLE
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+    例: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 .EXAMPLE
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\andon\install.ps1" -Uninstall
+    例: powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\andon\install.ps1" -Uninstall
 #>
 [CmdletBinding()]
 param(

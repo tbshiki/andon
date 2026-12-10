@@ -5,10 +5,10 @@
     失敗があれば終了コード 1 を返す。
 
 .EXAMPLE
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Andon.ps1
+    例: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Andon.ps1
 
 .EXAMPLE
-    pwsh -NoProfile -File .\tests\Test-Andon.ps1
+    例: pwsh -NoProfile -File .\tests\Test-Andon.ps1
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -75,6 +75,9 @@ foreach ($f in Get-ChildItem -LiteralPath $root -Filter '*.ps1' -Recurse -File -
     $rel = $f.FullName.Substring($root.Length + 1)
     $bytes = [IO.File]::ReadAllBytes($f.FullName)
     Assert-True ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) "$rel は UTF-8 BOM 付き"
+    # BOM が 2 つ付くと、先頭のコメントが壊れ、コメントの中の行がコマンドとして動く（2026-12-10 に、テストが自分自身を
+    # 起動し続けた）。コメントの中の例のコマンドは「例: 」で始めて、壊れても動かないようにしている
+    Assert-True (-not ($bytes.Length -ge 6 -and $bytes[3] -eq 0xEF -and $bytes[4] -eq 0xBB -and $bytes[5] -eq 0xBF)) "$rel の BOM は 1 つだけ"
     $text = [Text.Encoding]::UTF8.GetString($bytes)
     Assert-True (-not [regex]::IsMatch($text, "(?<!`r)`n")) "$rel の改行は CRLF"
 }
@@ -3189,16 +3192,43 @@ Assert-Equal ((ConvertFrom-OrcaRemoteSetting "$envA; env-b ;bad id;;$envA") -joi
 Assert-Equal "$((ConvertFrom-OrcaRemoteSetting $null).Count)|$((ConvertFrom-OrcaRemoteSetting 5).Count)|$((ConvertFrom-OrcaRemoteSetting '').Count)|$((ConvertFrom-OrcaRemoteSetting ((1..20 | ForEach-Object { "e$_" }) -join ';')).Count)" '0|0|0|16' '文字でない、空なら 0 個。16 個まで'
 
 # ---------------------------------------------------------------------------
-# デバイス表示（devices/ と andon-device-bridge.ps1）のテスト。名前がぶつからないよう、別のプロセスで動かす
+# デバイス表示（devices/ と andon-device-bridge.ps1）のテスト。名前がぶつからないよう、別のプロセスで動かす。
+# 子のプロセスは、時間を限って待ち、過ぎたら子孫ごと止める。テストの中からテストを起動し直すことはしない
+# （環境変数 ANDON_TEST_CHILD が付いた子では、子を起動しない）
+function Invoke-TestChild {
+    <# 子のプロセスを動かし、@{ Exit; Output } を返す。TimeoutSec を過ぎたら子孫ごと止め、Exit は -1 #>
+    param([string]$FilePath, [string[]]$ArgumentList, [int]$TimeoutSec = 300)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = ($ArgumentList | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['ANDON_TEST_CHILD'] = '1'
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEndAsync()
+    $err = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        try { Stop-ProcessTree -Id $p.Id -StartTime $p.StartTime } catch { }
+        try { $p.Kill() } catch { }
+        return @{ Exit = -1; Output = "（$TimeoutSec 秒で終わらなかったので止めた）" }
+    }
+    $p.WaitForExit()
+    return @{ Exit = $p.ExitCode; Output = ($out.Result + $err.Result) }
+}
+
 Write-Host '== デバイス表示: ブリッジ（tests/Test-DeviceBridge.ps1）'
-# Windows PowerShell 5.1 は、Stop のままだと、子が標準エラーに書いただけで止まるので、ここでは Continue にする
 $savedPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
+if ($env:ANDON_TEST_CHILD) {
+    Assert-True $false 'テストの子のプロセスの中で、さらにテストを起動しようとした（起動しない）'
+}
+else {
 $shellExe = (Get-Process -Id $PID).Path
-$bridgeOut = & $shellExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Test-DeviceBridge.ps1') 2>&1
-$bridgeExit = $LASTEXITCODE
-if ($bridgeExit -ne 0) { $bridgeOut | ForEach-Object { Write-Host "       $_" } }
-Assert-Equal $bridgeExit 0 'ブリッジのテストが通る'
+$bridge = Invoke-TestChild $shellExe @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'Test-DeviceBridge.ps1')) 120
+if ($bridge.Exit -ne 0) { $bridge.Output -split "`r?`n" | ForEach-Object { Write-Host "       $_" } }
+Assert-Equal $bridge.Exit 0 'ブリッジのテストが通る'
 
 Write-Host '== デバイス表示: 端末のプログラム（devices/tests/test_model.py）'
 # Python は、手元に無ければ飛ばす。CI（GITHUB_ACTIONS）では、無ければ失敗にする（黙って飛ばさない）。
@@ -3207,20 +3237,20 @@ $python = $null
 foreach ($name in 'python', 'py') {
     $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $cmd) { continue }
-    try { $major = & $cmd.Source -c 'import sys; print(sys.version_info[0])' 2>$null } catch { $major = $null }
-    if ("$major".Trim() -eq '3') { $python = $cmd.Source; break }
+    $probe = Invoke-TestChild $cmd.Source @('-c', 'import sys; print(sys.version_info[0])') 30
+    if ($probe.Exit -eq 0 -and "$($probe.Output)".Trim() -eq '3') { $python = $cmd.Source; break }
 }
 if ($python) {
-    $pyOut = & $python -I (Join-Path $root 'devices\tests\test_model.py') 2>&1
-    $pyExit = $LASTEXITCODE
-    if ($pyExit -ne 0) { $pyOut | ForEach-Object { Write-Host "       $_" } }
-    Assert-Equal $pyExit 0 '端末のプログラムのテストが通る'
+    $py = Invoke-TestChild $python @('-I', (Join-Path $root 'devices\tests\test_model.py')) 300
+    if ($py.Exit -ne 0) { $py.Output -split "`r?`n" | ForEach-Object { Write-Host "       $_" } }
+    Assert-Equal $py.Exit 0 '端末のプログラムのテストが通る'
 }
 elseif ($env:GITHUB_ACTIONS -eq 'true') {
     Assert-True $false '端末のプログラムのテスト: CI に Python 3 が無い'
 }
 else {
     Write-Host '[SKIP] Python 3 が無いので、端末のプログラムのテストを飛ばす' -ForegroundColor Yellow
+}
 }
 $ErrorActionPreference = $savedPreference
 
