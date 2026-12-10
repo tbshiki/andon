@@ -3189,6 +3189,42 @@ Assert-Equal ((ConvertFrom-OrcaRemoteSetting "$envA; env-b ;bad id;;$envA") -joi
 Assert-Equal "$((ConvertFrom-OrcaRemoteSetting $null).Count)|$((ConvertFrom-OrcaRemoteSetting 5).Count)|$((ConvertFrom-OrcaRemoteSetting '').Count)|$((ConvertFrom-OrcaRemoteSetting ((1..20 | ForEach-Object { "e$_" }) -join ';')).Count)" '0|0|0|16' '文字でない、空なら 0 個。16 個まで'
 
 # ---------------------------------------------------------------------------
+# デバイス表示（devices/ と andon-device-bridge.ps1）のテスト。名前がぶつからないよう、別のプロセスで動かす
+Write-Host '== デバイス表示: ブリッジ（tests/Test-DeviceBridge.ps1）'
+# Windows PowerShell 5.1 は、Stop のままだと、子が標準エラーに書いただけで止まるので、ここでは Continue にする
+$savedPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$shellExe = (Get-Process -Id $PID).Path
+$bridgeOut = & $shellExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Test-DeviceBridge.ps1') 2>&1
+$bridgeExit = $LASTEXITCODE
+if ($bridgeExit -ne 0) { $bridgeOut | ForEach-Object { Write-Host "       $_" } }
+Assert-Equal $bridgeExit 0 'ブリッジのテストが通る'
+
+Write-Host '== デバイス表示: 端末のプログラム（devices/tests/test_model.py）'
+# Python は、手元に無ければ飛ばす。CI（GITHUB_ACTIONS）では、無ければ失敗にする（黙って飛ばさない）。
+# Windows の python.exe は、入っていなくても Microsoft Store を開く入口のことがあるので、動かして版を確かめる
+$python = $null
+foreach ($name in 'python', 'py') {
+    $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cmd) { continue }
+    try { $major = & $cmd.Source -c 'import sys; print(sys.version_info[0])' 2>$null } catch { $major = $null }
+    if ("$major".Trim() -eq '3') { $python = $cmd.Source; break }
+}
+if ($python) {
+    $pyOut = & $python -I (Join-Path $root 'devices\tests\test_model.py') 2>&1
+    $pyExit = $LASTEXITCODE
+    if ($pyExit -ne 0) { $pyOut | ForEach-Object { Write-Host "       $_" } }
+    Assert-Equal $pyExit 0 '端末のプログラムのテストが通る'
+}
+elseif ($env:GITHUB_ACTIONS -eq 'true') {
+    Assert-True $false '端末のプログラムのテスト: CI に Python 3 が無い'
+}
+else {
+    Write-Host '[SKIP] Python 3 が無いので、端末のプログラムのテストを飛ばす' -ForegroundColor Yellow
+}
+$ErrorActionPreference = $savedPreference
+
+# ---------------------------------------------------------------------------
 $passed = $script:Count - $script:Failures
 Write-Host ''
 Write-Host "$passed / $($script:Count) passed"
