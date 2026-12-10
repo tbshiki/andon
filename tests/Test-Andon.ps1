@@ -1742,6 +1742,46 @@ $tipSetToolTip = @($andonAst.FindAll({ param($n) $n -is [System.Management.Autom
 Assert-Equal $tipSetToolTip.Count 0 'Windows Forms の ToolTip を一覧に付けない（付けた文字を変えると、ToolTip が自分の窓を壊す）'
 Assert-True ((Get-AndonFunctionText 'Get-DarkMenuRenderer') -match 'Add-Type -ReferencedAssemblies \(Get-FormsTypeReferences\) ') 'ダークのメニューを描く型も、同じ参照で組み立てる'
 
+Write-Host '== andon.ps1: メニューを描くものの入れ替え（Set-MenuRenderer）'
+# ダークのメニューを描くものは 1 回だけ作って使い回すので、テストでも同じものを入れ直す
+$menuRenderer = New-Object System.Windows.Forms.ToolStripProfessionalRenderer
+$menuManager = [System.Windows.Forms.ToolStripRenderMode]::ManagerRenderMode
+$menuCustom = [System.Windows.Forms.ToolStripRenderMode]::Custom
+$menuTop = New-Object System.Windows.Forms.ContextMenuStrip
+$menuParent = New-Object System.Windows.Forms.ToolStripMenuItem('parent')
+[void]$menuParent.DropDownItems.Add('child')
+[void]$menuTop.Items.Add($menuParent)
+$menuSub = $menuParent.DropDown
+$menuSteps = @(
+    @{ Dark = $true; Text = 'ダークにすると、渡したもので描く' }
+    @{ Dark = $false; Text = 'ライトに戻すと、既定の描き方に戻る' }
+    @{ Dark = $true; Text = 'ダークに戻すと、同じものを入れ直しても、また渡したもので描く' }
+    @{ Dark = $false; Text = 'もう一度ライトに戻しても、既定の描き方に戻る' }
+    @{ Dark = $true; Text = '何度切り替えても、ダークでは渡したもので描く' }
+)
+foreach ($step in $menuSteps) {
+    $given = $null
+    if ($step.Dark) { $given = $menuRenderer }
+    foreach ($m in $menuTop, $menuSub) { Set-MenuRenderer -Menu $m -Renderer $given }
+    if ($step.Dark) {
+        Assert-True ($menuTop.RenderMode -eq $menuCustom -and [object]::ReferenceEquals($menuTop.Renderer, $menuRenderer)) ('メニュー: ' + $step.Text)
+        Assert-True ($menuSub.RenderMode -eq $menuCustom -and [object]::ReferenceEquals($menuSub.Renderer, $menuRenderer)) ('サブメニュー: ' + $step.Text)
+    }
+    else {
+        Assert-True ($menuTop.RenderMode -eq $menuManager -and -not [object]::ReferenceEquals($menuTop.Renderer, $menuRenderer)) ('メニュー: ' + $step.Text)
+        Assert-True ($menuSub.RenderMode -eq $menuManager -and -not [object]::ReferenceEquals($menuSub.Renderer, $menuRenderer)) ('サブメニュー: ' + $step.Text)
+    }
+}
+$menuPlain = New-Object System.Windows.Forms.ContextMenuStrip
+Set-MenuRenderer -Menu $menuPlain -Renderer $null
+Assert-True ($menuPlain.RenderMode -eq $menuManager -and $null -ne $menuPlain.Renderer) '初めからライト（か、ダークのものを組み立てられなかった）なら、既定の描き方のまま'
+Set-MenuRenderer -Menu $menuPlain -Renderer $menuRenderer
+Assert-True ([object]::ReferenceEquals($menuPlain.Renderer, $menuRenderer)) '既定の描き方のあとでも、ダークにできる'
+$menuTop.Dispose()
+$menuPlain.Dispose()
+$themeApply = Get-AndonFunctionText 'Update-AndonTheme'
+Assert-True ($themeApply.Contains('Set-MenuRenderer -Menu $m -Renderer $renderer') -and -not $themeApply.Contains('RenderMode')) 'テーマを塗るときは、メニューを描くものを Set-MenuRenderer で入れ替える（RenderMode で既定に戻さない）'
+
 Write-Host '== andon.ps1: セッションのグループの扱い（D-156〜D-162）'
 $localSessionsAdd = $andonText.IndexOf('$trayMenu.Items.Add($miLocalSessions)')
 $orcaSessionsAdd = $andonText.IndexOf('$trayMenu.Items.Add($miOrcaSessions)')
