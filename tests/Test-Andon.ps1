@@ -3089,6 +3089,9 @@ $holdLock = {
     if (-not $m.WaitOne(10000)) { return }
     $Shared.Ready = $true
     Start-Sleep -Milliseconds $Shared.Ms
+    # 持っているあいだに、記録を消す（SessionEnd の hook）か、読めない中身にする
+    if ($Shared.Delete) { [IO.File]::Delete($Shared.Delete) }
+    if ($Shared.Break) { [IO.File]::WriteAllText($Shared.Break, '{ broken') }
     $Shared.Released = $true
     if (-not $Shared.Abandon) { $m.ReleaseMutex() }
     $m.Dispose()
@@ -3168,6 +3171,24 @@ try {
     Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionEnd') -StateDir $raceTmp -At 800 -GetProcesses { }
     Stop-Aside $aside
     Assert-True (-not (Test-Path -LiteralPath $racePath)) '記録が一瞬読まれていても、SessionEnd で消す'
+
+    # ミューテックスを待つあいだに、SessionEnd の hook が記録を消す（Codex を閉じるのと同時に届いたイベント）
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't4') -StateDir $raceTmp -At 900 -SelfId 4 -GetProcesses { $hostProcs }
+    Assert-Equal "$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'busy|900|2' '（準備）Codex のプロセスが分かっている記録がある'
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Delete = $racePath })
+    $aside = Start-Aside -Script $holdLock -Shared $shared
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't4') -StateDir $raceTmp -At 890 -SelfId 4 -GetProcesses { $hostProcs }
+    Stop-Aside $aside
+    Assert-Equal "$($shared.Released)|$(Get-RaceText)|$(Get-RaceTmpCount)" 'True|null|0' '待つあいだに消された記録を、作り直さない'
+    # 記録がまだ無いセッションの最初のイベントは書く。読めない中身になった記録は、書き直す
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't5') -StateDir $raceTmp -At 1000 -SelfId 4 -GetProcesses { $hostProcs }
+    Assert-Equal (Get-RaceText) 'busy|1000' '消されたあとの新しいイベントは、記録を作る'
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Break = $racePath })
+    $aside = Start-Aside -Script $holdLock -Shared $shared
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't5') -StateDir $raceTmp -At 1100 -SelfId 4 -GetProcesses { $hostProcs }
+    Stop-Aside $aside
+    Assert-Equal "$($shared.Released)|$(Get-RaceText)" 'True|idle|1100' '待つあいだに読めない中身になった記録は、書き直す'
+    Remove-Item -LiteralPath $racePath -Force
 
     # 途中で止められた hook の一時ファイルを、andon が片付ける。新しいものは、書いている途中かもしれないので残す
     foreach ($n in @('old', 'new')) { [IO.File]::WriteAllText((Join-Path $raceTmp "s9.json.$n.tmp"), '{}') }
