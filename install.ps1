@@ -49,8 +49,9 @@ function Get-AndonPayload {
        - install.cmd: ダブルクリックで install.ps1 を実行する入口
        - README.txt: zip を開いた人が読む、入れ方の説明
        - andon-codex-hook.ps1: Codex の hooks から呼ばれ、Codex のセッションの状態を書く。名前を変えない
-         （利用者の ~/.codex/hooks.json に、インストール先のこのファイルのパスが書かれ、Codex はそれを信頼している） #>
-    return @('andon.ps1', 'install.ps1', 'install.cmd', 'README.txt', 'andon.ico', 'LICENSE', 'andon-codex-hook.ps1')
+         （利用者の ~/.codex/hooks.json に、インストール先のこのファイルのパスが書かれ、Codex はそれを信頼している）
+       - andon-device-bridge.ps1: 外部デバイスへの表示のブリッジ。andon が、トレイのメニューで選ばれているあいだ動かす #>
+    return @('andon.ps1', 'install.ps1', 'install.cmd', 'README.txt', 'andon.ico', 'LICENSE', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1')
 }
 
 function New-AndonPackage {
@@ -447,6 +448,8 @@ try {
 
     if ($Uninstall) {
         if (-not (Stop-RunningAndon)) { Write-Host $notStopped -ForegroundColor Red; Exit-Install 1 }
+        # 外部デバイスへの表示のブリッジは、andon が終わると自分で終わる。終わる前に下でログのフォルダを消すと、作り直されるので待つ
+        [void](Wait-AndonExit -MutexName 'Local\andon-bridge' -TimeoutSec 5)
         foreach ($lnk in @($layout.StartMenu, $layout.Startup)) {
             if (Remove-AndonShortcut -Path $lnk) { Write-Host "消しました: $lnk" }
         }

@@ -2472,6 +2472,120 @@ function Remove-AndonDeviceState {
     $script:DeviceStateLast = $null
 }
 
+# 外部デバイスへの表示のブリッジ（andon-device-bridge.ps1）。状態ファイルを読み、USB シリアルで端末へ送る別のプロセス。
+# andon は、トレイのメニューの「外部デバイスに表示する」がオンのあいだ動かし、終わったら間を空けて起動し直す
+$script:DeviceBridgeStopSec = 5   # 合図を送ってから、プロセスを止めるまで
+
+function New-DeviceBridgeStartInfo {
+    <# ブリッジを、ウィンドウを出さずに起動する情報。ブリッジは -ParentPid のプロセス（andon）が終わると自分で終わる。
+       andon を PowerShell 7 で動かしていても Windows PowerShell 5.1 で動かす。7 のモジュールのパスを 5.1 に引き継がない
+       （install.ps1 の Start-Andon と同じ理由）。作業フォルダは、消したり置き換えたりするインストール先にしない #>
+    param([string]$ScriptPath, [int]$ParentPid)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' + (ConvertTo-ArgumentString $ScriptPath) + " -ParentPid $ParentPid"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WorkingDirectory = $env:USERPROFILE
+    $psi.EnvironmentVariables.Remove('PSModulePath')
+    return $psi
+}
+
+function New-DeviceBridgeState {
+    <# ブリッジの様子。Process は動かしているプロセス、StopAt は止める合図を送った時刻（送っていなければ $null）、
+       NextStart はそれより前には起動し直さない時刻、Failures は続けて落ちた回数 #>
+    return @{ Process = $null; StartedAt = [datetime]::MinValue; StopAt = $null; NextStart = [datetime]::MinValue; Failures = 0 }
+}
+
+function Get-DeviceBridgeRetryDelay {
+    <# ブリッジを起動し直すまでの秒数。続けて落ちるほど長くする（5、10、20 秒…、5 分まで）。
+       終了コード 2 は、ほかのブリッジ（手で動かしたものなど）が動いているので、60 秒より短くしない #>
+    param([int]$Failures, $ExitCode = $null)
+    $delay = [Math]::Min(300, 5 * [Math]::Pow(2, [Math]::Min(10, [Math]::Max(0, $Failures - 1))))
+    if ($ExitCode -eq 2) { $delay = [Math]::Max(60, $delay) }
+    return [int]$delay
+}
+
+function Send-DeviceBridgeStop {
+    <# ブリッジに、終わるよう合図する。合図を受けるブリッジがなければ（起動の途中など）$false #>
+    param([string]$EventName = 'Local\andon-device-bridge-stop')
+    $e = $null
+    try {
+        if (-not [System.Threading.EventWaitHandle]::TryOpenExisting($EventName, [ref]$e)) { return $false }
+        return $e.Set()
+    }
+    catch { return $false }
+    finally { if ($e) { $e.Dispose() } }
+}
+
+function Update-DeviceBridge {
+    <# ブリッジを、$Wanted（外部デバイスに表示するか）に合わせる。timer から繰り返し呼ぶ。待たない。
+       - 動かすとき: 動いていなければ起動する。落ちたら、間を空けて起動し直す
+       - 止めるとき: 合図を送り、$script:DeviceBridgeStopSec たっても終わらなければ、プロセスを止める
+       $Bridge は New-DeviceBridgeState の結果。$Start はプロセスを起動して返し、$Signal は合図を送る（テストで差し替える） #>
+    param([hashtable]$Bridge, [bool]$Wanted, [datetime]$Now, [scriptblock]$Start, [scriptblock]$Signal = { [void](Send-DeviceBridgeStop) })
+    if ($Bridge.Process -and $Bridge.Process.HasExited) {
+        $exitCode = $null
+        try { $exitCode = $Bridge.Process.ExitCode } catch { }
+        try { $Bridge.Process.Dispose() } catch { }
+        $Bridge.Process = $null
+        if ($null -ne $Bridge.StopAt) {
+            # andon が止めた
+            $Bridge.StopAt = $null
+            $Bridge.Failures = 0
+            $Bridge.NextStart = [datetime]::MinValue
+        }
+        else {
+            if (($Now - $Bridge.StartedAt).TotalSeconds -ge 60) { $Bridge.Failures = 0 }   # しばらく動いていた
+            $Bridge.Failures++
+            $Bridge.NextStart = $Now.AddSeconds((Get-DeviceBridgeRetryDelay -Failures $Bridge.Failures -ExitCode $exitCode))
+        }
+    }
+    if ($Bridge.Process) {
+        if (-not $Wanted -and $null -eq $Bridge.StopAt) {
+            $Bridge.StopAt = $Now
+            try { & $Signal } catch { }
+        }
+        # 止める途中でオンに戻したときも、いったん終わるのを待ってから起動し直す
+        elseif ($null -ne $Bridge.StopAt -and ($Now - $Bridge.StopAt).TotalSeconds -ge $script:DeviceBridgeStopSec) {
+            try { $Bridge.Process.Kill() } catch { }
+        }
+        return
+    }
+    if (-not $Wanted) {
+        # オフにしてオンにし直したら、待たずに起動する
+        $Bridge.Failures = 0
+        $Bridge.NextStart = [datetime]::MinValue
+        return
+    }
+    if ($Now -lt $Bridge.NextStart) { return }
+    try {
+        $Bridge.Process = & $Start
+        $Bridge.StartedAt = $Now
+    }
+    catch {
+        $Bridge.Process = $null
+        $Bridge.Failures++
+        $Bridge.NextStart = $Now.AddSeconds((Get-DeviceBridgeRetryDelay -Failures $Bridge.Failures))
+    }
+}
+
+function Stop-DeviceBridge {
+    <# andon を終了するときに、ブリッジを止めて待つ。$WaitMs で終わらなければ、プロセスを止める。
+       andon のプロセスが終わればブリッジは自分で終わるが、対話で使っているシェルで動かした andon では、シェルが残るため #>
+    param([hashtable]$Bridge, [int]$WaitMs = 2000, [scriptblock]$Signal = { [void](Send-DeviceBridgeStop) })
+    if (-not $Bridge -or -not $Bridge.Process) { return }
+    try {
+        if (-not $Bridge.Process.HasExited) {
+            try { & $Signal } catch { }
+            if (-not $Bridge.Process.WaitForExit($WaitMs)) { $Bridge.Process.Kill() }
+        }
+    }
+    catch { }
+    try { $Bridge.Process.Dispose() } catch { }
+    $Bridge.Process = $null
+}
+
 function ConvertFrom-OrcaRemoteSetting {
     <# 設定に覚えた、選んだペアリング先の ID の並び（; 区切り）を、ID の配列にする。形の違うものと重なりは除く。16 個まで #>
     param($Value)
@@ -2619,6 +2733,14 @@ public static class AndonThemeNative {
     public static IntPtr GetListViewHeader(IntPtr listView) { return SendMessage(listView, 0x101F, IntPtr.Zero, IntPtr.Zero); }
 }
 '@
+}
+
+function Sync-DeviceBridge {
+    <# ブリッジを、「外部デバイスに表示する」に合わせる #>
+    Update-DeviceBridge -Bridge $script:DeviceBridge -Wanted $script:DeviceExport -Now (Get-Date) -Start {
+        $path = Join-Path $script:ScriptDir 'andon-device-bridge.ps1'
+        [Diagnostics.Process]::Start((New-DeviceBridgeStartInfo -ScriptPath $path -ParentPid $PID))
+    }
 }
 
 function Start-Poll {
@@ -3237,8 +3359,8 @@ $miOrcaRemote = New-Object System.Windows.Forms.ToolStripMenuItem('Orca のリ�
 # 返事が終わって dev サーバーだけが動いているセッションを、確認したあと待機として出す（D-171、D-172）
 $miServerIdle = New-Object System.Windows.Forms.ToolStripMenuItem('dev サーバーは待機として出す')
 [void]$trayMenu.Items.Add($miServerIdle)
-# デバイス表示（USB で繋いだ小型画面など）用の状態を、ローカルのファイルに書き出す
-$miDevice = New-Object System.Windows.Forms.ToolStripMenuItem('デバイス表示用の状態を書き出す')
+# 外部デバイス（USB で繋いだ小型画面など）に表示する。状態をローカルのファイルに書き出し、ブリッジが端末へ送る
+$miDevice = New-Object System.Windows.Forms.ToolStripMenuItem('外部デバイスに表示する')
 [void]$trayMenu.Items.Add($miDevice)
 $miTheme = New-Object System.Windows.Forms.ToolStripMenuItem('テーマ')
 $miThemeItems = @()
@@ -3267,7 +3389,8 @@ $script:OrcaMode = $sessionModes.Orca
 $script:OrcaRemoteIds = @($script:Settings.OrcaRemote)   # 選んだペアリング先。既定は、どれも選んでいない
 # 「dev サーバーは待機として出す」（D-171、D-172）。既定はオン。見分けに使う型を作れなければ、見分けない（シェル実行中のまま）
 $script:ServerIdle = $script:Settings.ServerIdle -ne $false
-$script:DeviceExport = $script:Settings.DeviceExport -eq $true   # デバイス表示用の状態を書き出すか（既定はオフ）
+$script:DeviceExport = $script:Settings.DeviceExport -eq $true   # 外部デバイスに表示するか（既定はオフ）
+$script:DeviceBridge = New-DeviceBridgeState   # ブリッジの様子。timer が、上の値に合わせて起動し、止める
 Remove-AndonDeviceState   # 起動したときに、前回の残りを消す（andon が落ちたときや、読む側が開いていて消せなかったとき）。オンなら、最初の一覧で書き直す
 $script:ShellProbeReady = $false
 try { Initialize-ShellProbeType; $script:ShellProbeReady = $true } catch { $script:ShellProbeReady = $false }
@@ -4315,12 +4438,13 @@ $miServerIdle.Add_Click({
         Update-ShellIdle -Entries @($script:State.Values) -AutoIdle $script:ServerIdle
         Update-ListView
     })
-# 「デバイス表示用の状態を書き出す」を切り替えたら、覚えて、オンならすぐ書き出し、オフなら消す
+# 「外部デバイスに表示する」を切り替えたら、覚えて、オンなら状態をすぐ書き出してブリッジを起動し、オフなら消してブリッジを止める
 $miDevice.Add_Click({
         $script:DeviceExport = -not $script:DeviceExport
         try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ DeviceExport = [int]$script:DeviceExport }) }
-        catch { }   # 覚えられなくても、今の andon の書き出しは変える
+        catch { }   # 覚えられなくても、今の andon の表示は変える
         if ($script:DeviceExport) { Update-ListView } else { Remove-AndonDeviceState }
+        try { Sync-DeviceBridge } catch { }
     })
 # 縦表示を切り替えたら、覚えて一覧を入れ替える
 $miVertical.Add_Click({
@@ -4433,6 +4557,8 @@ $timer.Add_Tick({
             try { Update-UpdateCheck -Now (Get-Date) } catch { }
             if ($script:Exiting) { return }   # 新しい版の install.ps1 を起動して、終わるところ
         }
+        # 外部デバイスへの表示のブリッジ。落ちていたら起動し直す。失敗しても状態の表示は続ける
+        try { Sync-DeviceBridge } catch { }
         # 「Windows に合わせる」なら、Windows のアプリ モードが変わったかを 2 秒ごとに見る。失敗しても状態の表示は続ける
         if ($script:ThemeChoice -eq 'System' -and (Get-Date) -ge $script:NextThemeCheck) {
             $script:NextThemeCheck = (Get-Date).AddSeconds(2)
@@ -4528,6 +4654,8 @@ $form.Add_FormClosed({
         $script:OrcaTimer.Stop()
         try { Stop-OrcaTabSwitch } catch { }
         try { Stop-OrcaRemotePoll } catch { }
+        # 次に起動した andon のブリッジとぶつからないよう、mutex を放す前に止める
+        try { Stop-DeviceBridge -Bridge $script:DeviceBridge } catch { }
         # マウスを乗せた行の中身を出す窓も片付ける
         $hoverShowTimer.Stop()
         $hoverHideTimer.Stop()

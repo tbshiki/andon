@@ -519,6 +519,131 @@ finally {
     if (Test-Path -LiteralPath $deviceDir) { Remove-Item -LiteralPath $deviceDir -Recurse -Force }
 }
 
+# ---------------------------------------------------------------------------
+Write-Host '== 外部デバイスへの表示: ブリッジの起動・停止（Update-DeviceBridge など）'
+function New-FakeBridgeProcess {
+    $p = New-Object PSObject -Property @{ HasExited = $false; ExitCode = $null; Killed = 0; Disposed = $false; ExitsInTime = $true }
+    $p | Add-Member ScriptMethod Kill { $this.Killed++; $this.HasExited = $true }
+    $p | Add-Member ScriptMethod Dispose { $this.Disposed = $true }
+    $p | Add-Member ScriptMethod WaitForExit { param($ms) if ($this.ExitsInTime) { $this.HasExited = $true }; return $this.ExitsInTime }
+    return $p
+}
+$b0 = [datetime]'2026-01-01T00:00:00'
+$bridgeLog = New-Object System.Collections.Generic.List[string]
+$bridgeStart = { $bridgeLog.Add('start'); New-FakeBridgeProcess }
+$bridgeSignal = { $bridgeLog.Add('stop') }
+function Step-Bridge { param($Bridge, [bool]$Wanted, [double]$At) Update-DeviceBridge -Bridge $Bridge -Wanted $Wanted -Now $b0.AddSeconds($At) -Start $bridgeStart -Signal $bridgeSignal }
+
+$bridge = New-DeviceBridgeState
+Step-Bridge $bridge $false 0
+Assert-Equal "$($bridgeLog -join ',')|$($null -eq $bridge.Process)" '|True' 'オフなら、ブリッジを起動しない'
+Step-Bridge $bridge $true 1
+Step-Bridge $bridge $true 2
+Assert-Equal ($bridgeLog -join ',') 'start' 'オンなら起動する。動いているあいだは、もう 1 つ起動しない'
+$proc = $bridge.Process
+Step-Bridge $bridge $false 10
+Step-Bridge $bridge $false 11
+Assert-Equal "$($bridgeLog -join ',')|$($proc.Killed)" 'start,stop|0' 'オフにしたら、止める合図を 1 回だけ送る（すぐにはプロセスを止めない）'
+Step-Bridge $bridge $false 14.9
+Assert-Equal $proc.Killed 0 '合図を送ってから 5 秒は待つ'
+Step-Bridge $bridge $false 15
+Assert-Equal $proc.Killed 1 '合図から 5 秒たっても終わらなければ、プロセスを止める'
+Step-Bridge $bridge $false 16
+Assert-Equal "$($null -eq $bridge.Process)|$($proc.Disposed)|$($bridge.Failures)" 'True|True|0' '終わったら片付ける。andon が止めたものは、落ちたことにしない'
+
+# 止める途中でオンに戻す
+$bridgeLog.Clear()
+$bridge = New-DeviceBridgeState
+Step-Bridge $bridge $true 0
+$proc = $bridge.Process
+Step-Bridge $bridge $false 1
+Step-Bridge $bridge $true 2
+Assert-Equal ($bridgeLog -join ',') 'start,stop' '止める途中でオンに戻しても、前のブリッジが終わるまで、次を起動しない'
+$proc.HasExited = $true
+Step-Bridge $bridge $true 3
+Assert-Equal "$($bridgeLog -join ',')|$($bridge.Failures)" 'start,stop,start|0' '前のブリッジが終わったら、すぐ起動し直す'
+$proc = $bridge.Process
+Step-Bridge $bridge $true 60
+Assert-Equal $proc.Killed 0 '起動し直したブリッジは、止めない'
+$bridge = New-DeviceBridgeState
+Step-Bridge $bridge $true 0
+$proc = $bridge.Process
+Step-Bridge $bridge $false 1
+Step-Bridge $bridge $true 6
+Assert-Equal $proc.Killed 1 '止める途中でオンに戻したときも、5 秒で終わらなければ止める'
+
+# 落ちたとき
+$bridgeLog.Clear()
+$bridge = New-DeviceBridgeState
+Step-Bridge $bridge $true 0
+$bridge.Process.ExitCode = 1; $bridge.Process.HasExited = $true
+Step-Bridge $bridge $true 1
+Step-Bridge $bridge $true 5.9
+Assert-Equal ($bridgeLog -join ',') 'start' '落ちたら、すぐには起動し直さない'
+Step-Bridge $bridge $true 6
+Assert-Equal ($bridgeLog -join ',') 'start,start' '5 秒後に起動し直す'
+$bridge.Process.ExitCode = 1; $bridge.Process.HasExited = $true
+Step-Bridge $bridge $true 7
+Step-Bridge $bridge $true 16
+Assert-Equal ($bridgeLog -join ',') 'start,start' '続けて落ちたら、間を長くする'
+Step-Bridge $bridge $true 17
+Assert-Equal ($bridgeLog -join ',') 'start,start,start' '2 回目は 10 秒後に起動し直す'
+$bridge.Process.ExitCode = 1; $bridge.Process.HasExited = $true
+Step-Bridge $bridge $true 100
+Assert-Equal $bridge.Failures 1 '60 秒より長く動いたあとに落ちたら、数え直す'
+Step-Bridge $bridge $false 101
+Step-Bridge $bridge $true 102
+Assert-Equal ($bridgeLog -join ',') 'start,start,start,start' 'オフにしてオンにし直したら、待たずに起動する'
+$bridge.Process.ExitCode = 2; $bridge.Process.HasExited = $true
+Step-Bridge $bridge $true 112
+Step-Bridge $bridge $true 171
+Assert-Equal $bridgeLog.Count 4 'ほかのブリッジが動いていた（終了コード 2）なら、60 秒は起動し直さない'
+Step-Bridge $bridge $true 172
+Assert-Equal $bridgeLog.Count 5 '60 秒たったら、もう一度起動する'
+$bridge = New-DeviceBridgeState
+$bridgeThrew = $false
+try { Update-DeviceBridge -Bridge $bridge -Wanted $true -Now $b0 -Start { throw 'no powershell' } -Signal $bridgeSignal } catch { $bridgeThrew = $true }
+Assert-Equal "$bridgeThrew|$($bridge.NextStart.ToString('HH:mm:ss'))" 'False|00:00:05' '起動できなくても例外にせず、5 秒後に試し直す'
+Assert-Equal ((1..8 | ForEach-Object { Get-DeviceBridgeRetryDelay -Failures $_ }) -join ',') '5,10,20,40,80,160,300,300' '起動し直すまでの間は、5 分まで長くする'
+Assert-Equal "$(Get-DeviceBridgeRetryDelay -Failures 1 -ExitCode 2)|$(Get-DeviceBridgeRetryDelay -Failures 8 -ExitCode 2)" '60|300' '終了コード 2 の間は、60 秒より短くしない'
+
+# andon を終了するとき
+$bridgeLog.Clear()
+$bridge = New-DeviceBridgeState
+Stop-DeviceBridge -Bridge $bridge -Signal $bridgeSignal
+Assert-Equal $bridgeLog.Count 0 '動いていなければ、合図を送らない'
+$proc = New-FakeBridgeProcess
+$bridge.Process = $proc
+Stop-DeviceBridge -Bridge $bridge -Signal $bridgeSignal
+Assert-Equal "$($bridgeLog -join ',')|$($proc.Killed)|$($null -eq $bridge.Process)" 'stop|0|True' 'andon を終了するとき、合図を送って終わるのを待つ'
+$proc = New-FakeBridgeProcess
+$proc.ExitsInTime = $false
+$bridge.Process = $proc
+Stop-DeviceBridge -Bridge $bridge -Signal $bridgeSignal
+Assert-Equal $proc.Killed 1 '待っても終わらなければ、プロセスを止める'
+
+# 合図を送る
+$bridgeEventName = 'Local\andon-test-' + [guid]::NewGuid().ToString('N')
+Assert-Equal (Send-DeviceBridgeStop -EventName $bridgeEventName) $false '合図を受けるブリッジがなければ $false'
+$bridgeEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $bridgeEventName)
+try { Assert-Equal "$(Send-DeviceBridgeStop -EventName $bridgeEventName)|$($bridgeEvent.WaitOne(0))" 'True|True' 'ブリッジに合図が届く' }
+finally { $bridgeEvent.Dispose() }
+
+# 起動の仕方。空白と ' のあるフォルダに置いた代わりのスクリプトを、本当に 1 回起動する（ブリッジは起動しない）
+$bridgeDir = Join-Path ([IO.Path]::GetTempPath()) ("andon bridge' test-" + [guid]::NewGuid().ToString('N'))
+try {
+    [void][IO.Directory]::CreateDirectory($bridgeDir)
+    $stub = Join-Path $bridgeDir 'stub.ps1'
+    [IO.File]::WriteAllText($stub, "param([int]`$ParentPid)`r`nif (`$ParentPid -eq 4321 -and `$PSVersionTable.PSVersion.Major -eq 5) { `$x = ConvertFrom-Json '{}'; exit 7 }`r`nexit 1`r`n", (New-Object System.Text.UTF8Encoding($true)))
+    $bridgePsi = New-DeviceBridgeStartInfo -ScriptPath $stub -ParentPid 4321
+    Assert-Equal "$($bridgePsi.CreateNoWindow)|$($bridgePsi.UseShellExecute)|$($bridgePsi.WorkingDirectory -eq $env:USERPROFILE)" 'True|False|True' 'ウィンドウを出さず、作業フォルダをインストール先にしない'
+    $stubProc = [Diagnostics.Process]::Start($bridgePsi)
+    if (-not $stubProc.WaitForExit(30000)) { $stubProc.Kill(); [void]$stubProc.WaitForExit(5000) }
+    Assert-Equal $stubProc.ExitCode 7 'パスに空白や引用符があっても、Windows PowerShell 5.1 で起動し、andon の PID を渡す'
+    $stubProc.Dispose()
+}
+finally { if (Test-Path -LiteralPath $bridgeDir) { Remove-Item -LiteralPath $bridgeDir -Recurse -Force } }
+
 Write-Host '== 点滅を止める（Get-VSCodeRootName / Test-VSCodeWindowTitle / Get-PendingFlashKeys）'
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj\proj.code-workspace') 'proj' 'workspace はファイル名から拡張子を除いたもの'
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj') 'proj' 'フォルダはフォルダ名'
@@ -1132,6 +1257,17 @@ $andonText = Get-Content -LiteralPath (Join-Path $root 'andon.ps1') -Raw -Encodi
 Assert-True ($andonText.Contains("'Local\andon'")) 'andon.ps1 は、install.ps1 が見る mutex（Local\andon）を使う'
 Assert-True ($andonText.Contains("'Local\andon-exit'")) 'andon.ps1 は、install.ps1 が送る合図（Local\andon-exit）を受ける'
 Assert-True ($andonText -match '(?m)^\s+if \(\$script:DeviceExport\) \{ Export-AndonDeviceState -Entries \$entries -Now \$now \}\r?\n\s+elseif \(\$script:DeviceStateLeft\) \{ Remove-AndonDeviceState \}') 'デバイス表示: 書き出しがオフで、消せずに残ったファイルがあるあいだは、一覧を作るたびに消し直す'
+# 外部デバイスへの表示のブリッジ。名前は 3 つのファイルに分かれて書いてあるので、揃っているかを確かめる
+$bridgeText = Get-Content -LiteralPath (Join-Path $root 'andon-device-bridge.ps1') -Raw -Encoding UTF8
+$installText = Get-Content -LiteralPath (Join-Path $root 'install.ps1') -Raw -Encoding UTF8
+Assert-True ($andonText.Contains("'Local\andon-device-bridge-stop'") -and $bridgeText.Contains("'Local\andon-device-bridge-stop'")) 'andon.ps1 が送る、ブリッジを止める合図の名前は、ブリッジが受けるものと同じ'
+Assert-True ($installText.Contains("'Local\andon-bridge'") -and $bridgeText.Contains("'Local\andon-bridge'")) 'install.ps1 が終わるのを待つブリッジの mutex の名前は、ブリッジが使うものと同じ'
+Assert-True ((Get-AndonPayload) -contains 'andon-device-bridge.ps1') '配るファイルに、ブリッジを入れる'
+Assert-Equal (Test-AndonCommandLine -CommandLine 'powershell.exe -NoProfile -File "C:\x\andon-device-bridge.ps1" -ParentPid 1') $false 'ブリッジを、andon と取り違えて止めない'
+Assert-True ($andonText.Contains("ToolStripMenuItem('外部デバイスに表示する')")) 'トレイのメニューに「外部デバイスに表示する」を出す'
+Assert-Equal ([regex]::Matches($andonText, '(?m)^\s+try \{ Sync-DeviceBridge \} catch \{ \}').Count) 2 'メニューで切り替えたときと timer で、ブリッジをオン・オフに合わせる'
+$bridgeStopAt = $andonText.IndexOf('try { Stop-DeviceBridge -Bridge $script:DeviceBridge } catch { }')
+Assert-True ($bridgeStopAt -ge 0 -and $bridgeStopAt -lt $andonText.IndexOf('$script:Mutex.ReleaseMutex()')) 'andon を終了するとき、mutex を放す前にブリッジを止める'
 $deviceMutexAt = $andonText.IndexOf('if (-not $createdNew) { return }')
 $deviceStartupAt = $andonText.IndexOf('Remove-AndonDeviceState   # 起動したときに、前回の残りを消す')
 Assert-True ($deviceMutexAt -ge 0 -and $deviceStartupAt -gt $deviceMutexAt) 'デバイス表示: 起動したときに、前回の残りを消す。二重起動の確かめより後に置く（テストと 2 つ目の起動は、実際のファイルに触れない）'
