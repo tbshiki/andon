@@ -382,6 +382,7 @@ function Invoke-AndonCodexHook {
     if (-not $e) { return }
     $path = Join-Path $StateDir ($e.SessionId + '.json')
     $hostInfo = $null
+    $known = $null
     if (-not $e.Remove) {
         if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
         # Codex のプロセスを探すのは数百ミリ秒かかるので、ミューテックスを取る前に済ませる
@@ -400,7 +401,11 @@ function Invoke-AndonCodexHook {
             }
             return
         }
-        $state = Merge-AndonCodexState -Current (Read-AndonCodexState -Path $path) -Event $e -At $At -HostInfo $hostInfo
+        $current = Read-AndonCodexState -Path $path
+        # 取る前にあった記録が無くなっていたら、書かない（#8）。記録が消えるのは、セッションか Codex のプロセスが終わったときだけ。
+        # 書くと、Codex のプロセスが分からない記録になり、andon がプロセスの終了で消せない
+        if ($known -and -not $current -and -not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+        $state = Merge-AndonCodexState -Current $current -Event $e -At $At -HostInfo $hostInfo
         if ($state) { Write-AndonCodexState -Path $path -State $state }
     }
     finally { Exit-AndonCodexLock $lock }
