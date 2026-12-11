@@ -13,3 +13,5 @@
 *.png binary
 *.webp binary
 *.zip binary
+# Bitmap fonts for device displays (devices/cores3/fonts)
+*.bin binary

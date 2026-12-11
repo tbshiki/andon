@@ -35,19 +35,24 @@
 - 同じメニューを開いたときと、リモートを読み始めるときに、`orca environment list --json` でペアリング先の一覧を読み、ID と名前だけを使う（Orca が保存しているペアリング先を読むコマンドで、ペアリング先へは通信しない見込み）。リモートのセッションの行や通知をクリックしたときは、`orca terminal list --environment <ID> --json` と `orca terminal switch --terminal <handle> --environment <ID> --json` で、この PC の Orca をそのタブに切り替える
 - 点滅を止めるため、前面のウィンドウを調べ、VS Code のウィンドウなら題名を読む
 - 通知の送り元を `andon` と表示させるため、`HKCU\Software\Classes\AppUserModelId\tbshiki.andon` に表示名を書く
-- ウィンドウの位置と大きさ、「常に手前」、テーマ、縦表示、デバイス表示用の状態を書き出すか、ターミナルのセッションと Orca のセッションの扱い、選んだ Orca のペアリング先の ID を、`HKCU\Software\tbshiki\andon` に書き、起動したときに読む（数値と、ペアリング先の ID の並びだけ。読めない値は使わない）。バージョン 0.3.2 の「Orca のセッションも通知する」の値は、引き継ぐために読む（書かない）
+- ウィンドウの位置と大きさ、「常に手前」、テーマ、縦表示、外部デバイスに表示するか、ターミナルのセッションと Orca のセッションの扱い、選んだ Orca のペアリング先の ID を、`HKCU\Software\tbshiki\andon` に書き、起動したときに読む（数値と、ペアリング先の ID の並びだけ。読めない値は使わない）。バージョン 0.3.2 の「Orca のセッションも通知する」の値は、引き継ぐために読む（書かない）
 - テーマを「Windows に合わせる」にしているときは、Windows のアプリ モード（`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` の `AppsUseLightTheme`）を読む（書かない）
 - トレイのメニューの「ログオン時に起動」を選んだときだけ、スタートアップのフォルダに `andon.lnk`（スタートメニューの `andon` のショートカットの写し）を作る、または消す。あわせて、タスク マネージャーの有効・無効の記録（`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder` の値 `andon.lnk`）を消す。インストールした andon だけが行い、clone から動かしている andon は行わない
-- トレイのメニューの「デバイス表示用の状態を書き出す」を選んだときだけ、表示中のセッションの状態・名前・フォルダ・状態が変わった時刻を、`%LOCALAPPDATA%\andon\device\state.json` に書く（プロンプトや返事の中身は書かない）。状態が変わったときだけ、一時ファイル経由で置き換える。チェックを外したときと、andon を終了するときに、一時ファイルと合わせて消す。ファイルを読む側が開いていて消せなかったときは、読む側が閉じたあとか、次に起動したときに消す。ネットワークには送らない
+- トレイのメニューの「外部デバイスに表示する」を選んだときだけ、表示中のセッションの状態・名前・フォルダ・状態が変わった時刻と、セッションを見分ける ID を、`%LOCALAPPDATA%\andon\device\state.json` に書く（プロンプトや返事の中身は書かない）。状態が変わったときだけ、一時ファイル経由で置き換える。チェックを外したときと、andon を終了するときに、一時ファイルと合わせて消す。ファイルを読む側が開いていて消せなかったときは、読む側が閉じたあとか、次に起動したときに消す。ネットワークには送らない
+- 同じメニューを選んでいるあいだだけ、`andon-device-bridge.ps1`（ブリッジ）を Windows PowerShell 5.1 の別のプロセスで動かす。チェックを外したときと、andon を終了したときに止める。ブリッジが行うのは次のことだけで、ネットワークには通信しない
+  - Espressif の USB 機器（VID 303A）の COM ポートを Windows（`Win32_PnPEntity`）に問い合わせて探し、開いて、名乗りを求める 1 行（`{"t":"who"}`）を 8 秒のあいだ 1 秒ごとに送る。決まった形で答えた機器にだけ、`state.json` の中身と PC の時刻を送る。答えは機器の自己申告で、認証ではない。andon の端末のふりをする機器を自分の PC に挿せば、その機器にもセッションの名前やフォルダが届く
+  - 機器から受け取ったものは、名乗りを探すのにだけ使い、実行しない
+  - `%LOCALAPPDATA%\andon\device\bridge.log` に、起動・終了、COM ポートの番号、機器の名前、エラーの文を書く（1MB を超えたら空にする）。セッションの名前やフォルダは書かない
+  - 名前付きのイベント `Local\andon-device-bridge-stop` の合図を受けたら終了する（同じ Windows のセッションのプロセスなら、ブリッジを終了できる）
 - 名前付きのイベント `Local\andon-exit` の合図を受けたら終了する（同じ Windows のセッションのプロセスなら、andon を終了できる）
 - 起動して少し後と、その後 1 日 1 回、`https://api.github.com/repos/tbshiki/andon/releases/latest` を取得して、新しいバージョンがあるかを確かめる。送るのは普通の HTTP の要求（User-Agent は `andon/<バージョン>`）だけで、セッションやファイルの情報は送らない。`-NoUpdateCheck` を付けたときと、`andon.ps1` の隣に `.git` があるときは確かめない
 - アップデートするかを尋ねる画面（通知のクリックか、トレイの「アップデート」で出る）で「アップデートする」を選んだときだけ、そのバージョンの `andon-<バージョン>.zip` を、このリポジトリの Release から落とす。使うのは、公開済みで immutable の Release だけ。zip が、Release が示す sha256 と同じかを確かめてから一時フォルダ（`%TEMP%\andon-update-*`）に展開し、新しいバージョンの `install.ps1` を実行するコンソールを開いて、andon は終了する
 
-andon が自分で通信するのは、上の GitHub だけです。GitHub にはログインせずに問い合わせ、認証情報は読みません。Orca の CLI は、ふつうは繋ぎ先を指定せずに動かし、CLI の既定（ふつうは同じ PC で動いている Orca）に任せます。「Orca のリモートを出す」でペアリング先を選んだときだけ、そのペアリング先を指定して動かし、CLI がそのマシンへ通信します。
+andon が自分でネットワークに通信するのは、上の GitHub だけです。GitHub にはログインせずに問い合わせ、認証情報は読みません。Orca の CLI は、ふつうは繋ぎ先を指定せずに動かし、CLI の既定（ふつうは同じ PC で動いている Orca）に任せます。「Orca のリモートを出す」でペアリング先を選んだときだけ、そのペアリング先を指定して動かし、CLI がそのマシンへ通信します。
 
 `install.ps1` が行うのは次のことだけです。ネットワークには通信しません。管理者の権限を求めません。
 
-- 同じフォルダにある `andon.ps1`・`install.ps1`・`install.cmd`・`README.txt`・`andon.ico`・`LICENSE`・`andon-codex-hook.ps1` を `%LOCALAPPDATA%\Programs\andon` に置き、ダウンロードした印（Mark of the Web）を外す
+- 同じフォルダにある `andon.ps1`・`install.ps1`・`install.cmd`・`README.txt`・`andon.ico`・`LICENSE`・`andon-codex-hook.ps1`・`andon-device-bridge.ps1` を `%LOCALAPPDATA%\Programs\andon` に置き、ダウンロードした印（Mark of the Web）を外す
 - スタートメニューに、andon を起動するショートカットを作る。スタートアップのショートカットは、アップデートのときにあれば書き直す（新しくインストールするときは作らない）
 - Windows の「インストールされているアプリ」に andon を登録する（`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\tbshiki.andon`）。登録するアンインストールのコマンドは、cmd.exe を通さず、Windows PowerShell 5.1 を絶対パスで起動して `install.ps1 -Uninstall -PauseOnError` を実行する
 - 動いている andon を終了する。合図を受けられない古いバージョンは、`andon.ps1` を `-File` で動かしている PowerShell のプロセスを止める

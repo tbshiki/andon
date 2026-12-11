@@ -11,6 +11,11 @@ Thumbs.db
 log/
 *.log
 
+# Python caches and preview images (devices/)
+__pycache__/
+*.pyc
+/devices/out/
+
 # Secrets and credentials
 .env
 .env.*
