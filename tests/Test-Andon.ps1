@@ -2883,6 +2883,10 @@ Assert-Equal "$($st3.Status)|$($st3.Interrupted)|$($st3.Done)" 'idle|True|False'
 Assert-Equal (Merge-AndonCodexState -Current $st3 -Event (New-HookEvent 'Stop') -At 41 -HostInfo $null) $null '中断した同じターンの Stop は、完了にしない'
 $st4 = Merge-AndonCodexState -Current $st3 -Event (New-HookEvent 'Stop' -Turn 't2') -At 50 -HostInfo $null
 Assert-Equal "$($st4.Status)|$($st4.Done)|$($st4.Interrupted)|$($st4.Turn)" 'idle|True|False|t2' '別のターンの Stop は完了'
+# SessionStart の hook のほうが後に起動して、先に書くことがある
+$late = Merge-AndonCodexState -Current $st1 -Event (New-HookEvent 'UserPromptSubmit') -At 5 -HostInfo $null
+Assert-Equal "$($late.Status)|$($late.At)" 'busy|5' 'SessionStart だけの記録には、それより前に起動した hook のイベントも当てる'
+Assert-Equal (Merge-AndonCodexState -Current $late -Event (New-HookEvent 'Stop') -At 4 -HostInfo $null) $null 'SessionStart のあとのイベントを当てた記録には、それより古いイベントを当てない'
 
 function New-HostProc {
     param([int]$Id, [int]$Parent, [string]$Name, [int]$At, [string]$Cmd = '')
@@ -3017,6 +3021,8 @@ finally { Remove-Item -LiteralPath $unTmp -Recurse -Force -ErrorAction SilentlyC
 
 # ---------------------------------------------------------------------------
 Write-Host '== Codex の hook（andon-codex-hook.ps1）: 記録を書く'
+# ここから後は、動いている andon と hook のミューテックスに触らない（上の Remove-AndonCodexData が hook のスクリプトを読み直し、名前を戻す）
+$script:AndonCodexLockName = 'Local\andon-codex-test-' + [guid]::NewGuid().ToString('N')
 $stateTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-codex-' + [guid]::NewGuid().ToString('N'))
 try {
     $lookups = @{ Count = 0 }
@@ -3055,6 +3061,124 @@ try {
     Assert-Equal "$LASTEXITCODE|$(($hookOut -join '').Length)" '0|0' '読めない入力でも、何も出力せず、終了コード 0'
 }
 finally { Remove-Item -LiteralPath $stateTmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ---------------------------------------------------------------------------
+Write-Host '== Codex の hook（andon-codex-hook.ps1）: 同時に動いたときと、記録が読まれているとき'
+function Start-Aside {
+    <# 別のスレッドで $Script を動かす。$Shared（Synchronized の hashtable）の Ready が立つまで待つ #>
+    param([scriptblock]$Script, [hashtable]$Shared)
+    $ps = [PowerShell]::Create()
+    [void]$ps.AddScript($Script.ToString()).AddArgument($Shared)
+    $handle = $ps.BeginInvoke()
+    for ($i = 0; $i -lt 500 -and -not $Shared.Ready; $i++) { Start-Sleep -Milliseconds 10 }
+    return [pscustomobject]@{ Ps = $ps; Handle = $handle }
+}
+function Stop-Aside { param($Aside) try { [void]$Aside.Ps.EndInvoke($Aside.Handle) } finally { $Aside.Ps.Dispose() } }
+# 記録を、読む側が共有を許さずに開いておく（前のバージョンの andon と hook、ウイルス対策ソフトなど）
+$holdRecord = {
+    param($Shared)
+    $fs = New-Object IO.FileStream($Shared.Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $Shared.Ready = $true
+    Start-Sleep -Milliseconds $Shared.Ms
+    $fs.Dispose()
+}
+# ミューテックスを、別の hook が持っておく
+$holdLock = {
+    param($Shared)
+    $m = New-Object System.Threading.Mutex($false, $Shared.Name)
+    if (-not $m.WaitOne(10000)) { return }
+    $Shared.Ready = $true
+    Start-Sleep -Milliseconds $Shared.Ms
+    $Shared.Released = $true
+    if (-not $Shared.Abandon) { $m.ReleaseMutex() }
+    $m.Dispose()
+}
+$raceTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-codex-race-' + [guid]::NewGuid().ToString('N'))
+$savedEap = $ErrorActionPreference
+try {
+    New-Item -ItemType Directory -Path $raceTmp -Force | Out-Null
+    # hook と andon は $ErrorActionPreference を変えていない
+    $ErrorActionPreference = 'Continue'
+    $racePath = Join-Path $raceTmp 's1.json'
+    $raceNow = New-Object datetime(1, 1, 3, 0, 0, 0, [DateTimeKind]::Utc)   # 記録の時刻（At）を 100 などの小さな数にしているため
+    function Get-RaceText { $r = Read-AndonCodexState -Path $racePath; if (-not $r) { return 'null' } return "$($r.Status)|$($r.At)" }
+    function Get-RaceTmpCount { return @(Get-ChildItem -LiteralPath $raceTmp -Filter '*.tmp').Count }
+
+    # Codex のプロセスを探しているあいだに、別の hook が書く
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionStart') -StateDir $raceTmp -At 100 -SelfId 4 -GetProcesses {
+        Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit') -StateDir $raceTmp -At 200 -SelfId 4 -GetProcesses { $hostProcs }
+        $hostProcs
+    }
+    Assert-Equal (Get-RaceText) 'busy|200' 'プロセスを探すあいだに別の hook が書いた新しい状態を、SessionStart で上書きしない'
+    Remove-Item -LiteralPath $racePath -Force
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit') -StateDir $raceTmp -At 100 -SelfId 4 -GetProcesses {
+        Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionStart') -StateDir $raceTmp -At 200 -SelfId 4 -GetProcesses { $hostProcs }
+        $hostProcs
+    }
+    Assert-Equal (Get-RaceText) 'busy|100' 'プロセスを探すあいだに、後に起動した SessionStart が先に書いても、実行中にする'
+
+    # 別の hook が書いているあいだは待つ
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 400 })
+    $aside = Start-Aside -Script $holdLock -Shared $shared
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop') -StateDir $raceTmp -At 300 -GetProcesses { }
+    Assert-Equal "$($shared.Ready)|$($shared.Released)|$(Get-RaceText)" 'True|True|idle|300' '別の hook が書き終わるのを待ってから書く'
+    Stop-Aside $aside
+    # 書いている途中で止められた hook（ミューテックスを放さずに終わったもの）が残っても書く
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Name = $script:AndonCodexLockName; Ms = 0; Abandon = $true })
+    $keep = New-Object System.Threading.Mutex($false, $script:AndonCodexLockName)   # 放さずに終わったことが分かるよう、名前を残しておく
+    Stop-Aside (Start-Aside -Script $holdLock -Shared $shared)
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't2') -StateDir $raceTmp -At 400 -GetProcesses { }
+    Assert-Equal (Get-RaceText) 'busy|400' 'ミューテックスを放さずに終わった hook があっても書く'
+    # 書いたあとと、andon が読んだあとは、ほかのプロセスがすぐ取れる
+    $tryLock = { param($Shared) $m = New-Object System.Threading.Mutex($false, $Shared.Name); $Shared.Got = $m.WaitOne(0); if ($Shared.Got) { $m.ReleaseMutex() }; $m.Dispose() }
+    $shared = [hashtable]::Synchronized(@{ Ready = $true; Got = $null; Name = $script:AndonCodexLockName })
+    Stop-Aside (Start-Aside -Script $tryLock -Shared $shared)
+    Assert-Equal $shared.Got $true 'hook は、書いたらミューテックスを放す'
+    $null = Read-CodexSessions -Dir $raceTmp -Now $raceNow -StaleHours 48 -IsAlive $null
+    Stop-Aside (Start-Aside -Script $tryLock -Shared $shared)
+    Assert-Equal $shared.Got $true 'andon は、読んだらミューテックスを放す'
+    $keep.Dispose()
+    # 待っても空かなければ、待つのをやめて書く（イベントを捨てるより良い）
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 3000 })
+    $aside = Start-Aside -Script $holdLock -Shared $shared
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't2') -StateDir $raceTmp -At 500 -GetProcesses { }
+    Assert-Equal "$($shared.Released)|$(Get-RaceText)" 'False|idle|500' 'ミューテックスが空かなくても、決まった時間で待つのをやめて書く'
+    # andon は、書いている途中なら読まない（例外にして、次の回に読み直す。今の一覧は変えない）
+    Assert-Throws { Read-CodexSessions -Dir $raceTmp -Now $raceNow -StaleHours 48 -IsAlive $null } '記録を書いている途中なら、andon は読まずに例外にする'
+    Stop-Aside $aside
+    Assert-Equal @(Read-CodexSessions -Dir $raceTmp -Now $raceNow -StaleHours 48 -IsAlive $null).Count 1 '書き終わったら読める'
+
+    # 読まれているあいだに書く
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Path = $racePath; Ms = 200 })
+    $aside = Start-Aside -Script $holdRecord -Shared $shared
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't3') -StateDir $raceTmp -At 600 -GetProcesses { }
+    Stop-Aside $aside
+    Assert-Equal "$(Get-RaceText)|$(Get-RaceTmpCount)" 'busy|600|0' '記録が一瞬読まれていても、イベントを失わず、一時ファイルを残さない'
+    $fs = New-Object IO.FileStream($racePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $failed = $false
+    try { Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't3') -StateDir $raceTmp -At 700 -GetProcesses { } }
+    catch { $failed = $true }
+    finally { $fs.Dispose() }
+    Assert-Equal "$failed|$(Get-RaceText)|$(Get-RaceTmpCount)" 'True|busy|600|0' 'ずっと読まれていて書けなければ例外にし、一時ファイルを残さない'
+    $fs = New-Object IO.FileStream($racePath, [IO.FileMode]::Open, [IO.FileAccess]::Write, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try { Assert-Equal (Get-RaceText) 'busy|600' '記録を読むとき、ほかのプロセスの書き込みと置き換えを許す' }
+    finally { $fs.Dispose() }
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Path = $racePath; Ms = 200 })
+    $aside = Start-Aside -Script $holdRecord -Shared $shared
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionEnd') -StateDir $raceTmp -At 800 -GetProcesses { }
+    Stop-Aside $aside
+    Assert-True (-not (Test-Path -LiteralPath $racePath)) '記録が一瞬読まれていても、SessionEnd で消す'
+
+    # 途中で止められた hook の一時ファイルを、andon が片付ける。新しいものは、書いている途中かもしれないので残す
+    foreach ($n in @('old', 'new')) { [IO.File]::WriteAllText((Join-Path $raceTmp "s9.json.$n.tmp"), '{}') }
+    [IO.File]::SetLastWriteTimeUtc((Join-Path $raceTmp 's9.json.old.tmp'), [datetime]::UtcNow.AddHours(-2))
+    $null = Read-CodexSessions -Dir $raceTmp -Now (Get-Date) -IsAlive $null
+    Assert-Equal (@(Get-ChildItem -LiteralPath $raceTmp -Filter '*.tmp' -Name) -join ',') 's9.json.new.tmp' 'andon は、古い一時ファイルだけを消す'
+}
+finally {
+    $ErrorActionPreference = $savedEap
+    Remove-Item -LiteralPath $raceTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # ---------------------------------------------------------------------------
 Write-Host '== Codex のセッション（andon の一覧）'

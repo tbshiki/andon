@@ -17,7 +17,7 @@
     andon.ps1 と install.ps1 は、hooks.json に andon の hook を足す・消す関数を、このファイルからドットソースして使う。
 
 .EXAMPLE
-    '{"session_id":"s1","hook_event_name":"UserPromptSubmit","cwd":"C:\\work"}' | powershell.exe -NoProfile -File .\andon-codex-hook.ps1
+    例: '{"session_id":"s1","hook_event_name":"UserPromptSubmit","cwd":"C:\\work"}' | powershell.exe -NoProfile -File .\andon-codex-hook.ps1
 #>
 
 # ---------------------------------------------------------------------------
@@ -28,6 +28,8 @@
 $script:AndonCodexHookEvents = @('SessionStart', 'UserPromptSubmit', 'PermissionRequest', 'Stop', 'Interrupt', 'SessionEnd')
 # andon の hook は、コマンドにこの名前を含むもので見分ける
 $script:AndonCodexHookName = 'andon-codex-hook.ps1'
+# 記録を読み書きするあいだ取るミューテックス（hook どうしと、andon の読み取りが重ならないように）
+$script:AndonCodexLockName = 'Local\andon-codex'
 
 function Get-AndonCodexHome {
     <# Codex の設定のフォルダ。CODEX_HOME があればそこ、なければ ~/.codex #>
@@ -248,12 +250,13 @@ function ConvertFrom-AndonCodexHookEvent {
 function Merge-AndonCodexState {
     <# 今の記録（$Current。なければ $null）に、イベント（$Event）を当てた記録を返す。書かないなら $null。
        $At は、このイベントの時刻（この hook のプロセスの起動時刻。UTC の Ticks）。hook は裏で動くので、届く順が入れ替わりうる。
-       記録のほうが新しければ書かない。同じターンで Interrupt のあとに届いた Stop は、完了にしない。
+       記録のほうが新しければ書かない。ただし、SessionStart だけの記録（CreateOnly）は、ほかのイベントがあれば新しくても置き換える
+       （SessionStart の hook のほうが後に起動して、先に書くことがあるため）。同じターンで Interrupt のあとに届いた Stop は、完了にしない。
        Codex のプロセス（$HostInfo）は、記録にあればそれを使う #>
     param($Current, $Event, [long]$At, $HostInfo)
     if ($Current) {
-        if ([long]$Current.At -gt $At) { return $null }
         if ($Event.CreateOnly) { return $null }
+        if ([long]$Current.At -gt $At -and -not $Current.CreateOnly) { return $null }
         if ($Event.Done -and $Current.Interrupted -and $Event.Turn -and [string]$Current.Turn -eq $Event.Turn) { return $null }
     }
     $hostPid = 0; $hostStart = [long]0; $hostKind = ''
@@ -267,7 +270,7 @@ function Merge-AndonCodexState {
     if (-not $turn -and $Current) { $turn = [string]$Current.Turn }
     return [pscustomobject][ordered]@{
         SessionId = $Event.SessionId; Status = $Event.Status; WaitingFor = $Event.WaitingFor; Done = $Event.Done
-        Interrupted = $Event.Interrupted; Turn = $turn; Cwd = $cwd; At = $At
+        Interrupted = $Event.Interrupted; CreateOnly = $Event.CreateOnly; Turn = $turn; Cwd = $cwd; At = $At
         HostPid = $hostPid; HostStart = $hostStart; HostKind = $hostKind
     }
 }
@@ -301,20 +304,74 @@ function Find-AndonCodexHost {
     return $null
 }
 
+function Enter-AndonCodexLock {
+    <# 記録を読み書きするミューテックスを取る。$WaitMs ミリ秒待っても取れなければ Busy が $true。ミューテックスを作れない、開けないとき
+       （管理者として動いているプロセスが先に作ったときなど）は、Taken も Busy も $false（ロックなしで続ける）。
+       終わったら Exit-AndonCodexLock に渡す #>
+    param([int]$WaitMs)
+    $lock = [pscustomobject]@{ Mutex = $null; Taken = $false; Busy = $false }
+    try {
+        $lock.Mutex = New-Object System.Threading.Mutex($false, $script:AndonCodexLockName)
+        $lock.Taken = $lock.Mutex.WaitOne($WaitMs)
+        $lock.Busy = -not $lock.Taken
+    }
+    catch {
+        # 持っていたプロセスが、放さずに終わった（Codex が時間切れで止めたときなど）。この例外のときも、ミューテックスは取れている
+        if ($_.Exception.GetBaseException() -is [System.Threading.AbandonedMutexException]) { $lock.Taken = $true }
+    }
+    return $lock
+}
+
+function Exit-AndonCodexLock {
+    param($Lock)
+    if (-not $Lock.Mutex) { return }
+    try { if ($Lock.Taken) { $Lock.Mutex.ReleaseMutex() } }
+    finally { $Lock.Mutex.Dispose() }
+}
+
+function Invoke-AndonCodexRetry {
+    <# $Action を行い、失敗したら $WaitMs ミリ秒ずつ待って、$Times 回まで試す。最後も失敗なら、その例外のまま #>
+    param([scriptblock]$Action, [int]$Times, [int]$WaitMs)
+    for ($i = 1; ; $i++) {
+        try { return (& $Action) }
+        catch {
+            if ($i -ge $Times) { throw }
+            Start-Sleep -Milliseconds $WaitMs
+        }
+    }
+}
+
+function Read-AndonCodexText {
+    <# 記録のファイルの文字。読んでいるあいだも、ほかのプロセスが書き換え、置き換え、消せるように開く（[IO.File]::ReadAllText で
+       開くと、そのあいだ hook が置き換えられない）。置き換えの途中で一瞬開けないことがあるので、少し試し直す #>
+    param([string]$Path)
+    return Invoke-AndonCodexRetry -Times 4 -WaitMs 20 -Action {
+        $stream = New-Object System.IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try { (New-Object System.IO.StreamReader($stream, (New-Object System.Text.UTF8Encoding($false)))).ReadToEnd() }
+        finally { $stream.Dispose() }
+    }
+}
+
 function Read-AndonCodexState {
     <# 記録のファイルを読む。なければ、読めなければ $null #>
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
-    try { return (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path)) -ErrorAction Stop) }
+    try { return (ConvertFrom-Json -InputObject (Read-AndonCodexText -Path $Path) -ErrorAction Stop) }
     catch { return $null }
 }
 
 function Write-AndonCodexState {
-    <# 記録を書く。別の hook と同時に書いても壊れないよう、一時ファイルに書いてから置き換える #>
+    <# 記録を書く。別の hook と同時に書いても壊れないよう、一時ファイルに書いてから置き換える。ほかのプロセスが記録を開いていて
+       置き換えられなければ、少し試し直す。それでもだめなら、一時ファイルを消して例外 #>
     param([string]$Path, $State)
     $tmp = '{0}.{1}.tmp' -f $Path, [guid]::NewGuid().ToString('N')
-    [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $State -Compress), (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    try {
+        [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $State -Compress), (New-Object System.Text.UTF8Encoding($false)))
+        Invoke-AndonCodexRetry -Times 10 -WaitMs 50 -Action { Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop }
+    }
+    finally {
+        if ([IO.File]::Exists($tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Invoke-AndonCodexHook {
@@ -324,18 +381,29 @@ function Invoke-AndonCodexHook {
     $e = ConvertFrom-AndonCodexHookEvent $Payload
     if (-not $e) { return }
     $path = Join-Path $StateDir ($e.SessionId + '.json')
-    if ($e.Remove) {
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
-        return
-    }
-    if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
-    $current = Read-AndonCodexState -Path $path
     $hostInfo = $null
-    if (-not ($current -and [int]$current.HostPid -gt 0)) {
-        try { $hostInfo = Find-AndonCodexHost -Processes @(& $GetProcesses) -Id $SelfId } catch { $hostInfo = $null }
+    if (-not $e.Remove) {
+        if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
+        # Codex のプロセスを探すのは数百ミリ秒かかるので、ミューテックスを取る前に済ませる
+        $known = Read-AndonCodexState -Path $path
+        if (-not ($known -and [int]$known.HostPid -gt 0)) {
+            try { $hostInfo = Find-AndonCodexHost -Processes @(& $GetProcesses) -Id $SelfId } catch { $hostInfo = $null }
+        }
     }
-    $state = Merge-AndonCodexState -Current $current -Event $e -At $At -HostInfo $hostInfo
-    if ($state) { Write-AndonCodexState -Path $path -State $state }
+    # 探すあいだに別の hook が書いているかもしれないので、記録を読み直してから当てる（#6）。待っても取れなければ、取らずに書く
+    # （イベントを捨てるより良い）
+    $lock = Enter-AndonCodexLock -WaitMs 1500
+    try {
+        if ($e.Remove) {
+            if (Test-Path -LiteralPath $path) {
+                Invoke-AndonCodexRetry -Times 10 -WaitMs 50 -Action { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
+            }
+            return
+        }
+        $state = Merge-AndonCodexState -Current (Read-AndonCodexState -Path $path) -Event $e -At $At -HostInfo $hostInfo
+        if ($state) { Write-AndonCodexState -Path $path -State $state }
+    }
+    finally { Exit-AndonCodexLock $lock }
 }
 
 # ドットソースされたときは関数の定義だけで止める（andon.ps1、install.ps1、テスト）
