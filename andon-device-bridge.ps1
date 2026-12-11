@@ -365,7 +365,8 @@ try {
                     $lastScan = $clock.Elapsed.TotalSeconds
                 }
                 $serial = Connect-BridgeDevice $candidates $rejected $present $clock.Elapsed.TotalSeconds
-                if (-not $serial) { [void](Wait-Bridge 3000); continue }
+                # 端末を起動し直すと、ポートは 1.5 秒ほど一覧から消える。断ったポートを試し直せるよう、それを見逃さない間隔で見る
+                if (-not $serial) { [void](Wait-Bridge 1000); continue }
                 $context = New-BridgeContext
             }
             Invoke-BridgeTick $serial $context $script:StatePath $clock.Elapsed.TotalSeconds

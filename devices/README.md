@@ -74,6 +74,7 @@ Check **外部デバイスに表示する** in andon's tray menu. The list appea
 ### Troubleshooting
 
 - **The CoreS3 stays on 接続待ち:** look at `%LOCALAPPDATA%\andon\device\bridge.log`. A line such as `接続: COM6（cores3）` means that the bridge found it.
+- **The log says 名乗らないので送らない (it did not identify itself):** press the RST button on the CoreS3 briefly. Unplugging the cable is not enough when it runs on its battery.
 - **The screen is black, or nothing changes:** errors are not shown on the screen. Uncheck **外部デバイスに表示する**, then run this to see the error on the PC:
 
   ```powershell
