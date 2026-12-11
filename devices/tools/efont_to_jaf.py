@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M5GFX（LovyanGFX）の efont（lgfx_efont_ja.c）から、端末で読むフォント（ja16.bin / ja24.bin）を作る。
 
-C++ 版（andon-cores3）の画面と同じ字の形になる。efont はもともと 16px と 24px のために作られた
+efont はもともと 16px と 24px のために作られた
 ビットマップのフォントなので、拡大や縮小で字が崩れない。ライセンスは efont の BSD 型（fonts/COPYRIGHT-efont.txt）。
 
 使い方:
@@ -10,7 +10,7 @@ C++ 版（andon-cores3）の画面と同じ字の形になる。efont はもと�
 
 efont のデータは u8g2 の形（ランレングスで縮めたビット列）。ここで読み解いて、
 ja_font.py が読む形（JAF2。字ごとの送り幅と全角のマスの固定長レコードを、コードポイントの順に並べる）にする。
-送り幅は efont のまま使う（ASCII のほか、→ “” é なども半角の幅）。C++ 版と同じ並び方になる。
+送り幅は efont のまま使う（ASCII のほか、→ “” é なども半角の幅）。
 """
 import re
 import struct

@@ -1662,7 +1662,7 @@ function Read-AndonSettings {
     if ($raw.ContainsKey('OrcaNotify') -and ($raw['OrcaNotify'] -eq 0 -or $raw['OrcaNotify'] -eq 1)) { $s.OrcaNotify = ($raw['OrcaNotify'] -eq 1) }
     # 「dev サーバーは待機として出す」（D-172。既定はオン）
     if ($raw.ContainsKey('ServerIdle') -and ($raw['ServerIdle'] -eq 0 -or $raw['ServerIdle'] -eq 1)) { $s.ServerIdle = ($raw['ServerIdle'] -eq 1) }
-    # 「デバイス表示用の状態を書き出す」（既定はオフ）
+    # 「外部デバイスに表示する」（既定はオフ）
     if ($raw.ContainsKey('DeviceExport') -and ($raw['DeviceExport'] -eq 0 -or $raw['DeviceExport'] -eq 1)) { $s.DeviceExport = ($raw['DeviceExport'] -eq 1) }
     # グループの扱いは 0（表示しない）、1（表示するだけ）、2（表示して通知する）
     foreach ($name in 'LocalSessions', 'OrcaSessions') {

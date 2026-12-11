@@ -117,7 +117,7 @@ def test_state_sounds():
     busy = dict(row, rank=2, style="2")
     assert st.apply({"now": 10003, "alert": "busy", "rows": [busy]}, 503) is None
     done = dict(row, rank=1, style="1")
-    assert st.apply({"now": 10004, "alert": "done", "rows": [done]}, 504) == "done"  # 実行中から完了になったら鳴らす（C++ 版と同じ）
+    assert st.apply({"now": 10004, "alert": "done", "rows": [done]}, 504) == "done"  # 実行中から完了になったら鳴らす
     idle = dict(row, rank=3, style="3")
     assert st.apply({"now": 10006, "rows": [idle]}, 506) is None
     assert st.apply({"rows": ["bad", idle]}, 507) is None and len(st.rows) == 1  # 形の違う行は飛ばす
@@ -169,7 +169,7 @@ def test_font():
     box = f16.spans("\U0001F600")
     assert (0, 1, 16) in box and (0, 14, 16) in box and (0, 7, 1) in box and (15, 7, 1) in box  # 上下と左右の辺
     assert len(f16.spans("許")) > 5
-    # 送り幅は efont のまま（C++ 版と同じ）。→ “ é も半角
+    # 送り幅は efont のまま。→ “ é も半角
     for ch, w in (("A", 8), ("あ", 16), ("…", 8), ("→", 8), ("“", 8), ("é", 8), ("許", 16), ("\U0001F600", 16)):
         assert f16.width(ch) == w, (ch, f16.width(ch))
     assert f24.width("待") == 24 and f24.width("1") == 12

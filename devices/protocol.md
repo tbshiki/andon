@@ -1,68 +1,90 @@
-# ブリッジから端末への送り方
+# Protocol between the bridge and a device
 
-andon の状態を端末に出すときの、2 段のうちの後ろの段です。
+The state of andon reaches a device in two steps. This document covers the second one.
 
-1. **andon → ブリッジ:** andon が `%LOCALAPPDATA%\andon\device\state.json` に書く（形は `v: 1`）。この形の説明の正本は andon にある。
-2. **ブリッジ → 端末（この文書）:** ブリッジが state.json を読み、端末へ 1 行ずつ JSON を送る。
+1. **andon → bridge:** andon writes `%LOCALAPPDATA%\andon\device\state.json` (format `v: 1`).
+2. **bridge → device:** the bridge reads that file and sends JSON to the device, one message per line.
 
-画面の大きさ、行の数、色、フォントは送らない。それは端末が自分で決める。だから、ブリッジと送り方は、どの端末でも同じでよい。
+The messages do not contain screen size, number of rows, colors or fonts. The device decides those, so the bridge and the protocol are the same for every device.
 
-## つなぎ方
+## Transport
 
-- USB シリアル（いまはこれだけ）。改行（`\n`）で区切った UTF-8 の JSON。
-- ブリッジは、1 行を 32 バイトずつに分け、20 ミリ秒ずつ空けて送る。ESP32-S3 の USB の受け口が小さく、一度に送ると溢れるため。Windows のタイマーの粒度で、実際は 1 秒に 1KB ほどになる（セッションが 15 行ほどで、状態の 1 行に約 4 秒）。
-- 1 行の上限は 16384 バイト。ブリッジは、超える状態を送らない（ログに残す）。端末は、超えた行を次の改行まで読み捨てる。
+- USB serial only. Messages are UTF-8 JSON, separated by a newline (`\n`).
+- The bridge splits each line into 32-byte pieces and waits 20 ms between them, because the USB receive buffer of the ESP32-S3 is small and overflows otherwise. With the resolution of the Windows timer, this gives about 1 KB per second (about 4 seconds for a state with 15 sessions).
+- A line is at most 16384 bytes. The bridge does not send a longer state, and logs that. A device discards a longer line up to the next newline.
 
-## 名乗り（ブリッジが送る前に）
+## Identification
 
-ブリッジは、Espressif の USB（VID 303A）の COM ポートを開いても、すぐには状態を送らない。先に名乗りを求め、答えた端末にだけ送る。別の目的で挿した ESP32 のボードに、セッションの名前やフォルダを送らないため。
+Opening a COM port of an Espressif USB device (VID 303A) is not enough for the bridge to send the state. It asks the device to identify itself first, and sends only to a device that answers. Otherwise, the names and folders of the sessions would reach any ESP32 board that is plugged in for another purpose.
+
+The bridge sends:
 
 ```json
 {"t":"who"}
 ```
 
-- ブリッジが送る。答えが無ければ、1 秒ごとに送り直し、8 秒で諦める。諦めたポートは、USB から外れる（ポートの一覧から消える）まで開かない。ほかの目的の ESP32 のボードと、ポートを取り合わないため。消えたのを見逃したときのために、5 分に 1 回だけ試し直す。
-- 開けなかったポート（ほかのプログラムが使っている、挿した直後など）は、名乗らなかったのとは分けて、15 秒あけて試し直す。
-- 起動の途中の端末は最初の問いを取りこぼすので、送り直す。
+The device answers, followed by a newline:
 
 ```json
 {"t":"hello","device":"cores3","proto":1}
 ```
 
-- 端末が `who` を受けたら、改行を付けて返す（端末 → ブリッジの、いまの唯一の行）。
-- `device` は端末の名前（英数字で始まり、英数字と `.`・`_`・`-` で 32 文字まで）。ログに出すだけで、送る中身は変えない。
-- `proto` は、この送り方の版。いまは 1。ブリッジはまだ見ない。
-- ブリッジは、JSON でない行（起動の表示など）を読み飛ばす。
-- 名乗ったあとは、端末が起動し直しても名乗り直さない。ブリッジが繋ぎ直す（USB を抜き差しした、送れなかった）ときに、また名乗りを求める。
+- `device` is the name of the device: up to 32 letters, digits, `.`, `_` and `-`, starting with a letter or a digit. It is only written to the log.
+- `proto` is the version of this protocol, currently 1. The bridge does not check it yet.
+- The bridge repeats the question every second, because a device that is still booting misses it, and gives up after 8 seconds.
+- After giving up, the bridge leaves the port alone until it disappears from the list of ports, so that it does not get in the way of other uses of the board. In case it missed that, it tries once every 5 minutes.
+- If the port cannot be opened (another program is using it, or it was just plugged in), the bridge tries again after 15 seconds.
+- The bridge skips lines that are not JSON, such as boot messages.
+- A device does not identify itself again after a reboot. The bridge asks again when it reconnects.
 
-## 行の種類
+## Messages
 
-### 状態
+### State
 
 ```json
-{"t":"state","state":{ ...state.json の中身そのまま... }}
+{"t":"state","state":{ ...contents of state.json... }}
 ```
 
-- state.json が変わったとき（大文字と小文字だけの違いも）と、繋ぎ直したときに送る。変わらなくても 30 秒ごとに送り直す（端末が行を取りこぼしたり、端末だけが起動し直したりしても戻るように）。
-- ブリッジは、送る前に state.json を確かめる。JSON のオブジェクトでないもの、生の制御文字（改行、0x03 など）を含むものは送らない。生の改行は行を分け、生の 0x03 は端末の MicroPython を止める（Ctrl+C）ため。andon は `ConvertTo-Json -Compress` で書くので、制御文字はエスケープされている。
-- 端末が使う項目: `now`（Unix 秒。andon が書いた時刻なので古いことがある。端末はハートビートで時計を合わせる前だけ使う）、`alert`（`waiting` / `done` / `busy` / `none`）、`pending`（待ちの数）、`rows`（並べる順）。
-- `rows` の項目: `key`、`rank`（0 待ち / 1 完了 / 2 実行中 / 3 待機）、`style`（andon は数の `0`〜`3` か `"shell"` を書く。端末は文字列にして比べる）、`label`（表示の文言）、`agent`、`name`、`folder`、`since`（Unix 秒。なしは `null`）、`unread`。
-- 知らない項目は無視する。知らない `style` は待機の色にする。型の違う値（数のはずが文字列など）は、既定の値にする（`rank` は 3、文字列は空、数は 0）。
+The bridge sends it when state.json changes (including a change of case only), when it connects, and every 30 seconds, so that a device recovers from a missed line or a reboot.
 
-### ハートビート
+Before sending, the bridge checks that state.json is a JSON object without raw control characters. A raw newline would split the line, and a raw 0x03 would stop MicroPython (Ctrl+C).
+
+| Field | Meaning |
+| --- | --- |
+| `now` | Unix time when andon wrote the file. It can be old; a device uses it only until the first heartbeat |
+| `alert` | `waiting`, `done`, `busy` or `none` |
+| `pending` | Number of sessions that are waiting or done |
+| `rows` | The sessions, in display order |
+
+Each item of `rows`:
+
+| Field | Meaning |
+| --- | --- |
+| `key` | Identifies the session |
+| `rank` | 0: waiting, 1: done, 2: busy, 3: idle |
+| `style` | Row color: the number 0 to 3 as in `rank`, or `"shell"` |
+| `label` | Text of the status |
+| `agent` | Text of the agent mark, such as `Claude` or `Codex` |
+| `name` | Name of the session |
+| `folder` | Working folder |
+| `since` | Unix time when the status changed, or `null` |
+| `unread` | Whether the session has not been looked at yet |
+
+A device ignores fields it does not know, shows an unknown `style` in the idle color, and replaces a value of the wrong type with a default (3 for `rank`, an empty string, or 0).
+
+### Heartbeat
 
 ```json
 {"t":"hb","now":1800000000}
 ```
 
-- 2 秒ごとに送る。繋いだときは、状態より先に送る。送ってよい state.json が無いあいだ（andon の書き出しがオフ、andon が動いていない、形が違う）は送らない。
-- 時刻は PC の時計（UTC の Unix 秒）。ブリッジの中の間隔は、PC の時計ではなく経過で測る（時計が戻っても止まらないように）。
-- 端末は、最後に受け取ってから 6 秒たったら「接続待ち」にする。一度状態を受けたあとは、行の途中のバイトでも受け取ったとみなす（大きな状態の 1 行を送っているあいだに、接続待ちにしないため）。
-- 端末には時計が無いので、`now` で経過の起点を合わせる。
+- The bridge sends it every 2 seconds, and before the state when it connects. It sends nothing while there is no valid state.json (the display is turned off, or andon is not running).
+- `now` is the clock of the PC, in Unix time. Devices have no clock, and use it to work out elapsed times.
+- A device shows that it is waiting for a connection when nothing has arrived for 6 seconds. After the first state, any received byte counts, so that a long state line does not trigger this.
 
-## 端末がすること
+## What a device does
 
-- 待ち（`rank` 0）の行が新しく出たら、音を 2 回鳴らす。実行中や待機から完了（`rank` 1）になったら、1 回鳴らす。消音のときは鳴らさない。
-- 待ちと完了の行は点滅させる。
-- 読めない行は捨てて、前の表示を続ける。
-- 描くのに失敗し続けたら（例外が 5 回）、受けた状態を捨てて「接続待ち」に戻す。古い一覧のまま固まると、繋がっているように見えて、新しい待ちに気付けないため。ブリッジが次に送り直したときに、また当てはめる。
+- Plays the sound twice when a session starts waiting (`rank` 0), and once when a busy or idle session becomes done (`rank` 1). It stays silent while muted.
+- Blinks the rows that are waiting or done.
+- Ignores a line it cannot read, and keeps showing what it had.
+- Drops the state and shows that it is waiting for a connection if drawing fails 5 times in a row. A frozen list would look connected and hide new requests. The next state from the bridge brings the list back.

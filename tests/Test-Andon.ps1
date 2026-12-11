@@ -1420,7 +1420,7 @@ try {
     New-ItemProperty -LiteralPath $settingsKey -Name 'OrcaNotify' -PropertyType String -Value '1' -Force | Out-Null
     Assert-Equal (Read-AndonSettings -Key $settingsKey).OrcaNotify $null 'DWORD でない OrcaNotify は使わない'
 
-    # デバイス表示用の状態を書き出すか。0 か 1 の DWORD だけを使い、ほかは既定（書き出さない）にする
+    # 外部デバイスに表示するか。0 か 1 の DWORD だけを使い、ほかは既定（書き出さない）にする
     Assert-Equal (Read-AndonSettings -Key $settingsKey).DeviceExport $null 'DeviceExport を覚えていなければ $null（書き出さない）'
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ DeviceExport = 1 })
     Assert-Equal (Read-AndonSettings -Key $settingsKey).DeviceExport $true 'DeviceExport が 1 なら書き出す'

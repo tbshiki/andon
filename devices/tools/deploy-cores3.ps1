@@ -5,7 +5,8 @@ CoreS3（UIFlow2）に、andon の表示のファイルを写して、CoreS3 を
 .DESCRIPTION
 mpremote（pip install mpremote）を python -m mpremote で呼んで、/flash/ に次を写す: main.py、config.py、screen.py、ja_font.py、
 andon_model.py（devices/common/ から）、ja16.bin、ja24.bin。
-ブリッジが同じ COM ポートを開いていると写せないので、先にブリッジを止める。
+andon のブリッジが同じ COM ポートを開いていると写せないので、先に、andon のトレイのメニューの「外部デバイスに表示する」を
+外す。
 
 .PARAMETER Port
 CoreS3 の COM ポート（例: COM5）。
