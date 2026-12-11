@@ -3021,6 +3021,8 @@ finally { Remove-Item -LiteralPath $unTmp -Recurse -Force -ErrorAction SilentlyC
 
 # ---------------------------------------------------------------------------
 Write-Host '== Codex の hook（andon-codex-hook.ps1）: 記録を書く'
+# ここから後は、動いている andon と hook のミューテックスに触らない（上の Remove-AndonCodexData が hook のスクリプトを読み直し、名前を戻す）
+$script:AndonCodexLockName = 'Local\andon-codex-test-' + [guid]::NewGuid().ToString('N')
 $stateTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-codex-' + [guid]::NewGuid().ToString('N'))
 try {
     $lookups = @{ Count = 0 }
@@ -3092,12 +3094,10 @@ $holdLock = {
     $m.Dispose()
 }
 $raceTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-codex-race-' + [guid]::NewGuid().ToString('N'))
-$savedLockName = $script:AndonCodexLockName
 $savedEap = $ErrorActionPreference
 try {
     New-Item -ItemType Directory -Path $raceTmp -Force | Out-Null
-    # 動いている andon と hook のミューテックスに触らない。hook と andon は $ErrorActionPreference を変えていない
-    $script:AndonCodexLockName = 'Local\andon-codex-test-' + [guid]::NewGuid().ToString('N')
+    # hook と andon は $ErrorActionPreference を変えていない
     $ErrorActionPreference = 'Continue'
     $racePath = Join-Path $raceTmp 's1.json'
     $raceNow = New-Object datetime(1, 1, 3, 0, 0, 0, [DateTimeKind]::Utc)   # 記録の時刻（At）を 100 などの小さな数にしているため
@@ -3176,7 +3176,6 @@ try {
     Assert-Equal (@(Get-ChildItem -LiteralPath $raceTmp -Filter '*.tmp' -Name) -join ',') 's9.json.new.tmp' 'andon は、古い一時ファイルだけを消す'
 }
 finally {
-    $script:AndonCodexLockName = $savedLockName
     $ErrorActionPreference = $savedEap
     Remove-Item -LiteralPath $raceTmp -Recurse -Force -ErrorAction SilentlyContinue
 }
