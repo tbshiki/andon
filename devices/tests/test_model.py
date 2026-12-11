@@ -199,6 +199,9 @@ def test_screen():
 
 
 if __name__ == "__main__":
+    # 日本語を書けない文字コードの出力（CI の Windows など）でも、表示で止まらないようにする
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     failed = 0
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
