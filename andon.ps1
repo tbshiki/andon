@@ -2031,24 +2031,36 @@ function ConvertTo-CodexSession {
 function Read-CodexSessions {
     <# 記録のフォルダから、Codex のセッションを読む。最後のイベントから $StaleHours 時間たったものと、Codex のプロセスが
        なくなったもの（$IsAlive が $false を返すもの）は、記録を消して除く（SessionEnd が来ないまま終わったときのため）。
-       $IsAlive は、Codex のプロセスの PID と起動時刻（UTC の Ticks）を受け取る。読めない記録は、消さずに飛ばす #>
+       $IsAlive は、Codex のプロセスの PID と起動時刻（UTC の Ticks）を受け取る。読めない記録は、消さずに飛ばす。
+       hook が記録を書いている途中なら、例外にする（呼ぶ側は、今の一覧のまま、次の回に読み直す）。置き換えの途中の記録は一瞬見えないので、
+       そのまま読むと、セッションが消えてから出直したことになり、完了の通知が出ない #>
     param([string]$Dir, [datetime]$Now, [scriptblock]$IsAlive, [int]$StaleHours = 24)
     $result = @()
     if (-not [IO.Directory]::Exists($Dir)) { return , $result }
     $limit = $Now.ToUniversalTime().AddHours(-$StaleHours).Ticks
-    foreach ($f in [IO.Directory]::GetFiles($Dir, '*.json')) {
-        $s = $null
-        try { $s = ConvertTo-CodexSession (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($f)) -ErrorAction Stop) }
-        catch { $s = $null }
-        if (-not $s) { continue }
-        $dead = $s.At -lt $limit
-        if (-not $dead -and $s.HostPid -gt 0 -and $IsAlive) { $dead = -not (& $IsAlive $s.HostPid $s.HostStart) }
-        if ($dead) {
-            try { [IO.File]::Delete($f) } catch { }
-            continue
+    $lock = Enter-AndonCodexLock -WaitMs 100
+    try {
+        if ($lock.Busy) { throw 'Codex の hook が記録を書いています' }
+        foreach ($f in [IO.Directory]::GetFiles($Dir, '*.json')) {
+            $s = $null
+            try { $s = ConvertTo-CodexSession (ConvertFrom-Json -InputObject (Read-AndonCodexText -Path $f) -ErrorAction Stop) }
+            catch { $s = $null }
+            if (-not $s) { continue }
+            $dead = $s.At -lt $limit
+            if (-not $dead -and $s.HostPid -gt 0 -and $IsAlive) { $dead = -not (& $IsAlive $s.HostPid $s.HostStart) }
+            if ($dead) {
+                try { [IO.File]::Delete($f) } catch { }
+                continue
+            }
+            $result += $s
         }
-        $result += $s
+        # 途中で止められた hook の一時ファイルを片付ける（新しいものは、書いている途中かもしれない）
+        $tmpLimit = $Now.ToUniversalTime().AddHours(-1)
+        foreach ($f in [IO.Directory]::GetFiles($Dir, '*.tmp')) {
+            try { if ([IO.File]::GetLastWriteTimeUtc($f) -lt $tmpLimit) { [IO.File]::Delete($f) } } catch { }
+        }
     }
+    finally { Exit-AndonCodexLock $lock }
     return , $result
 }
 
