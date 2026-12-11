@@ -63,6 +63,30 @@ $fake = New-FakeSerial @()
 Assert-Equal (Wait-DeviceHello $fake -TimeoutMs 2500 -StepMs 100) $null '答えなければ諦める'
 Assert-Equal ([regex]::Matches(($fake.Sent -join ''), '"who"').Count) 3 '1 秒ごとに問い直す（2.5 秒で 3 回）'
 
+# 起動の途中の端末: 問いの書き込みが時間切れになっても、待っているあいだは問い直す
+function New-FailingSerial {
+    <# 初めの FailCount 回の書き込みで、Exception を投げる偽のポート。そのあとの問いには名乗る #>
+    param([int]$FailCount, [Exception]$Exception)
+    $fake = New-FakeSerial @()
+    $fake | Add-Member NoteProperty FailLeft $FailCount
+    $fake | Add-Member NoteProperty Failure $Exception
+    $fake | Add-Member ScriptMethod Write -Force {
+        param($bytes, $offset, $count)
+        if ($this.FailLeft -gt 0) { $this.FailLeft--; throw $this.Failure }
+        $this.Sent.Add([Text.Encoding]::UTF8.GetString($bytes, $offset, $count))
+        $this.Replies.Enqueue('{"t":"hello","device":"cores3"}' + "`n")
+    }
+    return $fake
+}
+$fake = New-FailingSerial 1 (New-Object System.TimeoutException 'write timeout')
+Assert-Equal (Wait-DeviceHello $fake -TimeoutMs 3000 -StepMs 10) 'cores3' '問いの書き込みが時間切れになっても、問い直して名乗りを受ける'
+$fake = New-FailingSerial 99 (New-Object System.TimeoutException 'write timeout')
+Assert-Equal (Wait-DeviceHello $fake -TimeoutMs 300 -StepMs 10) $null '書き込みがずっと時間切れなら、答えがないのと同じに諦める'
+$fake = New-FailingSerial 99 (New-Object System.IO.IOException 'device removed')
+$threw = ''
+try { $null = Wait-DeviceHello $fake -TimeoutMs 300 -StepMs 10 } catch { $threw = $_.Exception.GetBaseException().Message }
+Assert-Equal $threw 'device removed' 'ほかの失敗（USB が切れたなど）は、例外のまま返す'
+
 # 名乗らなかった・開けなかったポートを、いつ試し直すか（Rejected は 試し直してよくなる時刻）
 $rejected = @{ 'COM6' = 310.0 }
 Assert-Equal ((Select-PortToTry @('COM6', 'COM7') $rejected @('COM6', 'COM7') 20) -join ',') 'COM7' '断ったポートは、挿さっているあいだ開かない'
@@ -186,6 +210,11 @@ Assert-Equal ([regex]::Matches((Get-Log), '名乗らないので送らない: CO
 $null = Connect-BridgeDevice @('COM8') $rejected @('COM8') 100 -Open $broken
 Assert-Equal $rejected['COM8'] 115.0 '開けなかったポートは、15 秒で試し直す'
 Assert-True ((Get-Log) -match '開けない: COM8') '開けなかったことをログに書く'
+$cutOff = { param($Name) New-FailingSerial 99 (New-Object System.IO.IOException 'device removed') }
+Assert-Equal (Connect-BridgeDevice @('COM10') $rejected @('COM10') 100 -Open $cutOff) $null '名乗りを待つあいだに USB が切れたら、返さない'
+Assert-Equal $rejected['COM10'] 115.0 '名乗りを待つあいだの失敗は、名乗らないのとは分けて、15 秒で試し直す'
+Assert-True ((Get-Log) -match '名乗りを待つあいだに失敗: COM10 device removed') '失敗の理由をログに書く'
+Assert-True ((Get-Log) -notmatch '名乗らないので送らない: COM10') '失敗を、名乗らなかったことにしない'
 $opened.Clear()
 $script:StopReason = '止める合図を受けた'
 Assert-Equal (Connect-BridgeDevice @('COM9') @{} @('COM9') 0 -Open $answers) $null '止めると決めたあとは、繋がない'

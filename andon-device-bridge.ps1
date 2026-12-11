@@ -177,22 +177,24 @@ function Get-HelloDevice {
 }
 
 function Wait-DeviceHello {
-    <# 開いたポートに名乗りを求め、答えた端末の名前を返す。TimeoutMs のあいだに答えなければ（止めるときも）$null #>
+    <# 開いたポートに名乗りを求め、答えた端末の名前を返す。TimeoutMs のあいだに答えなければ（止めるときも）$null。
+       書き込みの時間切れは、答えがないのと同じに扱い、問い直す（起動の途中の端末は、USB に出てきても、まだ受け取らないことがある）。
+       ほかの失敗（USB が切れたなど）は、例外のまま返す #>
     param($Serial, [int]$TimeoutMs = $script:HelloTimeoutMs, [int]$StepMs = 100)
     $received = ''
-    $elapsed = 0
+    $clock = [Diagnostics.Stopwatch]::StartNew()   # 書き込みが時間切れまで待つことがあるので、回数ではなく経過で測る
     $nextAsk = 0
-    while ($elapsed -lt $TimeoutMs) {
-        if ($elapsed -ge $nextAsk) {
-            Send-Line $Serial '{"t":"who"}'
-            $nextAsk = $elapsed + 1000
+    while ($clock.ElapsedMilliseconds -lt $TimeoutMs) {
+        if ($clock.ElapsedMilliseconds -ge $nextAsk) {
+            $nextAsk = $clock.ElapsedMilliseconds + 1000
+            try { Send-Line $Serial '{"t":"who"}' }
+            catch { if ($_.Exception.GetBaseException() -isnot [TimeoutException]) { throw } }
         }
         $received += $Serial.ReadExisting()
         $name = Get-HelloDevice $received
         if ($name) { return $name }
         if ($received.Length -gt 65536) { $received = $received.Substring($received.Length - 4096) }
         if (Wait-Bridge $StepMs) { return $null }
-        $elapsed += $StepMs
     }
     return $null
 }
@@ -230,7 +232,7 @@ function Send-Line {
 function Connect-BridgeDevice {
     <# Candidates のうち試してよいポートを順に開き、名乗った端末のポートを返す。無ければ $null。
        Rejected（ポート -> 試し直してよくなる時刻）を更新する。名乗らなければ RetrySilentSeconds、
-       開けなければ RetryOpenFailedSeconds。ログは、断ったのが初めてのときだけ書く。Open はテストで差し替える #>
+       開けないか、名乗りを待つあいだに失敗すれば RetryOpenFailedSeconds。ログは、断ったのが初めてのときだけ書く。Open はテストで差し替える #>
     param([string[]]$Candidates, [hashtable]$Rejected, [string[]]$Present, [double]$Now,
           [scriptblock]$Open = { param($Name) Open-DevicePort $Name })
     foreach ($name in (Select-PortToTry $Candidates $Rejected $Present $Now)) {
@@ -246,7 +248,8 @@ function Connect-BridgeDevice {
             continue
         }
         $device = $null
-        try { $device = Wait-DeviceHello $s } catch { }
+        $failure = ''
+        try { $device = Wait-DeviceHello $s } catch { $failure = $_.Exception.GetBaseException().Message }
         if ($device) {
             $Rejected.Remove($name)
             Write-BridgeLog ('接続: ' + $name + '（' + $device + '）')
@@ -254,6 +257,12 @@ function Connect-BridgeDevice {
         }
         Close-DevicePort $s
         if (Test-BridgeStop) { return $null }   # 待っているあいだに止めると決めた。断ったことにはしない
+        if ($failure) {
+            # USB が切れたなど。端末が名乗らないのとは違うので、早めに試し直す
+            if (-not $known) { Write-BridgeLog ('名乗りを待つあいだに失敗: ' + $name + ' ' + $failure) }
+            $Rejected[$name] = $Now + $script:RetryOpenFailedSeconds
+            continue
+        }
         if (-not $known) { Write-BridgeLog ('名乗らないので送らない: ' + $name) }
         $Rejected[$name] = $Now + $script:RetrySilentSeconds
     }
