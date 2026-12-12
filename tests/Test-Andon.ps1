@@ -668,6 +668,16 @@ try {
 }
 finally { if (Test-Path -LiteralPath $bridgeDir) { Remove-Item -LiteralPath $bridgeDir -Recurse -Force } }
 
+Write-Host '== 一覧を作り直したあとのスクロール位置（Get-ListTopIndex）'
+Assert-Equal (Get-ListTopIndex -Keys @('a', 'b', 'c', 'd') -TopKey 'c' -TopIndex 2) 2 '並びが同じなら、同じ位置'
+Assert-Equal (Get-ListTopIndex -Keys @('x', 'a', 'b', 'c') -TopKey 'c' -TopIndex 2) 3 '上に行が増えても、一番上に見えていたセッションを一番上に保つ'
+Assert-Equal (Get-ListTopIndex -Keys @('c', 'd') -TopKey 'c' -TopIndex 2) 0 '上の行が減っても、一番上に見えていたセッションを一番上に保つ'
+Assert-Equal (Get-ListTopIndex -Keys @('a', 'b', 'd', 'e') -TopKey 'c' -TopIndex 2) 2 'そのセッションが消えたら、同じ行数の位置'
+Assert-Equal (Get-ListTopIndex -Keys @('a', 'b') -TopKey 'z' -TopIndex 5) 1 '行が減って届かなければ、最後の行'
+Assert-Equal (Get-ListTopIndex -Keys @('x', 'a', 'b') -TopKey 'a' -TopIndex 0) 0 '先頭を見ていたら、上に増えた行（新しい待ちなど）が見えるよう、先頭のまま'
+Assert-Equal (Get-ListTopIndex -Keys @() -TopKey 'a' -TopIndex 3) 0 '行がなければ 0'
+Assert-Equal (Get-ListTopIndex -Keys @('a', 'b') -TopKey $null -TopIndex -1) 0 '前の一覧に行がなければ 0'
+
 Write-Host '== 点滅を止める（Get-VSCodeRootName / Test-VSCodeWindowTitle / Get-PendingFlashKeys）'
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj\proj.code-workspace') 'proj' 'workspace はファイル名から拡張子を除いたもの'
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj') 'proj' 'フォルダはフォルダ名'
@@ -2648,6 +2658,25 @@ try {
     Remove-Item -LiteralPath (Join-Path $sessions '100.0123abcd.json'), (Join-Path $tmp '201.json') -Force
     # 画面の部分（ドットソースの境界より後ろ）で、claude agents --json の結果を取り込むときに sessions フォルダを渡しているか
     $stateCalls = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-SessionState' }, $true))
+    # 一覧を作り直したら、スクロール位置を戻す。EndUpdate の前に戻すと、ずれた位置になる
+    $listText = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Update-ListView' }, $true).Extent.Text
+    $order = @('$list.TopItem.Tag', '$list.Items.Clear()', '$list.EndUpdate()', 'Update-VerticalColumn', 'Get-ListTopIndex', '$list.TopItem = ', 'Sync-HoverTip') | ForEach-Object { $listText.IndexOf($_) }
+    Assert-True (($order -notcontains -1) -and (($order -join ',') -eq (($order | Sort-Object) -join ','))) 'スクロール位置は、一覧を作り直す前に覚え、作り直し終えてから戻す'
+    # クリックで開くのに失敗しても、例外の画面を出さない。Open-Session は、失敗を通知する Invoke-OpenSession からだけ呼ぶ
+    function Get-CallerNames {
+        <# $Match に合うものを含む関数の名前（重なりは 1 つにする）。関数の外なら「（関数の外）」 #>
+        param([scriptblock]$Match)
+        $names = @(foreach ($n in $andonAst.FindAll($Match, $true)) {
+                $f = $n.Parent
+                while ($f -and $f -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $f = $f.Parent }
+                if ($f) { $f.Name } else { '（関数の外）' }
+            })
+        return (@($names | Sort-Object -Unique) -join ',')
+    }
+    Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Open-Session' }) 'Invoke-OpenSession' 'Open-Session は、失敗を通知する Invoke-OpenSession からだけ呼ぶ'
+    # アップデートの表示は、トレイのメニューとウィンドウの下端のボタンで、いつも揃える
+    Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -match '^\$(miUpdate|btnUpdate)\.(Text|Enabled)$' }) 'Set-UpdateAction' 'アップデートの文と、選べるかを、メニューかボタンの片方だけで変えない'
+    Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Set-UpdateAction' }) 'Show-UpdateAvailable,Show-UpdateFailure,Start-AndonUpdate' '見つけたとき、落とし始めたとき、失敗したときに、メニューとボタンをまとめて変える'
     Assert-True ($stateCalls.Count -ge 1 -and @($stateCalls | Where-Object { $_.Extent.Text -notmatch '-SessionsDir\s+\$script:SessionsDir\b' }).Count -eq 0) 'Update-SessionState を呼ぶ所は、どれも sessions フォルダを渡す'
 
     Write-Host '== Resolve-VSCodeTarget'

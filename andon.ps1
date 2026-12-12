@@ -764,6 +764,17 @@ function Find-VSCodeTarget {
     return Resolve-VSCodeTarget -Cwd $Cwd
 }
 
+function Get-ListTopIndex {
+    <# 一覧を作り直したあと、一番上に見せる行の番号。作り直す前に一番上に見えていたセッション（$TopKey）を、一番上に保つ。
+       そのセッションが消えていれば、同じ行数の位置（$TopIndex。届かなければ最後の行）。
+       先頭を見ていたときは先頭のままにする。上に増えた行（新しい待ちなど）が見えるように（D-235） #>
+    param([string[]]$Keys, [string]$TopKey, [int]$TopIndex)
+    if ($TopIndex -le 0 -or -not $Keys) { return 0 }
+    $i = [Array]::IndexOf($Keys, $TopKey)
+    if ($i -ge 0) { return $i }
+    return [Math]::Min($TopIndex, $Keys.Count - 1)
+}
+
 function Get-VSCodeRootName {
     <# VS Code がウィンドウの題名に出す、開いているものの名前。workspace はファイル名から拡張子を除いたもの、
        フォルダはフォルダ名。ドライブの直下（C:\）は C:（VS Code は c: と出す）。分からなければ $null #>
@@ -2867,6 +2878,18 @@ function Open-Session {
     $Entry.Unread = $false
 }
 
+function Invoke-OpenSession {
+    <# 行か通知のクリックで、セッションを開く。開けなければ（VS Code を起動できないときなど）、通知で知らせる。
+       イベントの中の例外をそのまま出すと、Windows Forms がエラーの画面を出してしまう #>
+    param($Entry)
+    try { Open-Session -Entry $Entry }
+    catch {
+        $script:NoticeKey = $null   # この通知のクリックでは、何も開かない
+        $script:NoticeUpdate = $false
+        $tray.ShowBalloonTip(10000, 'セッションを開けませんでした', $_.Exception.GetBaseException().Message, [System.Windows.Forms.ToolTipIcon]::Warning)
+    }
+}
+
 # Orca のタブの切り替え（D-124、D-131）。andon の画面を止めないよう、Orca の CLI は裏で動かし、$script:OrcaTimer で受け取る
 $script:OrcaSwitch = $null       # 動かしている CLI（Proc、Task、Started、Cwd、Agent、Cli、Phase）
 $script:OrcaTimeoutSec = 5       # CLI がこれより長くかかったら、止めてやめる
@@ -3522,10 +3545,19 @@ $lblStatus.Margin = New-Object System.Windows.Forms.Padding(6, 8, 3, 3)
 $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
 $panel.Controls.AddRange(@($chkTop, $btnRead, $lblStatus))
 
-# Fill を先、Top を後に追加する（後に追加したものから先に配置される）。横と縦の一覧は、表示している方だけが場所を取る
+# 新しい版があるあいだだけ、下端に 1 行で出す。押すと、通知のクリックやトレイの「アップデート」と同じ画面を出す（D-233）。
+# 上の段は折り返さず、幅の狭い縦表示では右の端が切れるので、下端に置く
+$btnUpdate = New-Object System.Windows.Forms.Button
+$btnUpdate.Dock = 'Bottom'
+$btnUpdate.AutoSize = $true
+$btnUpdate.AutoEllipsis = $true
+$btnUpdate.Visible = $false
+
+# Fill を先、Top と Bottom を後に追加する（後に追加したものから先に配置される）。横と縦の一覧は、表示している方だけが場所を取る
 $form.Controls.Add($lv)
 $form.Controls.Add($lvV)
 $form.Controls.Add($panel)
+$form.Controls.Add($btnUpdate)
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $miOpen = $menu.Items.Add('開く')
@@ -3664,6 +3696,7 @@ function Update-AndonTheme {
     Set-ThemeColors -Control $panel -Back $p.Back -Fore $p.Text
     Set-ThemeColors -Control $chkTop -Back $p.Back -Fore $p.Text
     Set-ThemeButton -Button $btnRead -Palette $p
+    Set-ThemeButton -Button $btnUpdate -Palette $p
     $lblStatus.ForeColor = ConvertTo-ThemeColor $p.SubText
     Set-ThemeColors -Control $lv -Back $p.List -Fore $p.ListText
     Set-ThemeColors -Control $lvV -Back $p.List -Fore $p.ListText
@@ -4040,6 +4073,10 @@ function Update-ListView {
     $list = Get-ActiveList
     $selectedKey = $null
     if ($list.SelectedItems.Count -gt 0) { $selectedKey = $list.SelectedItems[0].Tag }
+    # 行を作り直すと、スクロール位置が先頭に戻る。一番上に見えていた行を覚えておき、あとで戻す
+    $topKey = $null
+    $topIndex = -1
+    try { if ($list.TopItem) { $topKey = [string]$list.TopItem.Tag; $topIndex = $list.TopItem.Index } } catch { }
 
     $list.BeginUpdate()
     $list.Items.Clear()
@@ -4067,6 +4104,12 @@ function Update-ListView {
     }
     $list.EndUpdate()
     if ($script:Vertical) { Update-VerticalColumn }
+    # スクロール位置を戻す。EndUpdate の前だと、ずれた位置になる。戻せなくても、一覧は出す
+    try {
+        $top = Get-ListTopIndex -Keys @($entries | ForEach-Object { [string]$_.Key }) -TopKey $topKey -TopIndex $topIndex
+        if ($top -gt 0) { $list.TopItem = $list.Items[$top] }
+    }
+    catch { }
     # マウスを乗せた行の中身を出しているなら、作り直した一覧に合わせる。合わせられなくても、一覧は出す
     try { Sync-HoverTip } catch { }
 
@@ -4164,21 +4207,29 @@ function New-UpdateClient {
     return $client
 }
 
+function Set-UpdateAction {
+    <# アップデートを、トレイのメニューと、ウィンドウの下端のボタンに、同じ文で出す。$Enabled が偽なら、メニューは選べないようにする。
+       ボタンは選べるままにする。ダークでは、選べないボタンの文字が背景に沈んで読めないため。zip を落としているあいだに押しても、
+       何もしない（Request-AndonUpdate） #>
+    param([string]$Text, [bool]$Enabled)
+    $miUpdate.Text = $Text
+    $miUpdate.Enabled = $Enabled
+    $miUpdate.Visible = $true
+    $btnUpdate.Text = $Text
+    $btnUpdate.Visible = $true
+}
+
 function Show-UpdateAvailable {
-    <# 新しい版をトレイのメニューに出し、その版をまだ知らせていなければ通知する #>
+    <# 新しい版をトレイのメニューとウィンドウの下端に出し、その版をまだ知らせていなければ通知する #>
     param($Info)
     $script:Update = $Info
-    if (-not $script:DownloadTask) {
-        $miUpdate.Text = "アップデート（v$($Info.Version)）"
-        $miUpdate.Enabled = $true
-        $miUpdate.Visible = $true
-    }
+    if (-not $script:DownloadTask) { Set-UpdateAction -Text "アップデート（v$($Info.Version)）" -Enabled $true }
     if ($script:NotifiedUpdate -ne $Info.Version) {
         $script:NotifiedUpdate = $Info.Version
         $script:NoticeKey = $null
         $script:NoticeUpdate = $true
         $tray.ShowBalloonTip(10000, 'andon の新しいバージョンがあります',
-            ('クリックすると、v{0} にアップデートするかを選べます。あとでアップデートするときは、トレイのメニューの「アップデート（v{0}）」を選びます。' -f $Info.Version),
+            ('クリックすると、v{0} にアップデートするかを選べます。あとでアップデートするときは、andon のウィンドウの下端か、トレイのメニューの「アップデート（v{0}）」を押します。' -f $Info.Version),
             [System.Windows.Forms.ToolTipIcon]::None)
     }
 }
@@ -4237,7 +4288,7 @@ function Confirm-AndonUpdate {
 
 $script:Confirming = $false
 function Request-AndonUpdate {
-    <# 通知のクリックとトレイの「アップデート」。アップデートするかを尋ね、「アップデートする」なら zip を落とし始める。
+    <# 通知のクリックと、トレイとウィンドウの下端の「アップデート」。アップデートするかを尋ね、「アップデートする」なら zip を落とし始める。
        尋ねている間は、もう 1 つの画面を出さない（トレイのメニューは、画面を出している間も開ける） #>
     if (-not $script:Update -or $script:DownloadTask -or $script:Confirming) { return }
     $script:Confirming = $true
@@ -4248,11 +4299,10 @@ function Request-AndonUpdate {
 }
 
 function Start-AndonUpdate {
-    <# トレイの「アップデート」。新しい版の zip を落とし始める。続きは Complete-AndonUpdate #>
+    <# 新しい版の zip を落とし始める。続きは Complete-AndonUpdate #>
     if (-not $script:Update -or $script:DownloadTask) { return }
     $info = $script:Update
-    $miUpdate.Enabled = $false
-    $miUpdate.Text = "アップデート（v$($info.Version)）を準備しています…"
+    Set-UpdateAction -Text "アップデート（v$($info.Version)）を準備しています…" -Enabled $false
     try {
         $script:DownloadInfo = $info
         $script:DownloadClient = New-UpdateClient
@@ -4267,8 +4317,7 @@ function Start-AndonUpdate {
 
 function Show-UpdateFailure {
     param($Info, [string]$Message)
-    $miUpdate.Text = "アップデート（v$($Info.Version)）"
-    $miUpdate.Enabled = $true
+    Set-UpdateAction -Text "アップデート（v$($Info.Version)）" -Enabled $true
     $script:NoticeKey = $null
     $script:NoticeUpdate = $false
     $tray.ShowBalloonTip(10000, 'andon をアップデートできませんでした', $Message, [System.Windows.Forms.ToolTipIcon]::Warning)
@@ -4350,13 +4399,13 @@ function Clear-ListSelection {
 # 開いたら、行の選択を外す（Clear-ListSelection）
 $onItemActivate = {
     $e = Get-SelectedEntry
-    if ($e) { Open-Session -Entry $e; Clear-ListSelection; Update-ListView }
+    if ($e) { Invoke-OpenSession -Entry $e; Clear-ListSelection; Update-ListView }
 }
 $lv.Add_ItemActivate($onItemActivate)
 $lvV.Add_ItemActivate($onItemActivate)
 $miOpen.Add_Click({
         $e = Get-SelectedEntry
-        if ($e) { Open-Session -Entry $e; Clear-ListSelection; Update-ListView }
+        if ($e) { Invoke-OpenSession -Entry $e; Clear-ListSelection; Update-ListView }
     })
 $miRead.Add_Click({
         $e = Get-SelectedEntry
@@ -4398,9 +4447,10 @@ $tray.Add_BalloonTipClicked({
             return
         }
         $e = $script:State[[string]$script:NoticeKey]
-        if ($e) { Open-Session -Entry $e; Update-ListView }
+        if ($e) { Invoke-OpenSession -Entry $e; Update-ListView }
     })
 $miUpdate.Add_Click({ Request-AndonUpdate })
+$btnUpdate.Add_Click({ Request-AndonUpdate })
 $miShow.Add_Click({ Show-AndonWindow })
 $miTrayRead.Add_Click({ Set-AllRead })
 # メニューを開くたびに読み直す。タスク マネージャーで無効にしたり、ショートカットを手で消したりしても、次に開いたときに表す
