@@ -11,8 +11,12 @@
     - セッションの ID、状態（実行中・許可待ち・完了・待機）、作業フォルダ、イベントの時刻
     - セッションを動かしている Codex のプロセス（PID、起動時刻、VS Code の拡張機能か）。セッションの最初のイベントのときだけ調べる
 
+    セッションが終了したら、記録を「終了」の印（ID、ended、時刻だけ）に置き換える。hook は裏で動くので、終了より前のイベントが
+    遅れて届くことがあり、記録を消すだけだと、終わったセッションが戻るため（D-231）。印は、andon が 5 分たったら消す。
+
     プロンプト、コマンド、返事の中身は書かない。標準出力には何も出さない（SessionStart などの出力は、Codex がモデルに渡すため）。
-    hooks.json には async: true で登録するので、Codex はこのスクリプトの終わりを待たず、このスクリプトは許可などの判断に関われない。
+    hooks.json には async: true で登録するので、Codex はこのスクリプトの終わりを待たず、このスクリプトは許可などの判断に関われない
+    （SessionEnd だけは、async でも Codex が最大 3 秒待ち、過ぎたら止める。Codex 0.177.3 のソースで確かめた）。
 
     andon.ps1 と install.ps1 は、hooks.json に andon の hook を足す・消す関数を、このファイルからドットソースして使う。
 
@@ -114,7 +118,7 @@ function Add-AndonCodexHooks {
     $root = ConvertFrom-AndonCodexHooksJson $Json
     Remove-AndonCodexHandlers $root -ExceptEvents $script:AndonCodexHookEvents
     foreach ($ev in $script:AndonCodexHookEvents) {
-        # SessionEnd と Interrupt は、Codex が待つ時間の上限が 3 秒（async なので待たないが、上限を超えた値は書かない）
+        # SessionEnd と Interrupt は、Codex の時間の上限が 3 秒（長い値を書いても、3 秒に縮められる）
         $timeout = 30
         if ($ev -eq 'SessionEnd' -or $ev -eq 'Interrupt') { $timeout = 3 }
         $handler = [pscustomobject][ordered]@{ type = 'command'; command = $Command; async = $true; timeout = $timeout }
@@ -222,14 +226,14 @@ function ConvertFrom-AndonCodexHookEvent {
     <# hook に渡された JSON を読んだもの（$Payload）から、記録に当てるイベントを決める。当てないものは $null。
        SessionStart は、記録がまだないときだけ待機で作る（最初のプロンプトの UserPromptSubmit とほぼ同時に起き、順が入れ替わるため）。
        Stop は完了。サブエージェントの Stop（agent_id か agent_type があるもの）は、親のセッションの ID で届くので当てない。
-       Interrupt は待機（既読）。SessionEnd は記録を消す #>
+       Interrupt は待機（既読）。SessionEnd は終了（記録を、終了の印に置き換える） #>
     param($Payload)
     if ($null -eq $Payload) { return $null }
     $session = [string]$Payload.session_id
     # ファイル名に使うので、英数字と . _ - だけのものに限る
     if ($session -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { return $null }
     $e = [pscustomobject]@{
-        SessionId = $session; Status = ''; WaitingFor = ''; Done = $false; Interrupted = $false; CreateOnly = $false; Remove = $false
+        SessionId = $session; Status = ''; WaitingFor = ''; Done = $false; Interrupted = $false; CreateOnly = $false
         Turn = [string]$Payload.turn_id; Cwd = [string]$Payload.cwd
     }
     switch ([string]$Payload.hook_event_name) {
@@ -241,10 +245,19 @@ function ConvertFrom-AndonCodexHookEvent {
             $e.Status = 'idle'; $e.Done = $true
         }
         'Interrupt' { $e.Status = 'idle'; $e.Interrupted = $true }
-        'SessionEnd' { $e.Remove = $true }
+        'SessionEnd' { $e.Status = 'ended' }
         default { return $null }
     }
     return $e
+}
+
+function Get-AndonCodexEndMargin {
+    <# 終了（SessionEnd）と比べるときに、$Entry（イベントか記録）の時刻から差し引く幅（Ticks）。完了・許可待ち・中断は 2 秒、ほかは 0。
+       hook の起動の順は、ほぼ同時のイベントでは入れ替わる（起動時刻の差は数ミリ秒）。再開したセッションの完了・許可待ち・中断は、
+       プロンプトを送ったあとにしか起きないので、終了から 2 秒以内のものは、終わったセッションのものとみなす（D-232） #>
+    param($Entry)
+    if ($Entry.CreateOnly -or @('waiting', 'idle') -notcontains [string]$Entry.Status) { return [long]0 }
+    return [long](2 * [TimeSpan]::TicksPerSecond)
 }
 
 function Merge-AndonCodexState {
@@ -252,8 +265,18 @@ function Merge-AndonCodexState {
        $At は、このイベントの時刻（この hook のプロセスの起動時刻。UTC の Ticks）。hook は裏で動くので、届く順が入れ替わりうる。
        記録のほうが新しければ書かない。ただし、SessionStart だけの記録（CreateOnly）は、ほかのイベントがあれば新しくても置き換える
        （SessionStart の hook のほうが後に起動して、先に書くことがあるため）。同じターンで Interrupt のあとに届いた Stop は、完了にしない。
-       Codex のプロセス（$HostInfo）は、記録にあればそれを使う #>
+       Codex のプロセス（$HostInfo）は、記録にあればそれを使う。
+       終了は、記録を「終了」の印に置き換える。記録のほうが新しければ（再開したあとなら）置き換えない。記録が終了の印なら、それより
+       新しいイベントだけを、記録がないときと同じように当てる（別のプロセスで再開するので、印には Codex のプロセスを残さない） #>
     param($Current, $Event, [long]$At, $HostInfo)
+    if ($Event.Status -eq 'ended') {
+        if ($Current -and [long]$Current.At - (Get-AndonCodexEndMargin $Current) -gt $At) { return $null }
+        return [pscustomobject][ordered]@{ SessionId = $Event.SessionId; Status = 'ended'; At = $At }
+    }
+    if ($Current -and [string]$Current.Status -eq 'ended') {
+        if ($At - (Get-AndonCodexEndMargin $Event) -le [long]$Current.At) { return $null }
+        $Current = $null
+    }
     if ($Current) {
         if ($Event.CreateOnly) { return $null }
         if ([long]$Current.At -gt $At -and -not $Current.CreateOnly) { return $null }
@@ -375,7 +398,7 @@ function Write-AndonCodexState {
 }
 
 function Invoke-AndonCodexHook {
-    <# hook の本体。$Payload を当て、$StateDir の記録を書く（または消す）。$GetProcesses は、Codex のプロセスを探すときに
+    <# hook の本体。$Payload を当て、$StateDir の記録を書く。$GetProcesses は、Codex のプロセスを探すときに
        プロセスの一覧を返す scriptblock（テストで差し替える）。$At はイベントの時刻（UTC の Ticks） #>
     param($Payload, [string]$StateDir, [long]$At, [scriptblock]$GetProcesses, [int]$SelfId = $PID)
     $e = ConvertFrom-AndonCodexHookEvent $Payload
@@ -383,8 +406,9 @@ function Invoke-AndonCodexHook {
     $path = Join-Path $StateDir ($e.SessionId + '.json')
     $hostInfo = $null
     $known = $null
-    if (-not $e.Remove) {
-        if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
+    # SessionEnd の hook は、Codex が 3 秒までしか待たない。終了の印に Codex のプロセスは要らないので、探さない
+    if ($e.Status -ne 'ended') {
         # Codex のプロセスを探すのは数百ミリ秒かかるので、ミューテックスを取る前に済ませる
         $known = Read-AndonCodexState -Path $path
         if (-not ($known -and [int]$known.HostPid -gt 0)) {
@@ -395,16 +419,11 @@ function Invoke-AndonCodexHook {
     # （イベントを捨てるより良い）
     $lock = Enter-AndonCodexLock -WaitMs 1500
     try {
-        if ($e.Remove) {
-            if (Test-Path -LiteralPath $path) {
-                Invoke-AndonCodexRetry -Times 10 -WaitMs 50 -Action { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
-            }
-            return
-        }
         $current = Read-AndonCodexState -Path $path
-        # 取る前にあった記録が無くなっていたら、書かない（#8）。記録が消えるのは、セッションか Codex のプロセスが終わったときだけ。
-        # 書くと、Codex のプロセスが分からない記録になり、andon がプロセスの終了で消せない
-        if ($known -and -not $current -and -not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+        # 取る前にあった記録が無くなっていたら、書かない（#8）。記録が消えるのは、Codex のプロセスが終わったか、最後のイベントから
+        # 24 時間たったと、andon が見たときだけ。書くと、Codex のプロセスが分からない記録になり、andon がプロセスの終了で消せない。
+        # 終了の印は、5 分たつと消えるので、無くなっていても書く
+        if ($known -and [string]$known.Status -ne 'ended' -and -not $current -and -not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
         $state = Merge-AndonCodexState -Current $current -Event $e -At $At -HostInfo $hostInfo
         if ($state) { Write-AndonCodexState -Path $path -State $state }
     }

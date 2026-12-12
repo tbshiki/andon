@@ -2856,16 +2856,16 @@ function Get-HookEventText {
     param($Payload)
     $e = ConvertFrom-AndonCodexHookEvent $Payload
     if (-not $e) { return 'null' }
-    return '{0}|{1}|{2}|{3}|{4}|{5}' -f $e.Status, $e.WaitingFor, $e.Done, $e.Interrupted, $e.CreateOnly, $e.Remove
+    return '{0}|{1}|{2}|{3}|{4}' -f $e.Status, $e.WaitingFor, $e.Done, $e.Interrupted, $e.CreateOnly
 }
-Assert-Equal (Get-HookEventText (New-HookPayload 'SessionStart')) 'idle||False|False|True|False' 'SessionStart は、記録がなければ待機で作る'
-Assert-Equal (Get-HookEventText (New-HookPayload 'UserPromptSubmit')) 'busy||False|False|False|False' 'UserPromptSubmit は実行中'
-Assert-Equal (Get-HookEventText (New-HookPayload 'PermissionRequest')) 'waiting|permission prompt|False|False|False|False' 'PermissionRequest は許可待ち'
-Assert-Equal (Get-HookEventText (New-HookPayload 'Stop')) 'idle||True|False|False|False' 'Stop は完了'
+Assert-Equal (Get-HookEventText (New-HookPayload 'SessionStart')) 'idle||False|False|True' 'SessionStart は、記録がなければ待機で作る'
+Assert-Equal (Get-HookEventText (New-HookPayload 'UserPromptSubmit')) 'busy||False|False|False' 'UserPromptSubmit は実行中'
+Assert-Equal (Get-HookEventText (New-HookPayload 'PermissionRequest')) 'waiting|permission prompt|False|False|False' 'PermissionRequest は許可待ち'
+Assert-Equal (Get-HookEventText (New-HookPayload 'Stop')) 'idle||True|False|False' 'Stop は完了'
 Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Extra @{ agent_id = 'a1' })) 'null' 'サブエージェントの Stop（agent_id）は当てない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Extra @{ agent_type = 'worker' })) 'null' 'サブエージェントの Stop（agent_type）は当てない'
-Assert-Equal (Get-HookEventText (New-HookPayload 'Interrupt')) 'idle||False|True|False|False' 'Interrupt は待機（既読）'
-Assert-Equal (Get-HookEventText (New-HookPayload 'SessionEnd')) '||False|False|False|True' 'SessionEnd は記録を消す'
+Assert-Equal (Get-HookEventText (New-HookPayload 'Interrupt')) 'idle||False|True|False' 'Interrupt は待機（既読）'
+Assert-Equal (Get-HookEventText (New-HookPayload 'SessionEnd')) 'ended||False|False|False' 'SessionEnd は終了'
 Assert-Equal (Get-HookEventText (New-HookPayload 'PreToolUse')) 'null' '使わないイベントは当てない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Session '..\x')) 'null' 'ファイル名に使えないセッションの ID は当てない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Session '')) 'null' 'セッションの ID がなければ当てない'
@@ -2887,6 +2887,61 @@ Assert-Equal "$($st4.Status)|$($st4.Done)|$($st4.Interrupted)|$($st4.Turn)" 'idl
 $late = Merge-AndonCodexState -Current $st1 -Event (New-HookEvent 'UserPromptSubmit') -At 5 -HostInfo $null
 Assert-Equal "$($late.Status)|$($late.At)" 'busy|5' 'SessionStart だけの記録には、それより前に起動した hook のイベントも当てる'
 Assert-Equal (Merge-AndonCodexState -Current $late -Event (New-HookEvent 'Stop') -At 4 -HostInfo $null) $null 'SessionStart のあとのイベントを当てた記録には、それより古いイベントを当てない'
+
+# 終了（SessionEnd）は、記録を「終了」の印に置き換える。印より古いイベントでは、セッションを戻さない
+$sec = [TimeSpan]::TicksPerSecond
+function Get-MergeText {
+    <# $Events（「イベント@秒」。「#」の後ろはターン）を順に当てた記録の、状態と時刻（秒） #>
+    param([string[]]$Events)
+    $cur = $null
+    foreach ($x in $Events) {
+        $name, $rest = $x -split '@'
+        $at, $turn = $rest -split '#'
+        if (-not $turn) { $turn = 't1' }
+        $next = Merge-AndonCodexState -Current $cur -Event (New-HookEvent $name -Turn $turn) -At ([long](1000 * $sec) + [long]([double]$at * $sec)) -HostInfo $null
+        if ($next) { $cur = $next }
+    }
+    if (-not $cur) { return 'null' }
+    return '{0}@{1}' -f $cur.Status, (([long]$cur.At - 1000 * $sec) / $sec)
+}
+function Get-Orders {
+    <# $Items の並べ方を全部出す（1 つの並べ方を、空白で区切った文字にする） #>
+    param([string[]]$Items)
+    if ($Items.Count -le 1) { return $Items }
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        $rest = @(for ($j = 0; $j -lt $Items.Count; $j++) { if ($j -ne $i) { $Items[$j] } })
+        foreach ($r in @(Get-Orders $rest)) { $Items[$i] + ' ' + $r }
+    }
+}
+function Get-OrderResults {
+    <# $Items をどの順で当てても行き着く結果を、重ねずに並べる #>
+    param([string[]]$Items)
+    return (@(Get-Orders $Items | ForEach-Object { Get-MergeText ($_ -split ' ') } | Sort-Object -Unique) -join ',')
+}
+Assert-Equal @(Get-Orders @('a', 'b', 'c', 'd') | Sort-Object -Unique).Count 24 '（準備）4 つのイベントの並べ方は 24 通り'
+$mark = Merge-AndonCodexState -Current $st2 -Event (New-HookEvent 'SessionEnd') -At 30 -HostInfo $hostInfo
+Assert-Equal (@($mark.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ',') 'SessionId=s1,Status=ended,At=30' '終了の印には、ID と時刻だけを残す'
+Assert-Equal (Get-MergeText @('SessionEnd@10')) 'ended@10' '記録がなくても、終了の印を書く'
+Assert-Equal (Get-MergeText @('SessionEnd@10', 'UserPromptSubmit@5')) 'ended@10' '終了より古いイベントでは、セッションを戻さない'
+Assert-Equal (Get-MergeText @('SessionEnd@10', 'UserPromptSubmit@10')) 'ended@10' '終了と同じ時刻のイベントでも、セッションを戻さない'
+Assert-Equal (Get-MergeText @('UserPromptSubmit@10', 'SessionEnd@9.9')) 'busy@10' '古い終了では、新しい記録を消さない'
+Assert-Equal (Get-MergeText @('SessionEnd@10', 'SessionEnd@9')) 'ended@10' '古い終了では、終了の印の時刻を戻さない'
+Assert-Equal (Get-MergeText @('SessionEnd@10', 'SessionStart@10.1')) 'idle@10.1' '終了のあとの SessionStart は、記録を作る'
+Assert-Equal (Get-MergeText @('SessionEnd@10', 'UserPromptSubmit@10.1')) 'busy@10.1' '終了のすぐあとに送ったプロンプトは、実行中にする'
+foreach ($name in @('Stop', 'PermissionRequest', 'Interrupt')) {
+    Assert-Equal (Get-MergeText @('SessionEnd@10', "$name@12")) 'ended@10' "終了から 2 秒以内の $name では、セッションを戻さない"
+    Assert-Equal (Get-MergeText @("$name@12", 'SessionEnd@10')) 'ended@10' "$name の記録が 2 秒以内だけ新しいときは、終了にする"
+    Assert-True ((Get-MergeText @('SessionEnd@10', "$name@12.1")) -like '*@12.1') "終了から 2 秒を過ぎた $name は当てる"
+    Assert-True ((Get-MergeText @("$name@12.1", 'SessionEnd@10')) -like '*@12.1') "$name の記録が 2 秒より新しければ、古い終了で消さない"
+}
+# hook は裏で動くので、どの順で当てても同じ結果にする
+Assert-Equal (Get-OrderResults @('SessionStart@0.01', 'UserPromptSubmit@0', 'Stop@10', 'SessionEnd@10.005')) 'ended@10.005' '終了したセッションは、どの順で当てても終了'
+Assert-Equal (Get-OrderResults @('UserPromptSubmit@0', 'Stop@10.005', 'SessionEnd@10')) 'ended@10' 'Stop の hook のほうがわずかに後に起動しても、どの順で当てても終了'
+Assert-Equal (Get-OrderResults @('UserPromptSubmit@0', 'SessionEnd@10', 'SessionStart@11.01#t2', 'UserPromptSubmit@11#t2')) 'busy@11' '再開したセッションは、どの順で当てても実行中'
+Assert-Equal (Get-OrderResults @('UserPromptSubmit@0', 'SessionEnd@10', 'UserPromptSubmit@11#t2', 'Stop@15#t2')) 'idle@15' '再開して完了したセッションは、どの順で当てても完了'
+# 再開したセッションは、前の Codex のプロセスを引き継がない（別のプロセスで動いている）
+$again = Merge-AndonCodexState -Current $mark -Event (New-HookEvent 'UserPromptSubmit' -Turn 't9') -At 40 -HostInfo ([pscustomobject]@{ Pid = 200; Start = 6; Kind = 'terminal' })
+Assert-Equal "$($again.Status)|$($again.HostPid)|$($again.HostStart)|$($again.HostKind)|$($again.Turn)|$($again.Cwd)" 'busy|200|6|terminal|t9|C:\work\c1' '再開したセッションには、調べ直した Codex のプロセスを書く'
 
 function New-HostProc {
     param([int]$Id, [int]$Parent, [string]$Name, [int]$At, [string]$Cmd = '')
@@ -3038,7 +3093,14 @@ try {
     Invoke-AndonCodexHook -Payload (New-HookPayload 'PreToolUse') -StateDir $stateTmp -At 300 -GetProcesses $getProcs -SelfId 4
     Assert-Equal (Read-AndonCodexState -Path (Join-Path $stateTmp 's1.json')).At ([long]200) '使わないイベントでは書かない'
     Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionEnd') -StateDir $stateTmp -At 400 -GetProcesses $getProcs -SelfId 4
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $stateTmp 's1.json'))) 'SessionEnd で記録を消す'
+    $raw = [string](Get-Content -LiteralPath (Join-Path $stateTmp 's1.json') -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)
+    Assert-Equal "$raw|$($lookups.Count)" '{"SessionId":"s1","Status":"ended","At":400}|1' 'SessionEnd で、記録を終了の印に置き換える。Codex のプロセスは調べない'
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't2') -StateDir $stateTmp -At 500 -GetProcesses $getProcs -SelfId 4
+    $rec = Read-AndonCodexState -Path (Join-Path $stateTmp 's1.json')
+    Assert-Equal "$($rec.Status)|$($rec.At)|$($rec.HostPid)|$($lookups.Count)" 'busy|500|2|2' '終了のあとに同じ ID で再開したら、Codex のプロセスを調べ直して記録を書く'
+    $freshDir = Join-Path $stateTmp 'fresh'
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionEnd') -StateDir $freshDir -At 600 -GetProcesses $getProcs -SelfId 4
+    Assert-Equal "$((Read-AndonCodexState -Path (Join-Path $freshDir 's1.json')).Status)|$($lookups.Count)" 'ended|2' '記録のフォルダも記録もまだなくても、Codex のプロセスを調べずに、終了の印を書く'
     Assert-Equal @(Get-ChildItem -LiteralPath $stateTmp -Filter '*.tmp').Count 0 '一時ファイルを残さない'
 
     # 本物の子プロセスとして動かす（Codex と同じく、標準入力に JSON を渡す）。何も出力せず、終了コード 0 で、記録を書く
@@ -3089,9 +3151,10 @@ $holdLock = {
     if (-not $m.WaitOne(10000)) { return }
     $Shared.Ready = $true
     Start-Sleep -Milliseconds $Shared.Ms
-    # 持っているあいだに、記録を消す（SessionEnd の hook）か、読めない中身にする
+    # 持っているあいだに、記録を消す（andon）か、読めない中身か $Shared.Text の中身にする
     if ($Shared.Delete) { [IO.File]::Delete($Shared.Delete) }
     if ($Shared.Break) { [IO.File]::WriteAllText($Shared.Break, '{ broken') }
+    if ($Shared.Text) { [IO.File]::WriteAllText($Shared.Path, $Shared.Text) }
     $Shared.Released = $true
     if (-not $Shared.Abandon) { $m.ReleaseMutex() }
     $m.Dispose()
@@ -3119,6 +3182,19 @@ try {
         $hostProcs
     }
     Assert-Equal (Get-RaceText) 'busy|100' 'プロセスを探すあいだに、後に起動した SessionStart が先に書いても、実行中にする'
+    # 最初のイベントがプロセスを探しているあいだに、セッションが終わる
+    Remove-Item -LiteralPath $racePath -Force
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit') -StateDir $raceTmp -At 100 -SelfId 4 -GetProcesses {
+        Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionEnd') -StateDir $raceTmp -At 200 -GetProcesses { }
+        $hostProcs
+    }
+    Assert-Equal (Get-RaceText) 'ended|200' '最初のイベントがプロセスを探すあいだにセッションが終わったら、実行中に戻さない'
+    # 再開したあとに、前の終了の hook が遅れて書く
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't2') -StateDir $raceTmp -At 400 -SelfId 4 -GetProcesses { $hostProcs }
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionEnd') -StateDir $raceTmp -At 300 -GetProcesses { }
+    Assert-Equal "$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'busy|400|2' '遅れて届いた終了では、再開したあとの記録を消さない'
+    Remove-Item -LiteralPath $racePath -Force
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit') -StateDir $raceTmp -At 100 -SelfId 4 -GetProcesses { $hostProcs }
 
     # 別の hook が書いているあいだは待つ
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 400 })
@@ -3170,9 +3246,9 @@ try {
     $aside = Start-Aside -Script $holdRecord -Shared $shared
     Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionEnd') -StateDir $raceTmp -At 800 -GetProcesses { }
     Stop-Aside $aside
-    Assert-True (-not (Test-Path -LiteralPath $racePath)) '記録が一瞬読まれていても、SessionEnd で消す'
+    Assert-Equal "$(Get-RaceText)|$(Get-RaceTmpCount)" 'ended|800|0' '記録が一瞬読まれていても、SessionEnd で終了の印にする'
 
-    # ミューテックスを待つあいだに、SessionEnd の hook が記録を消す（Codex を閉じるのと同時に届いたイベント）
+    # ミューテックスを待つあいだに、記録が消える（andon が、Codex のプロセスが終わったセッションの記録を消したとき）
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't4') -StateDir $raceTmp -At 900 -SelfId 4 -GetProcesses { $hostProcs }
     Assert-Equal "$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'busy|900|2' '（準備）Codex のプロセスが分かっている記録がある'
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Delete = $racePath })
@@ -3188,6 +3264,27 @@ try {
     Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't5') -StateDir $raceTmp -At 1100 -SelfId 4 -GetProcesses { $hostProcs }
     Stop-Aside $aside
     Assert-Equal "$($shared.Released)|$(Get-RaceText)" 'True|idle|1100' '待つあいだに読めない中身になった記録は、書き直す'
+    # ミューテックスを待つあいだに、SessionEnd の hook が終了の印を書く（Codex を閉じるのと同時に届いたイベント。#8）
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Path = $racePath; Text = '{"SessionId":"s1","Status":"ended","At":1200}' })
+    $aside = Start-Aside -Script $holdLock -Shared $shared
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't5') -StateDir $raceTmp -At 1210 -SelfId 4 -GetProcesses { $hostProcs }
+    Stop-Aside $aside
+    Assert-Equal "$($shared.Released)|$(Get-RaceText)" 'True|ended|1200' '待つあいだにセッションが終わったら、同時に届いたイベントで戻さない'
+    # ミューテックスを待つあいだに、andon が古い終了の印を片付けても、再開したあとの最初のイベントは書く
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Delete = $racePath })
+    $aside = Start-Aside -Script $holdLock -Shared $shared
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't6') -StateDir $raceTmp -At 1300 -SelfId 4 -GetProcesses { $hostProcs }
+    Stop-Aside $aside
+    Assert-Equal "$($shared.Released)|$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'True|busy|1300|2' '待つあいだに終了の印が片付けられても、再開したセッションを書く'
+    # ミューテックスを待つあいだに、前の終了の印が書かれ、それより新しいイベントで再開する。前の Codex のプロセスは引き継がず、
+    # 調べてもいないので 0 で書き、次のイベントで調べ直す
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Path = $racePath; Text = '{"SessionId":"s1","Status":"ended","At":1400}' })
+    $aside = Start-Aside -Script $holdLock -Shared $shared
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't7') -StateDir $raceTmp -At 1500 -SelfId 4 -GetProcesses { $hostProcs }
+    Stop-Aside $aside
+    Assert-Equal "$($shared.Released)|$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'True|busy|1500|0' '待つあいだに前の終了が書かれても、再開したセッションを書き、前の Codex のプロセスを引き継がない'
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't7') -StateDir $raceTmp -At 1600 -SelfId 4 -GetProcesses { $hostProcs }
+    Assert-Equal "$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'idle|1600|2' 'Codex のプロセスが分からない記録は、次のイベントで調べ直す'
     Remove-Item -LiteralPath $racePath -Force
 
     # 途中で止められた hook の一時ファイルを、andon が片付ける。新しいものは、書いている途中かもしれないので残す
@@ -3228,8 +3325,12 @@ try {
     [IO.File]::WriteAllText((Join-Path $readTmp 'c.json'), (ConvertTo-Json (New-CodexRecord 'c' 'idle' $fresh -HostPid 7)))
     [IO.File]::WriteAllText((Join-Path $readTmp 'd.json'), '{ broken')
     [IO.File]::WriteAllText((Join-Path $readTmp 'e.json'), (ConvertTo-Json (New-CodexRecord 'e' 'idle' $fresh -HostPid 0)))
+    foreach ($m in @(@('f', 4), @('g', 6))) {
+        [IO.File]::WriteAllText((Join-Path $readTmp "$($m[0]).json"), ('{{"SessionId":"{0}","Status":"ended","At":{1}}}' -f $m[0], $nowR.ToUniversalTime().AddMinutes(-$m[1]).Ticks))
+    }
     $read = Read-CodexSessions -Dir $readTmp -Now $nowR -IsAlive { param($HostPid, $HostStart) $HostPid -ne 7 }
-    Assert-Equal (@($read | ForEach-Object { $_.Key } | Sort-Object) -join ',') 'codex:a,codex:e' '古いもの、Codex のプロセスが終わったもの、読めないものは除く'
+    Assert-Equal "$(Test-Path (Join-Path $readTmp 'f.json'))|$(Test-Path (Join-Path $readTmp 'g.json'))" 'True|False' '終了の印は、5 分たったら消す'
+    Assert-Equal (@($read | ForEach-Object { $_.Key } | Sort-Object) -join ',') 'codex:a,codex:e' '古いもの、Codex のプロセスが終わったもの、読めないもの、終了の印は除く'
     Assert-Equal "$(Test-Path (Join-Path $readTmp 'b.json'))|$(Test-Path (Join-Path $readTmp 'c.json'))|$(Test-Path (Join-Path $readTmp 'd.json'))" 'False|False|True' '古いものと終わったものの記録は消し、読めないものは残す'
     Assert-Equal (Read-CodexSessions -Dir (Join-Path $readTmp 'none') -Now $nowR -IsAlive $null).Count 0 'フォルダがなければ空'
 }

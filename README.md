@@ -260,10 +260,10 @@ clone で `install.ps1` を実行すると、clone の `andon.ps1` を `%LOCALAP
 - 無関係な workspace を開かないよう、repository の root より上の階層の `*.code-workspace` は、`folders` で repository を挙げていない限り使いません。`folders` に親フォルダ全体（`..` など）を挙げているだけの workspace も使いません。
 - Claude Code が作る worktree（`<repo>\.claude\worktrees\<name>`）は、元の repository として扱います。
 - **Codex のセッション:** Codex は、hooks に書いたコマンドを、イベントのたびに動かします。andon の hook（`andon-codex-hook.ps1`）は、次のイベントで動き、セッションごとの状態を `%LOCALAPPDATA%\andon\codex\<セッションの ID>.json` に書きます。andon は、そのフォルダのファイル名と更新時刻を 1 秒ごとに見て、変わったら読みます。
-  - `SessionStart` は待機、`UserPromptSubmit` は実行中、`PermissionRequest` は許可待ち、`Stop` は完了、`Interrupt`（中断）は既読の待機です。`SessionEnd` で記録を消します。ツールを使うたびのイベント（`PreToolUse`、`PostToolUse`）は使いません。
-  - hook は `async: true`（裏で動かす）で足します。Codex は hook の終わりを待たず、hook は許可などの判断に関われません。hook は何も出力しません。
+  - `SessionStart` は待機、`UserPromptSubmit` は実行中、`PermissionRequest` は許可待ち、`Stop` は完了、`Interrupt`（中断）は既読の待機です。`SessionEnd` で、記録を「終了」の印（ID と時刻だけ）に置き換え、一覧から消します。ツールを使うたびのイベント（`PreToolUse`、`PostToolUse`）は使いません。
+  - hook は `async: true`（裏で動かす）で足します。Codex は hook の終わりを待たず（`SessionEnd` だけは、最大 3 秒待ちます）、hook は許可などの判断に関われません。hook は何も出力しません。
   - 書くのは、セッションの ID、状態、作業フォルダ、時刻、セッションを動かしている Codex のプロセス（PID、起動時刻、VS Code の拡張機能か）だけです。プロンプト、コマンド、返事の中身は書きません。Codex のプロセスは、セッションの最初のイベントのときだけ、hook のプロセスから親へたどって調べます。
-  - hook は裏で動くので、届く順が入れ替わることがあります。記録のほうが新しければ書きません。最初のプロンプトのときの `SessionStart` は、記録がまだないときだけ使います。
+  - hook は裏で動くので、届く順が入れ替わることがあります。記録のほうが新しければ書きません。「終了」の印があれば、それより古いイベントでは、セッションを一覧に戻しません（完了・許可待ち・中断は、終了から 2 秒以内のものも戻しません）。andon は、印を 5 分たったら消します。最初のプロンプトのときの `SessionStart` は、記録がまだないときだけ使います。
   - Codex のプロセスが終わったセッション（PID が使い回されていても、起動時刻で見分けます）と、最後のイベントから 24 時間たったセッションは、記録を消します。`SessionEnd` が来ないまま終わったときのためです。
   - andon は、Codex のプロセスにも、Codex の共有のサーバー（app-server のデーモン）にも繋ぎません。サーバーに繋ぐと、最初に繋いだクライアントの名前が、そのサーバーが OpenAI に名乗る名前になってしまうためです。
 - **ログオン時に起動:** スタートアップに andon のショートカット（`andon.ps1` を起動するもの）があり、タスク マネージャーで無効にしていなければ、チェックを付けます。チェックを付けるときは、スタートメニューの `andon` のショートカットをスタートアップに写し、Windows が残しているタスク マネージャーの有効・無効の記録（`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder` の値 `andon.lnk`）を消して、有効に戻します。外すときは、ショートカットと記録の両方を消します。Windows は、ショートカットを消しても記録を残すので、消さないと、入れ直したときに前の「無効」がまた効いてしまいます。
