@@ -15,7 +15,8 @@
     遅れて届くことがあり、記録を消すだけだと、終わったセッションが戻るため（D-231）。印は、andon が 5 分たったら消す。
 
     プロンプト、コマンド、返事の中身は書かない。標準出力には何も出さない（SessionStart などの出力は、Codex がモデルに渡すため）。
-    hooks.json には async: true で登録するので、Codex はこのスクリプトの終わりを待たず、このスクリプトは許可などの判断に関われない。
+    hooks.json には async: true で登録するので、Codex はこのスクリプトの終わりを待たず、このスクリプトは許可などの判断に関われない
+    （SessionEnd だけは、async でも Codex が最大 3 秒待ち、過ぎたら止める。Codex 0.177.3 のソースで確かめた）。
 
     andon.ps1 と install.ps1 は、hooks.json に andon の hook を足す・消す関数を、このファイルからドットソースして使う。
 
@@ -117,7 +118,7 @@ function Add-AndonCodexHooks {
     $root = ConvertFrom-AndonCodexHooksJson $Json
     Remove-AndonCodexHandlers $root -ExceptEvents $script:AndonCodexHookEvents
     foreach ($ev in $script:AndonCodexHookEvents) {
-        # SessionEnd と Interrupt は、Codex が待つ時間の上限が 3 秒（async なので待たないが、上限を超えた値は書かない）
+        # SessionEnd と Interrupt は、Codex の時間の上限が 3 秒（長い値を書いても、3 秒に縮められる）
         $timeout = 30
         if ($ev -eq 'SessionEnd' -or $ev -eq 'Interrupt') { $timeout = 3 }
         $handler = [pscustomobject][ordered]@{ type = 'command'; command = $Command; async = $true; timeout = $timeout }

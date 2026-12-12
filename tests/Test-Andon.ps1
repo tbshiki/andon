@@ -3276,6 +3276,15 @@ try {
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't6') -StateDir $raceTmp -At 1300 -SelfId 4 -GetProcesses { $hostProcs }
     Stop-Aside $aside
     Assert-Equal "$($shared.Released)|$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'True|busy|1300|2' '待つあいだに終了の印が片付けられても、再開したセッションを書く'
+    # ミューテックスを待つあいだに、前の終了の印が書かれ、それより新しいイベントで再開する。前の Codex のプロセスは引き継がず、
+    # 調べてもいないので 0 で書き、次のイベントで調べ直す
+    $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Path = $racePath; Text = '{"SessionId":"s1","Status":"ended","At":1400}' })
+    $aside = Start-Aside -Script $holdLock -Shared $shared
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't7') -StateDir $raceTmp -At 1500 -SelfId 4 -GetProcesses { $hostProcs }
+    Stop-Aside $aside
+    Assert-Equal "$($shared.Released)|$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'True|busy|1500|0' '待つあいだに前の終了が書かれても、再開したセッションを書き、前の Codex のプロセスを引き継がない'
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't7') -StateDir $raceTmp -At 1600 -SelfId 4 -GetProcesses { $hostProcs }
+    Assert-Equal "$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'idle|1600|2' 'Codex のプロセスが分からない記録は、次のイベントで調べ直す'
     Remove-Item -LiteralPath $racePath -Force
 
     # 途中で止められた hook の一時ファイルを、andon が片付ける。新しいものは、書いている途中かもしれないので残す
