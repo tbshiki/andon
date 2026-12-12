@@ -208,12 +208,16 @@ function Get-SessionFileStatus {
        claude agents --json は busy と返す（Claude Code 2.1.332 で見た動き。文書にはない。D-167）。
        中身のうち status だけを使う。ファイルの名前は PID から作るので、同じ場所の *.key には触れない #>
     param([string]$Path, [string]$ProcessId)
-    if (-not $Path -or $ProcessId -notmatch '^[1-9][0-9]{0,9}$') { return $null }
+    if (-not $Path -or $ProcessId -notmatch '^[1-9][0-9]{0,9}\z') { return $null }
     $file = Join-Path $Path ($ProcessId + '.json')
     try {
         $info = New-Object IO.FileInfo $file
         if (-not $info.Exists -or $info.Length -gt 262144) { return $null }   # Claude Code の記録は数百バイト
-        $record = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8)) -ErrorAction Stop
+        # Claude Code が書いている途中でも、邪魔をせずに読めるよう、書き込みと置き換えを許して開く
+        $stream = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try { $text = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd() }
+        finally { $stream.Dispose() }
+        $record = ConvertFrom-Json -InputObject $text -ErrorAction Stop
         # Get-JsonValue を通すと、要素が 1 つの配列が戻り値で展開されて文字列に見えるので、ここで型を見る
         $p = $record.PSObject.Properties['status']
         if ($p -and $p.Value -is [string]) { return $p.Value }
@@ -251,7 +255,9 @@ function Update-SessionState {
        Codex のセッション（キーが codex: で始まるもの）は Update-CodexState が、Orca のリモートのセッション（キーが orca: で
        始まるもの）は Update-OrcaRemoteState が扱うので、ここでは消さない。
        $SessionsDir（Claude Code の sessions フォルダ）を渡すと、busy のセッションは、そのファイルの status が
-       ちょうど shell なら shell にする（Get-SessionFileStatus。D-167） #>
+       ちょうど shell なら shell にする（Get-SessionFileStatus。D-167）。
+       shell だったセッションのファイルが一瞬読めないだけで busy に戻すと、次に読めたときに、同じ完了をもう一度知らせてしまう。
+       そのため、shell だったセッションだけ、20 ミリ秒おきに 3 回まで読み直す。それでも読めなければ busy のままにする（D-235） #>
     param([object[]]$Sessions, [datetime]$Now, [string]$SessionsDir = '')
     $alert = $false
     $alive = @{}
@@ -262,15 +268,22 @@ function Update-SessionState {
         $alive[$key] = $true
         $status = Get-JsonValue $s 'status'
         if (-not $status) { $status = 'unknown' }
-        if ($status -ceq 'busy' -and $SessionsDir -and (Get-SessionFileStatus -Path $SessionsDir -ProcessId $key) -ceq 'shell') {
-            $status = 'shell'
-        }
         $startedAt = Get-JsonValue $s 'startedAt'
 
         $entry = $script:State[$key]
         # 終わったセッションの PID を新しいセッションが使い回したときは、前の状態を引き継がない
         if ($entry -and $null -ne $startedAt -and $null -ne $entry.StartedAt -and $entry.StartedAt -ne $startedAt) {
             $entry = $null
+        }
+        if ($status -ceq 'busy' -and $SessionsDir) {
+            $fileStatus = Get-SessionFileStatus -Path $SessionsDir -ProcessId $key
+            if ($entry -and $entry.Status -ceq 'shell') {
+                for ($i = 0; $i -lt 3 -and $null -eq $fileStatus; $i++) {
+                    Start-Sleep -Milliseconds 20
+                    $fileStatus = Get-SessionFileStatus -Path $SessionsDir -ProcessId $key
+                }
+            }
+            if ($fileStatus -ceq 'shell') { $status = 'shell' }
         }
         if (-not $entry) {
             $entry = New-StateEntry -Key $key -Status $status -StartedAt $startedAt -Now $Now
@@ -537,7 +550,7 @@ function Update-ServerShells {
     $shells = @()
     foreach ($e in $Entries) {
         if ($null -eq $e) { continue }
-        if ($e.Status -eq 'shell' -and [string]$e.Key -match '^[1-9][0-9]{0,9}$') { $shells += $e }
+        if ($e.Status -eq 'shell' -and [string]$e.Key -match '^[1-9][0-9]{0,9}\z') { $shells += $e }
         elseif ($e.Status -ne 'shell') { $e.Server = $null }
     }
     if ($shells.Count -eq 0) { return }
@@ -752,11 +765,13 @@ function Find-VSCodeTarget {
 
 function Get-VSCodeRootName {
     <# VS Code がウィンドウの題名に出す、開いているものの名前。workspace はファイル名から拡張子を除いたもの、
-       フォルダはフォルダ名。分からなければ $null #>
+       フォルダはフォルダ名。ドライブの直下（C:\）は C:（VS Code は c: と出す）。分からなければ $null #>
     param([string]$Target)
     if (-not $Target) { return $null }
+    $folder = $Target.TrimEnd('\')
     if ($Target -imatch '\.code-workspace$') { $name = [IO.Path]::GetFileNameWithoutExtension($Target) }
-    else { $name = Split-Path -Leaf $Target.TrimEnd('\') }
+    elseif ($folder -match '^[A-Za-z]:\z') { $name = $folder }   # Split-Path -Leaf は、そのドライブの今のフォルダの名前を返す
+    else { $name = Split-Path -Leaf $folder }
     if (-not $name) { return $null }
     return $name
 }
@@ -764,13 +779,18 @@ function Get-VSCodeRootName {
 function Test-VSCodeWindowTitle {
     <# VS Code のウィンドウの題名に、開いているものの名前（Get-VSCodeRootName）が入っているか。
        題名は既定で「ファイル - 名前 - Visual Studio Code」で、workspace は「名前 (Workspace)」と出る。
-       3 つ以上に分かれるときは、先頭（エディタで開いているファイル）は見ない #>
+       名前とアプリの名前のほかにも何かあるときは、先頭（エディタで開いているファイル）は見ない。
+       名前に「 - 」が入っていれば、題名も、同じ数だけ続けて比べる #>
     param([string]$Title, [string]$RootName)
     if (-not $Title -or -not $RootName) { return $false }
     $parts = @($Title -split ' - ' | ForEach-Object { $_.Trim() })
-    if ($parts.Count -ge 3) { $parts = $parts[1..($parts.Count - 1)] }
-    foreach ($p in $parts) {
-        if ($p -ieq $RootName -or $p.StartsWith($RootName + ' (', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $nameParts = @($RootName -split ' - ' | ForEach-Object { $_.Trim() })
+    $name = $nameParts -join ' - '
+    $first = 0
+    if ($parts.Count -ge $nameParts.Count + 2) { $first = 1 }
+    for ($i = $first; $i + $nameParts.Count -le $parts.Count; $i++) {
+        $p = $parts[$i..($i + $nameParts.Count - 1)] -join ' - '
+        if ($p -ieq $name -or $p.StartsWith($name + ' (', [StringComparison]::OrdinalIgnoreCase)) { return $true }
     }
     return $false
 }
@@ -1282,7 +1302,7 @@ function Select-OrcaTerminal {
         elseif ($length -eq $bestLength) { $best += $handle }
     }
     # 形の違う handle も数えてから確かめる（除いてから数えると、残ったもう 1 つを選んでしまうため）
-    if ($best.Count -eq 1 -and $best[0] -cmatch '^[A-Za-z0-9][A-Za-z0-9_.:-]*$') { return $best[0] }
+    if ($best.Count -eq 1 -and $best[0] -cmatch '^[A-Za-z0-9][A-Za-z0-9_.:-]*\z') { return $best[0] }
     return $null
 }
 
@@ -1396,7 +1416,7 @@ function Stop-ProcessTree {
 function Test-NewerVersion {
     <# $Version が $Current より新しい版か。どちらかが MAJOR.MINOR.PATCH の形でなければ $false #>
     param([string]$Version, [string]$Current)
-    if ($Version -notmatch '^\d+\.\d+\.\d+$' -or $Current -notmatch '^\d+\.\d+\.\d+$') { return $false }
+    if ($Version -notmatch '^\d+\.\d+\.\d+\z' -or $Current -notmatch '^\d+\.\d+\.\d+\z') { return $false }
     try { return ([version]$Version) -gt ([version]$Current) }
     catch { return $false }   # 数が大きすぎて版として読めない
 }
@@ -1413,7 +1433,7 @@ function Get-UpdateInfo {
         if ($value -isnot [bool] -or $value -ne $flag[1]) { return $null }
     }
     $tag = [string](Get-JsonValue $Release 'tag_name')
-    $m = [regex]::Match($tag, '^v(\d+\.\d+\.\d+)$')
+    $m = [regex]::Match($tag, '^v(\d+\.\d+\.\d+)\z')
     if (-not $m.Success) { return $null }
     $version = $m.Groups[1].Value
     if (-not (Test-NewerVersion -Version $version -Current $CurrentVersion)) { return $null }
@@ -1426,7 +1446,7 @@ function Get-UpdateInfo {
     }
     if (-not $asset) { return $null }
     if ([string](Get-JsonValue $asset 'browser_download_url') -cne $url) { return $null }
-    $d = [regex]::Match([string](Get-JsonValue $asset 'digest'), '^sha256:([0-9a-fA-F]{64})$')
+    $d = [regex]::Match([string](Get-JsonValue $asset 'digest'), '^sha256:([0-9a-fA-F]{64})\z')
     if (-not $d.Success) { return $null }
     return [pscustomobject]@{
         Version = $version
@@ -1487,7 +1507,7 @@ function Expand-UpdatePackage {
             $entries = @{}   # 名前の大文字小文字を区別しない（Windows のファイル名と同じ）
             $total = 0
             foreach ($e in $zip.Entries) {
-                if ($e.FullName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "zip に扱えない項目があります: $($e.FullName)" }
+                if ($e.FullName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\z') { throw "zip に扱えない項目があります: $($e.FullName)" }
                 if ($entries.ContainsKey($e.FullName)) { throw "zip に同じ名前の項目が 2 つあります: $($e.FullName)" }
                 $entries[$e.FullName] = $e
                 $total += $e.Length
@@ -1588,23 +1608,24 @@ function Set-LogonStartup {
          install.ps1 が作るものと中身が同じになり、リンク先の末尾に付けた引数（-ScanMs など）も揃う
        - 外すとき: スタートアップの andon のショートカットを消す
        どちらでも、Windows が残しているタスク マネージャーの有効・無効の記録を消す。ショートカットを消しても記録は残り、
-       入れ直したときに前の「無効」がまた効いてしまうため。記録がなければ、Windows は有効として扱う #>
+       入れ直したときに前の「無効」がまた効いてしまうため。記録がなければ、Windows は有効として扱う。
+       変えられなければ例外にする（呼ぶ側が知らせる）。andon は $ErrorActionPreference を変えていないので、-ErrorAction Stop を付ける #>
     param([bool]$Enabled, [string]$StartMenu, [string]$Startup, [string]$ApprovedKey)
     if ($Enabled) {
         if (-not (Test-LogonStartupShortcut -Path $Startup)) {
             if (-not (Test-LogonStartupShortcut -Path $StartMenu)) { throw "スタートメニューに andon のショートカットがありません: $StartMenu" }
             $dir = Split-Path -Parent $Startup
-            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-            Copy-Item -LiteralPath $StartMenu -Destination $Startup -Force
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
+            Copy-Item -LiteralPath $StartMenu -Destination $Startup -Force -ErrorAction Stop
         }
     }
     elseif (Test-LogonStartupShortcut -Path $Startup) {
-        Remove-Item -LiteralPath $Startup -Force
+        Remove-Item -LiteralPath $Startup -Force -ErrorAction Stop
     }
     # andon のものでない andon.lnk が残っているなら、記録はそのショートカットのものなので触れない
     if ((Test-Path -LiteralPath $Startup -PathType Leaf) -and -not (Test-LogonStartupShortcut -Path $Startup)) { return }
     if ($ApprovedKey -and (Test-Path -LiteralPath $ApprovedKey) -and ((Get-Item -LiteralPath $ApprovedKey).GetValueNames() -contains 'andon.lnk')) {
-        Remove-ItemProperty -LiteralPath $ApprovedKey -Name 'andon.lnk'
+        Remove-ItemProperty -LiteralPath $ApprovedKey -Name 'andon.lnk' -ErrorAction Stop
     }
 }
 
@@ -2167,7 +2188,7 @@ function Test-OrcaId {
     <# Orca の CLI が返す ID（ペアリング先の ID、区画の paneKey、ターミナルの handle）の形。CLI の引数やキーに使うので、
        英数字で始まり、英数字と _ . : - だけの、128 文字までのものに限る #>
     param([string]$Value)
-    return $Value -cmatch '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
+    return $Value -cmatch '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z'
 }
 
 function ConvertTo-OrcaText {
@@ -2260,7 +2281,7 @@ function ConvertTo-OrcaRemoteSessions {
                 'done' { $status = 'idle'; $done = ((Get-JsonValue $a 'interrupted') -ne $true) }
                 'idle' { $status = 'idle' }
                 # andon が自分の意味で使う状態の名前（busy、shell）は、知らない状態として出さない
-                default { if ($state -cmatch '^[a-z][a-z-]{0,23}$' -and @('busy', 'shell') -cnotcontains $state) { $status = $state } }
+                default { if ($state -cmatch '^[a-z][a-z-]{0,23}\z' -and @('busy', 'shell') -cnotcontains $state) { $status = $state } }
             }
             if (-not $status) { continue }
             $at = [long]0

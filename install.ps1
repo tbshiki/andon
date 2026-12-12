@@ -58,7 +58,7 @@ function New-AndonPackage {
     <# 配るファイルを zip（andon-<版>.zip）にまとめ、zip のパスを返す。Release の workflow が使う。
        入れるときと違い、配るファイルが 1 つでも欠けていれば例外にする（欠けた zip を配らない） #>
     param([string]$SourceDir, [string]$OutDir, [string]$Version)
-    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版の形が MAJOR.MINOR.PATCH ではありません: $Version" }
+    if ($Version -notmatch '^\d+\.\d+\.\d+\z') { throw "版の形が MAJOR.MINOR.PATCH ではありません: $Version" }
     $files = foreach ($name in Get-AndonPayload) {
         $path = Join-Path $SourceDir $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "配るファイルがありません: $name" }

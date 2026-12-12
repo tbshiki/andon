@@ -649,6 +649,7 @@ Assert-Equal (Get-VSCodeRootName 'C:\work\proj\proj.code-workspace') 'proj' 'wor
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj') 'proj' 'フォルダはフォルダ名'
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj\') 'proj' '末尾の区切りを無視する'
 Assert-Equal (Get-VSCodeRootName '') $null '開くものがなければ $null'
+Assert-Equal "$(Get-VSCodeRootName 'C:\')|$(Get-VSCodeRootName 'd:')" 'C:|d:' 'ドライブの直下は、ドライブの文字（今のフォルダの名前を返さない）'
 
 Assert-True (Test-VSCodeWindowTitle 'andon.ps1 - proj - Visual Studio Code' 'proj') '既定の題名（ファイル - フォルダ - アプリ）'
 Assert-True (Test-VSCodeWindowTitle 'proj - Visual Studio Code' 'proj') 'エディタを開いていない題名'
@@ -658,6 +659,13 @@ Assert-True (Test-VSCodeWindowTitle '● andon.ps1 - PROJ - Visual Studio Code' 
 Assert-True (Test-VSCodeWindowTitle 'a.ps1 - proj - Work - Visual Studio Code' 'proj') 'プロファイル名が入った題名'
 Assert-Equal (Test-VSCodeWindowTitle 'proj - other - Visual Studio Code' 'proj') $false '先頭（開いているファイル名）は見ない'
 Assert-Equal (Test-VSCodeWindowTitle 'a.ps1 - project2 - Visual Studio Code' 'proj') $false '名前の前半が同じだけの別のフォルダは数えない'
+Assert-True (Test-VSCodeWindowTitle 'a.ps1 - c: - Visual Studio Code' 'C:') 'ドライブの直下を開いた題名'
+Assert-True (Test-VSCodeWindowTitle 'a.ps1 - My - Proj - Visual Studio Code' 'My - Proj') '名前に「 - 」が入るフォルダの題名'
+Assert-True (Test-VSCodeWindowTitle 'My - Proj - Visual Studio Code' 'My - Proj') '名前に「 - 」が入り、エディタを開いていない題名'
+Assert-True (Test-VSCodeWindowTitle 'a.ps1 - My - Proj (Workspace) - Visual Studio Code' 'My - Proj') '名前に「 - 」が入る workspace の題名'
+Assert-Equal (Test-VSCodeWindowTitle 'My - Proj - other - Visual Studio Code' 'My - Proj') $false '名前に「 - 」が入っていても、先頭（開いているファイル名）は見ない'
+Assert-Equal (Test-VSCodeWindowTitle 'a.ps1 - My - Other - Visual Studio Code' 'My - Proj') $false '「 - 」の前だけが同じ別のフォルダは数えない'
+Assert-Equal (Test-VSCodeWindowTitle 'My' 'My - Proj') $false '題名のほうが短ければ数えない'
 Assert-Equal (Test-VSCodeWindowTitle '' 'proj') $false '前面が VS Code でなければ（題名が空なら）数えない'
 Assert-Equal (Test-VSCodeWindowTitle 'proj - Visual Studio Code' $null) $false '名前が分からなければ数えない'
 
@@ -1081,6 +1089,16 @@ Assert-Equal (Get-AndonVersion -Path (Join-Path $root 'andon.ps1')) $script:Ando
 Assert-Equal (Get-AndonVersion -Path (Join-Path $root 'no-such-file.ps1')) $null '読めなければ $null'
 
 # ---------------------------------------------------------------------------
+Write-Host '== 形を確かめる式は、末尾の改行を通さない'
+# .NET の正規表現の $ は、末尾の改行の前にも合う。形を確かめる式（^ で始まるもの）は \z で終える
+foreach ($name in 'andon.ps1', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1', 'install.ps1') {
+    $text = Get-Content -LiteralPath (Join-Path $root $name) -Raw -Encoding UTF8
+    $loose = @([regex]::Matches($text, "'\^[^'\r\n]*(?<!\\)\$'") | ForEach-Object { $_.Value })
+    Assert-Equal ($loose -join ' ') '' "$name の、形を確かめる式は \z で終える"
+}
+Assert-Equal (Test-NewerVersion -Version "0.2.0`n" -Current '0.1.0') $false '版の末尾の改行は通さない'
+Assert-Equal (Test-OrcaId "tab-1`n") $false 'Orca の ID の末尾の改行は通さない'
+
 Write-Host '== 更新の確認: 版を比べる（Test-NewerVersion）'
 Assert-True (Test-NewerVersion -Version '0.1.1' -Current '0.1.0') 'PATCH が上がれば新しい'
 Assert-True (Test-NewerVersion -Version '0.2.0' -Current '0.1.9') 'MINOR が上がれば新しい'
@@ -2100,6 +2118,24 @@ try {
         Remove-Item -LiteralPath $startLnk -Force
         Assert-Throws { Set-LogonStartup -Enabled $true -StartMenu (Join-Path $installTmp 'menu\none.lnk') -Startup $startLnk -ApprovedKey $logonKey } 'スタートメニューのショートカットがなければ、入れられない（例外にする）'
         Assert-Equal (Test-Path -LiteralPath $startLnk) $false '入れられなかったときは、何も作らない'
+
+        # ファイルを変えられなければ例外にする（画面で知らせるため）。andon の画面の部分と同じく、エラーで止めない設定（Continue）で呼ぶ
+        $logonEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            Copy-Item -LiteralPath $other -Destination $startLnk
+            $held = New-Object IO.FileStream($startLnk, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try { Assert-Throws { Set-LogonStartup -Enabled $true -StartMenu $menuLnk -Startup $startLnk -ApprovedKey $logonKey 2>$null } 'ショートカットを書けなければ例外にする' }
+            finally { $held.Dispose() }
+            Copy-Item -LiteralPath $menuLnk -Destination $startLnk -Force
+            $held = New-Object IO.FileStream($startLnk, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try { Assert-Throws { Set-LogonStartup -Enabled $false -StartMenu $menuLnk -Startup $startLnk -ApprovedKey $logonKey 2>$null } 'ショートカットを消せなければ例外にする' }
+            finally { $held.Dispose() }
+        }
+        finally { $ErrorActionPreference = $logonEap }
+        $changes = @((Get-Command Set-LogonStartup).ScriptBlock.Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
+                    $n.GetCommandName() -match '^(New|Copy|Remove|Set|Move)-Item' }, $true))
+        Assert-Equal "$($changes.Count)|$(@($changes | Where-Object { $_.Extent.Text -notmatch '-ErrorAction Stop' }).Count)" '4|0' '変える操作は、どれも失敗したら例外にする'
     }
     finally {
         if (Test-Path -LiteralPath $logonKey) { Remove-Item -LiteralPath $logonKey -Recurse -Force }
@@ -2108,9 +2144,9 @@ try {
     Write-Host '== install.ps1: 配る zip'
     foreach ($name in Get-AndonPayload) {
         # 古い andon は、アップデートの zip を展開する前に、項目の名前をこの形に限って確かめる（andon.ps1 の Expand-UpdatePackage）
-        Assert-True ($name -match '^[A-Za-z0-9][A-Za-z0-9._-]*$') "配るファイルの名前は英数字と . _ - だけ: $name"
+        Assert-True ($name -match '^[A-Za-z0-9][A-Za-z0-9._-]*\z') "配るファイルの名前は英数字と . _ - だけ: $name"
     }
-    Assert-True ($andonText.Contains('''^[A-Za-z0-9][A-Za-z0-9._-]*$''')) 'andon.ps1 が zip の項目の名前を確かめる形は、上と同じ'
+    Assert-True ($andonText.Contains('''^[A-Za-z0-9][A-Za-z0-9._-]*\z''')) 'andon.ps1 が zip の項目の名前を確かめる形は、上と同じ'
     $cmdBytes = [IO.File]::ReadAllBytes((Join-Path $root 'install.cmd'))
     $cmdText = [Text.Encoding]::ASCII.GetString($cmdBytes)
     Assert-Equal @($cmdBytes | Where-Object { $_ -ge 0x80 }).Count 0 'install.cmd は ASCII だけ（cmd.exe はコンソールのコード ページで読む）'
@@ -2539,6 +2575,51 @@ try {
     [IO.File]::WriteAllText((Join-Path $sessions '202.json'), '{"pid":202,"status":"busy"}', $utf8)
     $null = Update-SessionState -Sessions @((New-Session 201 'idle'), (New-Session 202 'busy')) -Now $ts.AddSeconds(45) -SessionsDir $sessions
     Assert-Equal (Get-StatusLabel $script:State['202']) '実行中' '記録が busy に戻れば実行中'
+
+    # 記録が一瞬読めない（Claude Code が書いている途中など）。待った回数を数え、$hold.ReleaseAt 回目で読めるようにする
+    $hold = @{ Waits = 0; ReleaseAt = 2; Stream = $null }
+    function Start-Sleep {
+        param([int]$Milliseconds)
+        $hold.Waits++
+        if ($hold.Waits -eq $hold.ReleaseAt -and $hold.Stream) { $hold.Stream.Dispose(); $hold.Stream = $null }
+    }
+    try {
+        $file202 = Join-Path $sessions '202.json'
+        [IO.File]::WriteAllText($file202, '{"pid":202,"status":"shell"}', $utf8)
+        $alert = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(50) -SessionsDir $sessions
+        Assert-Equal "$alert|$(Get-StatusLabel $script:State['202'])" 'True|完了' '（準備）返事が終わって、裏のシェルだけが動いている'
+        $hold.Stream = New-Object IO.FileStream($file202, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $alert = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(55) -SessionsDir $sessions
+        Assert-Equal "$alert|$($script:State['202'].Status)|$($hold.Waits)" 'False|shell|2' 'shell のセッションの記録が一瞬読めなければ、読み直す'
+        $alert = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(56) -SessionsDir $sessions
+        Assert-Equal "$alert|$($script:State['202'].AlertAt -eq $ts.AddSeconds(50))" 'False|True' '記録が一瞬読めなくても、同じ完了を知らせ直さない'
+        # 書いている途中でも、書く側の邪魔をせずに読める
+        $hold.Waits = 0
+        $hold.Stream = New-Object IO.FileStream($file202, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        Assert-Equal (Get-SessionFileStatus -Path $sessions -ProcessId '202') 'shell' 'Claude Code が記録を開いていても読める（書き込みと置き換えを許して開く）'
+        $hold.Stream.Dispose(); $hold.Stream = $null
+        # ずっと読めなければ、claude agents --json に従う
+        $hold.Waits = 0; $hold.ReleaseAt = 99
+        $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(58) -SessionsDir $sessions
+        $hold.Stream = New-Object IO.FileStream($file202, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(60) -SessionsDir $sessions
+        Assert-Equal "$($script:State['202'].Status)|$($hold.Waits)" 'busy|3' '3 回読み直しても読めなければ、claude agents --json に従う'
+        $hold.Waits = 0
+        $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(65) -SessionsDir $sessions
+        Assert-Equal "$($script:State['202'].Status)|$($hold.Waits)" 'busy|0' '実行中のセッションの記録は、読めなくても読み直さない（画面を止めない）'
+        $hold.Stream.Dispose(); $hold.Stream = $null
+        # 読めて shell でないなら、待たずに従う
+        [IO.File]::WriteAllText($file202, '{"pid":202,"status":"shell"}', $utf8)
+        $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(70) -SessionsDir $sessions
+        [IO.File]::WriteAllText($file202, '{"pid":202,"status":"busy"}', $utf8)
+        $hold.Waits = 0
+        $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(75) -SessionsDir $sessions
+        Assert-Equal "$($script:State['202'].Status)|$($hold.Waits)" 'busy|0' '記録が読めて shell でなければ、読み直さずに実行中へ戻す'
+    }
+    finally {
+        Remove-Item -LiteralPath 'Function:\Start-Sleep' -Force
+        if ($hold.Stream) { $hold.Stream.Dispose() }
+    }
     $script:State = @{}
     Remove-Item -LiteralPath (Join-Path $sessions '100.0123abcd.json'), (Join-Path $tmp '201.json') -Force
     # 画面の部分（ドットソースの境界より後ろ）で、claude agents --json の結果を取り込むときに sessions フォルダを渡しているか
@@ -2866,6 +2947,7 @@ Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Extra @{ agent_id = 'a1
 Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Extra @{ agent_type = 'worker' })) 'null' 'サブエージェントの Stop（agent_type）は当てない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'Interrupt')) 'idle||False|True|False' 'Interrupt は待機（既読）'
 Assert-Equal (Get-HookEventText (New-HookPayload 'SessionEnd')) 'ended||False|False|False' 'SessionEnd は終了'
+Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Session "s1`n")) 'null' 'セッションの ID の末尾の改行は通さない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'PreToolUse')) 'null' '使わないイベントは当てない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Session '..\x')) 'null' 'ファイル名に使えないセッションの ID は当てない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Session '')) 'null' 'セッションの ID がなければ当てない'
