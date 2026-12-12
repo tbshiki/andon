@@ -12,6 +12,7 @@ The messages do not contain screen size, number of rows, colors or fonts. The de
 - USB serial only. Messages are UTF-8 JSON, separated by a newline (`\n`).
 - The bridge splits each line into 32-byte pieces and waits 20 ms between them, because the USB receive buffer of the ESP32-S3 is small and overflows otherwise. With the resolution of the Windows timer, this gives about 1 KB per second (about 4 seconds for a state with 15 sessions).
 - A line is at most 16384 bytes. The bridge does not send a longer state, and logs that. A device discards a longer line up to the next newline.
+- When there are too many sessions to fit in a line, andon leaves out rows from the end of `rows`. `alert` and `pending` still count every session, so they can be larger than what `rows` shows. A count of hidden rows that a device makes from `rows` does not include the rows that andon left out.
 
 ## Identification
 

@@ -124,6 +124,7 @@ $script:AndonRepository = 'tbshiki/andon'
 
 $script:State = @{}        # pid -> エントリ
 $script:DeviceStateLast = $null   # デバイス表示用に最後に書いた状態（now を除く）。同じなら書き直さない（Export-AndonDeviceState）
+$script:DeviceStateMaxBytes = 16384 - 23   # 書く状態の大きさの上限。端末が受ける 1 行の上限（devices/protocol.md）から、ブリッジが包む {"t":"state","state":…} と改行の分を引く
 $script:DeviceStateLeft = $false   # デバイス表示用の状態ファイルを、消せずに残したか。真のあいだ、一覧を作るたびに消し直す（Remove-AndonDeviceState）
 
 function Get-JsonValue {
@@ -2467,6 +2468,23 @@ function Get-DeviceStateModel {
     }
 }
 
+function Limit-DeviceStateRows {
+    <# 状態（Get-DeviceStateModel）の JSON が $MaxBytes を超えるなら、収まるまで後ろの行を除く。超えると、ブリッジは送らず、
+       端末は古い表示のまま残るため。並びは待ち・完了が先なので、除くのは見てほしい順の低い行。全体の状態（alert）と件数（pending）は、
+       除いた行も数えたまま #>
+    param($Model, [int]$MaxBytes = $script:DeviceStateMaxBytes)
+    $utf8 = [Text.Encoding]::UTF8
+    $size = $utf8.GetByteCount(($Model | ConvertTo-Json -Depth 5 -Compress))
+    if ($size -le $MaxBytes) { return }
+    $rows = @($Model.rows)
+    $count = $rows.Count
+    while ($size -gt $MaxBytes -and $count -gt 0) {
+        $count--
+        $size -= $utf8.GetByteCount(($rows[$count] | ConvertTo-Json -Depth 5 -Compress)) + 1   # 1 は区切りのカンマ
+    }
+    $Model.rows = @($rows | Select-Object -First $count)
+}
+
 function Get-AndonDeviceStatePath {
     <# デバイス表示用の状態ファイル。Codex の記録（%LOCALAPPDATA%\andon\codex）と同じ置き場所の流儀 #>
     return Join-Path $env:LOCALAPPDATA 'andon\device\state.json'
@@ -2480,6 +2498,7 @@ function Export-AndonDeviceState {
     param([object[]]$Entries, [datetime]$Now, [string]$Path = (Get-AndonDeviceStatePath))
     try {
         $model = Get-DeviceStateModel -Entries $Entries -Now $Now
+        Limit-DeviceStateRows -Model $model
         $json = $model | ConvertTo-Json -Depth 5 -Compress
         $model.Remove('now')
         $compare = $model | ConvertTo-Json -Depth 5 -Compress

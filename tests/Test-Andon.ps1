@@ -512,6 +512,30 @@ try {
     Assert-True (Test-Path -LiteralPath $devicePath) 'デバイス表示: 消したあとは、中身が同じでも書き直す'
     Remove-AndonDeviceState -Path $devicePath
     Assert-True (-not (Test-Path -LiteralPath $devicePath)) 'デバイス表示: 消すとファイルがなくなる'
+
+    # 端末が受ける 1 行の上限（devices/protocol.md）に収まらないときは、後ろの行を除く
+    $bridgeText = Get-Content -LiteralPath (Join-Path $root 'andon-device-bridge.ps1') -Raw -Encoding UTF8
+    $bridgeMax = [int][regex]::Match($bridgeText, '(?m)^\$script:MaxLineBytes = (\d+)').Groups[1].Value
+    Assert-Equal ($script:DeviceStateMaxBytes + 23) $bridgeMax 'デバイス表示: 大きさの上限は、ブリッジが送れる大きさ（包む 23 バイトを除く）と同じ'
+    $manyEntries = @(foreach ($i in 1..120) {
+            $e = New-StateEntry -Key "$i" -Status 'busy' -StartedAt $null -Now $deviceNow
+            $e.Name = ('セッション' * 8) + $i; $e.Cwd = "C:\work\folder$i"
+            $e
+        })
+    $manyEntries[119].Status = 'waiting'
+    Export-AndonDeviceState -Entries $manyEntries -Now $deviceNow -Path $devicePath
+    $bytes = [IO.File]::ReadAllBytes($devicePath).Length
+    $many = [IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    $sent = @($many.rows).Count
+    # 入らなかった最初の行の大きさ（区切りのカンマを含む）
+    $nextRow = @((Get-DeviceStateModel -Entries $manyEntries -Now $deviceNow).rows)[[Math]::Min($sent, 119)]
+    $next = [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $nextRow -Compress)) + 1
+    Assert-True ($bytes -le $script:DeviceStateMaxBytes -and $bytes + $next -gt $script:DeviceStateMaxBytes) "デバイス表示: 長すぎれば、上限に収まるだけの行を書く（$bytes バイト、$sent 行）"
+    Assert-Equal "$($many.rows[0].name)|$($many.rows[-1].name)" "$($manyEntries[0].Name)|$($manyEntries[$sent - 1].Name)" 'デバイス表示: 除くのは後ろの行'
+    Assert-Equal "$($many.alert)|$($many.pending)" 'waiting|1' 'デバイス表示: 除いた行も、全体の状態と件数には数える'
+    Export-AndonDeviceState -Entries $manyEntries -Now $deviceNow.AddMinutes(1) -Path $devicePath
+    Assert-Equal ([IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8) | ConvertFrom-Json).now $many.now 'デバイス表示: 行を除いていても、中身が同じなら書き直さない'
+    Remove-AndonDeviceState -Path $devicePath
     Remove-AndonDeviceState -Path $devicePath
     Assert-True (-not (Test-Path -LiteralPath $devicePath)) 'デバイス表示: ないファイルを消しても失敗しない'
 }
