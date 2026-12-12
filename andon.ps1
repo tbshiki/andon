@@ -2032,21 +2032,31 @@ function Read-CodexSessions {
     <# 記録のフォルダから、Codex のセッションを読む。最後のイベントから $StaleHours 時間たったものと、Codex のプロセスが
        なくなったもの（$IsAlive が $false を返すもの）は、記録を消して除く（SessionEnd が来ないまま終わったときのため）。
        $IsAlive は、Codex のプロセスの PID と起動時刻（UTC の Ticks）を受け取る。読めない記録は、消さずに飛ばす。
+       終了の印（hook が SessionEnd で書く ended。遅れて届いたイベントでセッションを戻さないためのもの。D-231）は、一覧に出さず、
+       $EndedMinutes 分たったら消す（hook の時間の上限は 30 秒なので、それより遅れて書く hook はない）。
        hook が記録を書いている途中なら、例外にする（呼ぶ側は、今の一覧のまま、次の回に読み直す）。置き換えの途中の記録は一瞬見えないので、
        そのまま読むと、セッションが消えてから出直したことになり、完了の通知が出ない #>
-    param([string]$Dir, [datetime]$Now, [scriptblock]$IsAlive, [int]$StaleHours = 24)
+    param([string]$Dir, [datetime]$Now, [scriptblock]$IsAlive, [int]$StaleHours = 24, [int]$EndedMinutes = 5)
     $result = @()
     if (-not [IO.Directory]::Exists($Dir)) { return , $result }
     $limit = $Now.ToUniversalTime().AddHours(-$StaleHours).Ticks
+    $endedLimit = $Now.ToUniversalTime().AddMinutes(-$EndedMinutes).Ticks
     $lock = Enter-AndonCodexLock -WaitMs 100
     try {
         if ($lock.Busy) { throw 'Codex の hook が記録を書いています' }
         foreach ($f in [IO.Directory]::GetFiles($Dir, '*.json')) {
             $s = $null
-            try { $s = ConvertTo-CodexSession (ConvertFrom-Json -InputObject (Read-AndonCodexText -Path $f) -ErrorAction Stop) }
-            catch { $s = $null }
-            if (-not $s) { continue }
-            $dead = $s.At -lt $limit
+            $dead = $false
+            try {
+                $record = ConvertFrom-Json -InputObject (Read-AndonCodexText -Path $f) -ErrorAction Stop
+                if ([string](Get-JsonValue $record 'Status') -eq 'ended') { $dead = [long](Get-JsonValue $record 'At') -lt $endedLimit }
+                else {
+                    $s = ConvertTo-CodexSession $record
+                    if ($s) { $dead = $s.At -lt $limit }
+                }
+            }
+            catch { $s = $null; $dead = $false }
+            if (-not $s -and -not $dead) { continue }
             if (-not $dead -and $s.HostPid -gt 0 -and $IsAlive) { $dead = -not (& $IsAlive $s.HostPid $s.HostStart) }
             if ($dead) {
                 try { [IO.File]::Delete($f) } catch { }
