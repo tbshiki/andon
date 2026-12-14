@@ -3842,6 +3842,43 @@ foreach ($daemonFirst in $true, $false) {
 
 $script:State = @{}
 
+# hook より先に通知し、hook が届く前に切断した場合。再接続は別のクライアントを使う。
+foreach ($unread in $true, $false) {
+    foreach ($reconnectFirst in $true, $false) {
+        $script:State = @{}
+        $null = Update-CodexState @($cli) $t0
+        $entry = $script:State['codex:t1']
+        Assert-True (Send-TestApproval $client $t0.AddSeconds(1)).Alert '切断前の最初の許可待ちを通知する'
+        $entry.Unread = $unread
+        Disconnect-CodexDaemon
+        Assert-Equal $entry.Status 'busy' '切断中は hook の実行中表示に戻す'
+        $nextClient = New-CodexClient '1'
+        $nextClient.Phase = 'Ready'
+        if ($reconnectFirst) {
+            Assert-Equal (Send-TestApproval $nextClient $t0.AddSeconds(2)).Alert $false '再接続時に同じ許可待ちを通知しない'
+            Assert-Equal $entry.Unread $unread '再接続前の確認状態を保つ'
+            Disconnect-CodexDaemon
+        }
+        $permission = New-CodexSession 't1' 'waiting' 2 -WaitingFor 'permission prompt'
+        Assert-Equal (Update-CodexState @($permission) $t0.AddSeconds(3)) $false '切断中に届いた同じ許可要求を通知しない'
+        Assert-Equal (Get-StatusLabel $entry) '許可要求' '切断中は後着の hook を表示する'
+        Assert-Equal (Send-TestApproval $nextClient $t0.AddSeconds(4)).Alert $false '後着の hook を再接続時に通知しない'
+        Assert-Equal $entry.Unread $unread '後着の hook で既読・未読を変えない'
+        Assert-Equal $entry.Since $t0.AddSeconds(1) '経過時間は初回の通知から数える'
+        $permission.At = 3
+        Assert-True (Update-CodexState @($permission) $t0.AddSeconds(5)) '次の許可要求は通知する'
+    }
+}
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0
+$null = Send-TestApproval $client $t0
+Disconnect-CodexDaemon
+Request-CodexRefresh $client $t0
+$req = ConvertFrom-Json (Read-Outbox $client)[0].Text
+$null = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @()) $t0
+Assert-True (Send-TestApproval $client $t0.AddSeconds(1)).Alert '再接続後に実行再開が確認できれば次の待ちは通知する'
+$script:State = @{}
+
 Write-Host '== Orca のリモートのセッション（D-141、D-143、D-145、D-147）'
 # 例の値は作りもの。ペアリング先の ID、区画、パス、名前に、実在のものを書かない
 $envA = '11111111-2222-3333-4444-555555555555'
