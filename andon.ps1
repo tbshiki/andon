@@ -20,7 +20,7 @@
     （共有のデーモンや VS Code の拡張機能で動いていなければ）、Claude のセッションと同じく、そのウィンドウを探して前面に出す。
     VS Code の拡張機能のセッションは、待機なら出さない。
 
-    - waiting（許可待ち・質問待ち）を赤、busy から idle か shell に変わった未確認のもの（完了）を黄で上に並べる。
+    - waiting（許可待ち・質問待ち）と Codex のエラーを赤、busy から idle か shell に変わった未確認のもの（完了）を黄で上に並べる。
       busy（実行中）の行は薄い緑にする。shell は、確認したあとは、実行中より白っぽい緑で「シェル実行中」と出す（並びは実行中と同じ）。
     - shell のセッションで、裏のシェルの全部の下に TCP で待ち受けるプロセス（dev サーバー）があれば、確認したあとは「待機（サーバー）」として
       待機と同じに出す。トレイのメニューの「dev サーバーは待機として出す」で切り替え（既定はオン。HKCU に覚える）、行の右クリックの
@@ -30,7 +30,7 @@
     - VS Code の拡張機能のパネルなど、SDK から動かしているセッションは、待機中（確認済み）なら出さない。
       拡張機能は、パネルを閉じても claude を終了させず、待機中のまま残すため。
     - タスクバーには出さず、通知領域（タスクトレイ）のアイコンの色で状態を示す。
-      待ちがあれば赤、完了があれば黄、全部が実行中なら緑、それ以外（実行中と待機が混ざる、0 件など）は灰。
+      待ちかエラーがあれば赤、完了があれば黄、全部が実行中なら緑、それ以外（実行中と待機が混ざる、0 件など）は灰。
       × で閉じるとトレイに隠れる。終了はトレイの右クリックのメニューから行う。
     - トレイのメニューの「ログオン時に起動」で、スタートアップのショートカットを作ったり消したりする。
       インストールした andon だけで出す。チェックは、ショートカットがあり、タスク マネージャーで無効にしていないこと。
@@ -162,7 +162,14 @@ function New-StateEntry {
         Name = ''; Cwd = ''; Kind = ''; WaitingFor = ''; AlertAt = $null
         Sdk = $null   # 拡張機能のパネルなど、ターミナルではなく SDK から動かしているか。$null は未判定
         StartedAt = $StartedAt
+        HookSnapshot = $null; DaemonWait = $null; ResolvedApprovalAt = [long]0
+        # 知らせる前に預かっている、Codex の許可要求。Until まで待つ。Answered は、利用者を待っていないと分かったか（D-244）
+        ApprovalHold = $null
+        # Codex のセッションの、最後に当てたイベントのターンと、エラーで止まったと分かった照会を始めた時刻（UTC の Ticks）、
+        # エラーのあとも進んだので systemError を使わないターン（Invoke-CodexMessage。D-242）
+        CodexTurn = ''; ErrorAskedAt = [long]0; ErrorSkipTurn = ''
         CodexAt = $null   # Codex のセッションの、最後に当てたイベントの時刻（Update-CodexState）
+        AgentAsk = $false # Codex のセッションの、最後に当てたイベントが、サブエージェントの許可要求か（Invoke-CodexMessage）
         # Codex のセッションの、Codex のプロセス（PID と起動時刻（UTC の Ticks））と、その種類（terminal、daemon、vscode）
         HostPid = 0; HostStart = [long]0; HostKind = ''
         # Orca のリモート（ペアリング先）のセッションの、エージェントの種類（claude か codex）と、ペアリング先（EnvId、EnvName）と
@@ -304,9 +311,15 @@ function Update-SessionState {
     return $alert
 }
 
+function Test-EntryError {
+    <# エラーで止まった Codex のセッションか（共有デーモンで分かる。D-102、D-242）。Claude Code と Orca が返す知らない状態の error とは分ける #>
+    param($Entry)
+    return $Entry.Kind -eq 'codex' -and $Entry.Status -eq 'error'
+}
+
 function Get-Rank {
     param($Entry)
-    if ($Entry.Status -eq 'waiting') { return 0 }
+    if ($Entry.Status -eq 'waiting' -or (Test-EntryError $Entry)) { return 0 }
     if (($Entry.Status -eq 'idle' -or $Entry.Status -eq 'shell') -and $Entry.Unread) { return 1 }
     # 確認したあとも裏のシェルが動いていれば、実行中と同じに並べ、トレイでも実行中と数える（D-169）。行の色は Get-RowStyle。
     # 待機として出すもの（dev サーバーなど。ShellIdle。D-171、D-172）は、待機と同じ
@@ -318,6 +331,8 @@ function Get-StatusLabel {
     param($Entry)
     switch ($Entry.Status) {
         'waiting' {
+            if ($Entry.Kind -eq 'codex' -and $Entry.WaitingFor -eq 'permission prompt') { return '許可要求' }
+            if ($Entry.WaitingFor -eq 'approval') { return '許可待ち' }
             if ($Entry.WaitingFor -eq 'permission prompt') { return '許可待ち' }
             if ($Entry.WaitingFor -eq 'input needed') { return '質問待ち' }
             if ($Entry.WaitingFor) { return "待ち（$($Entry.WaitingFor)）" }
@@ -330,7 +345,10 @@ function Get-StatusLabel {
             return 'シェル実行中'
         }
         'busy' { return '実行中' }
-        default { return [string]$Entry.Status }
+        default {
+            if (Test-EntryError $Entry) { return 'エラー' }
+            return [string]$Entry.Status
+        }
     }
 }
 
@@ -362,7 +380,7 @@ function Test-SessionVisible {
 }
 
 function Get-AlertLevel {
-    <# トレイのアイコンの色を決める。待ちがあれば waiting、完了があれば done、全部が実行中なら busy、それ以外は none。
+    <# トレイのアイコンの色を決める。待ちかエラーがあれば waiting、完了があれば done、全部が実行中なら busy、それ以外は none。
        実行中と待機が混ざるとき、セッションが 0 件のときは none。$Entries には一覧に出すものだけを渡す
        （一覧に出さない拡張機能のパネルの待機は、緑を止めない） #>
     param([object[]]$Entries)
@@ -394,6 +412,8 @@ function Get-AlertNotice {
     if ((Test-CodexKey $hits[0].Key) -or $hits[0].Agent -eq 'codex') { $tool = 'Codex' }
     $heading = "$tool が完了しました"
     if ((Get-Rank $hits[0]) -eq 0) { $heading = "$tool が待っています" }
+    if ($hits[0].Kind -eq 'codex' -and $hits[0].WaitingFor -eq 'permission prompt' -and $hits[0].Status -eq 'waiting') { $heading = 'Codex が許可を求めました' }
+    if (Test-EntryError $hits[0]) { $heading = 'Codex でエラーが起きました' }
     return [pscustomobject]@{ Title = $heading; Text = $text; Key = $hits[0].Key }
 }
 
@@ -429,6 +449,11 @@ function Format-Elapsed {
 function Get-ClaudeConfigDir {
     if ($env:CLAUDE_CONFIG_DIR) { return $env:CLAUDE_CONFIG_DIR }
     return Join-Path $env:USERPROFILE '.claude'
+}
+
+function Test-ClaudePollDue {
+    param([string]$ClaudeExe, [string]$Signature, $Previous, [datetime]$Now, [datetime]$NextPoll)
+    return [bool]$ClaudeExe -and ($Signature -ne $Previous -or $Now -ge $NextPoll)
 }
 
 function Get-SessionSignature {
@@ -1206,8 +1231,8 @@ function Get-SessionGroup {
 }
 
 function Update-SessionGroups {
-    <# まだ見分けていないセッション（Group が $null）のグループを決めて覚える（Get-SessionGroup）。セッションのあいだ、グループは
-       変わらないので、1 回だけ見分ける。プロセスの一覧（約 0.2 秒かかる）は、たどるものがあるときだけ 1 回取る。$Processes を渡せば
+    <# まだ見分けていないセッション（Group が $null）のグループを決めて覚える（Get-SessionGroup）。Codex は再開先が変わると
+       Update-CodexState が未判定に戻す。プロセスの一覧（約 0.2 秒かかる）は、たどるものがあるときだけ 1 回取る。$Processes を渡せば
        それを使う（テスト用）。取れなければ、たどるものは未判定のまま残し、次の回に取り直す（それまでは表示して通知する。D-160）。
        グループを決めたものがあれば $true #>
     param([hashtable]$State, [string]$CodeProcessName = 'Code', [object[]]$Processes = $null)
@@ -1265,11 +1290,11 @@ function Get-QuietKeys {
 
 function Clear-GroupUnread {
     <# 「表示しない」から戻したグループ（$Group）の、隠していたあいだに完了したセッションを既読にする（待機として出す。D-161 の 5）。
-       待ちは今の状態なので、そのまま（赤く出す）。既読にしたものがあれば $true #>
+       待ちとエラーは今の状態なので、そのまま（赤く出す）。既読にしたものがあれば $true #>
     param([object[]]$Entries, [string]$Group)
     $changed = $false
     foreach ($e in @($Entries)) {
-        if ($null -eq $e -or (Get-EntryGroup $e) -ne $Group -or $e.Status -eq 'waiting' -or -not $e.Unread) { continue }
+        if ($null -eq $e -or (Get-EntryGroup $e) -ne $Group -or (Get-Rank $e) -eq 0 -or -not $e.Unread) { continue }
         $e.Unread = $false
         $changed = $true
     }
@@ -1706,7 +1731,7 @@ function Read-AndonSettings {
             if ($names -contains 'OrcaRemote' -and $item.GetValueKind('OrcaRemote') -eq [Microsoft.Win32.RegistryValueKind]::String) {
                 $remoteText = [string]$item.GetValue('OrcaRemote')
             }
-            foreach ($name in 'Left', 'Top', 'Width', 'Height', 'TopMost', 'Theme', 'Vertical', 'OrcaNotify', 'LocalSessions', 'OrcaSessions', 'ServerIdle', 'DeviceExport') {
+            foreach ($name in 'Left', 'Top', 'Width', 'Height', 'TopMost', 'Theme', 'Vertical', 'OrcaNotify', 'LocalSessions', 'OrcaSessions', 'ServerIdle', 'DeviceExport', 'UseDaemon') {
                 if ($names -notcontains $name) { continue }
                 if ($item.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { continue }
                 $raw[$name] = [int]$item.GetValue($name)
@@ -1716,7 +1741,7 @@ function Read-AndonSettings {
     catch { $raw = @{}; $remoteText = $null }
     $s = [pscustomobject]@{
         Left = $null; Top = $null; Width = $null; Height = $null; TopMost = $null; Theme = $null; Vertical = $null; OrcaNotify = $null; OrcaRemote = @()
-        LocalSessions = $null; OrcaSessions = $null; ServerIdle = $null; DeviceExport = $null
+        LocalSessions = $null; OrcaSessions = $null; ServerIdle = $null; DeviceExport = $null; UseDaemon = $false
     }
     $s.OrcaRemote = ConvertFrom-OrcaRemoteSetting $remoteText   # 配列で返る（@() で包むと、配列の配列になる）
     if ($raw.ContainsKey('Left') -and $raw.ContainsKey('Top') -and
@@ -1733,6 +1758,7 @@ function Read-AndonSettings {
     if ($raw.ContainsKey('OrcaNotify') -and ($raw['OrcaNotify'] -eq 0 -or $raw['OrcaNotify'] -eq 1)) { $s.OrcaNotify = ($raw['OrcaNotify'] -eq 1) }
     # 「dev サーバーは待機として出す」（D-172。既定はオン）
     if ($raw.ContainsKey('ServerIdle') -and ($raw['ServerIdle'] -eq 0 -or $raw['ServerIdle'] -eq 1)) { $s.ServerIdle = ($raw['ServerIdle'] -eq 1) }
+    if ($raw.ContainsKey('UseDaemon')) { $s.UseDaemon = $raw['UseDaemon'] -eq 1 }
     # 「外部デバイスに表示する」（既定はオフ）
     if ($raw.ContainsKey('DeviceExport') -and ($raw['DeviceExport'] -eq 0 -or $raw['DeviceExport'] -eq 1)) { $s.DeviceExport = ($raw['DeviceExport'] -eq 1) }
     # グループの扱いは 0（表示しない）、1（表示するだけ）、2（表示して通知する）
@@ -1979,6 +2005,16 @@ function Get-HoverTipText {
     $first = Get-StatusLabel $Entry
     if ($Entry.Since) { $first = '{0} · {1}' -f $first, (Format-Elapsed ($Now - $Entry.Since)) }
     $lines = @($first, (Get-HorizontalName -Name $Entry.Name -Label (Get-AgentLabel $Entry)))
+    if ($Entry.Kind -eq 'codex' -and (Test-CodexKey ([string]$Entry.Key))) {
+        $source = switch ($Entry.HostKind) {
+            'terminal' { 'ターミナル' }
+            'vscode' { 'VS Code' }
+            'daemon' { '共有デーモン' }
+            default { '起動元不明' }
+        }
+        $id = $Entry.Key.Substring($script:CodexKeyPrefix.Length)
+        $lines += $source + ' · ' + $id.Substring([Math]::Max(0, $id.Length - 8))
+    }
     $folder = Get-EntryFolder $Entry
     if (-not [string]::IsNullOrWhiteSpace($folder)) { $lines += $folder }
     return ($lines -join "`n")
@@ -2079,6 +2115,534 @@ if (Test-Path -LiteralPath $script:CodexHookScript -PathType Leaf) {
     catch { $script:CodexHookLoaded = $false }
 }
 
+function Find-CodexCommand {
+    <# PATH の codex。npm で入れたときは codex.cmd（同じ場所にある拡張子のない codex は、Windows では起動できない）。なければ $null #>
+    $c = Get-Command codex -CommandType Application -ErrorAction SilentlyContinue |
+        Where-Object { @('.exe', '.cmd', '.bat') -contains [IO.Path]::GetExtension($_.Source).ToLowerInvariant() } |
+        Select-Object -First 1
+    if ($c) { return $c.Source }
+    return $null
+}
+
+function Get-WebSocketHandshake {
+    <# WebSocket を始める HTTP の要求（Upgrade）。$Key は 16 バイトの乱数の base64 #>
+    param([string]$Key)
+    return "GET / HTTP/1.1`r`nHost: localhost`r`nUpgrade: websocket`r`nConnection: Upgrade`r`n" +
+    "Sec-WebSocket-Key: $Key`r`nSec-WebSocket-Version: 13`r`n`r`n"
+}
+
+function Read-WebSocketHandshake {
+    <# 受け取ったバイト（$Buffer の先頭から $Count バイト）から、Upgrade の応答の見出しを読む。見出しが揃っていなければ $null。
+       揃っていれば、101（Switching Protocols）か（Ok）と、見出しのバイト数（Length）。見出しの後ろは、もう最初のフレームでありうる #>
+    param([byte[]]$Buffer, [int]$Count)
+    for ($i = 3; $i -lt $Count; $i++) {
+        if ($Buffer[$i - 3] -eq 13 -and $Buffer[$i - 2] -eq 10 -and $Buffer[$i - 1] -eq 13 -and $Buffer[$i] -eq 10) {
+            $head = [Text.Encoding]::ASCII.GetString($Buffer, 0, $i + 1)
+            $first = ($head -split "`r`n")[0]
+            return [pscustomobject]@{ Ok = ($first -match '^HTTP/1\.[01] 101(\s|$)'); Length = $i + 1 }
+        }
+    }
+    return $null
+}
+
+function New-WebSocketFrame {
+    <# クライアントから送るフレーム（FIN あり）。クライアントのフレームは、4 バイトの $Mask でマスクしなければならない #>
+    param([byte[]]$Payload, [int]$Opcode = 1, [byte[]]$Mask)
+    if ($null -eq $Payload) { $Payload = New-Object byte[] 0 }
+    $len = $Payload.Length
+    $head = New-Object System.Collections.Generic.List[byte]
+    $head.Add([byte](0x80 -bor $Opcode))
+    if ($len -lt 126) { $head.Add([byte](0x80 -bor $len)) }
+    elseif ($len -lt 65536) {
+        $head.Add([byte]0xFE)
+        $head.Add([byte](($len -shr 8) -band 0xFF))
+        $head.Add([byte]($len -band 0xFF))
+    }
+    else {
+        $head.Add([byte]0xFF)
+        for ($i = 7; $i -ge 0; $i--) { $head.Add([byte](([long]$len -shr (8 * $i)) -band 0xFF)) }
+    }
+    $head.AddRange($Mask)
+    $frame = New-Object byte[] ($head.Count + $len)
+    $head.CopyTo($frame, 0)
+    $o = $head.Count
+    for ($i = 0; $i -lt $len; $i++) { $frame[$o + $i] = [byte]($Payload[$i] -bxor $Mask[$i % 4]) }
+    return , $frame
+}
+
+function Read-WebSocketFrame {
+    <# 受け取ったバイト（$Buffer の $Offset から $Count バイト）から、フレームを 1 つ読む。揃っていなければ $null。
+       揃っていれば、Fin、Opcode、Payload（マスクがあれば外したもの）と、使ったバイト数（Length） #>
+    param([byte[]]$Buffer, [int]$Offset = 0, [int]$Count, [int]$MaxLength = 16MB)
+    if ($Count -lt 2) { return $null }
+    $b0 = $Buffer[$Offset]
+    $b1 = $Buffer[$Offset + 1]
+    $len = [long]($b1 -band 0x7F)
+    $pos = 2
+    if ($len -eq 126) {
+        if ($Count -lt 4) { return $null }
+        $len = ([long]$Buffer[$Offset + 2] -shl 8) -bor $Buffer[$Offset + 3]
+        $pos = 4
+    }
+    elseif ($len -eq 127) {
+        if ($Count -lt 10) { return $null }
+        $len = [long]0
+        for ($i = 0; $i -lt 8; $i++) { $len = ($len -shl 8) -bor $Buffer[$Offset + 2 + $i] }
+        $pos = 10
+    }
+    if ($len -lt 0 -or $len -gt $MaxLength) { throw "WebSocket のフレームが大きすぎます（$len バイト）" }
+    $mask = $null
+    if (($b1 -band 0x80) -ne 0) {
+        if ($Count -lt $pos + 4) { return $null }
+        $mask = New-Object byte[] 4
+        [Array]::Copy($Buffer, $Offset + $pos, $mask, 0, 4)
+        $pos += 4
+    }
+    if ($Count -lt $pos + $len) { return $null }
+    $payload = New-Object byte[] $len
+    [Array]::Copy($Buffer, $Offset + $pos, $payload, 0, $len)
+    if ($mask) { for ($i = 0; $i -lt $len; $i++) { $payload[$i] = [byte]($payload[$i] -bxor $mask[$i % 4]) } }
+    return [pscustomobject]@{ Fin = (($b0 -band 0x80) -ne 0); Opcode = [int]($b0 -band 0x0F); Payload = $payload; Length = [int]($pos + $len) }
+}
+
+function New-CodexClient {
+    <# デーモンとのやり取りの状態。Phase は Handshake（Upgrade の応答待ち）-> Initializing（initialize の応答待ち）-> Ready。
+       切れたら Closed。Ready は、一度でも initialize が通ったか（切れたときに、セッションを残して繋ぎ直すかを決める）。
+       Outbox は、送るフレーム（Send-CodexOutbox が書く） #>
+    param([string]$Version)
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    $key = New-Object byte[] 16
+    $rng.GetBytes($key)
+    return [pscustomobject]@{
+        Key = [Convert]::ToBase64String($key); Version = $Version; Phase = 'Handshake'; Ready = $false
+        Rx = New-Object byte[] 65536; RxCount = 0; Fragment = New-Object System.IO.MemoryStream
+        NextId = 1; Pending = @{}; Seen = @{}
+        Outbox = New-Object System.Collections.ArrayList; Rng = $rng
+    }
+}
+
+function Send-CodexFrame {
+    param($Client, [byte[]]$Payload, [int]$Opcode = 1)
+    $mask = New-Object byte[] 4
+    $Client.Rng.GetBytes($mask)
+    [void]$Client.Outbox.Add((New-WebSocketFrame -Payload $Payload -Opcode $Opcode -Mask $mask))
+}
+
+function Send-CodexRequest {
+    <# 要求を送る（Outbox に積む）。答えが来るまで Pending に覚える（10 秒答えがなければ切る。Test-CodexStalled） #>
+    param($Client, [string]$Method, [hashtable]$Params, [datetime]$Now, [string]$ThreadId = '')
+    $id = $Client.NextId
+    $Client.NextId++
+    $json = ConvertTo-Json -InputObject @{ id = $id; method = $Method; params = $Params } -Compress -Depth 6
+    $Client.Pending[[string]$id] = [pscustomobject]@{ Method = $Method; ThreadId = $ThreadId; SentAt = $Now }
+    Send-CodexFrame -Client $Client -Payload ([Text.Encoding]::UTF8.GetBytes($json))
+}
+
+function Test-CodexStalled {
+    <# $TimeoutSec より前に送った要求に、まだ答えがないか（デーモンが入れ替わると、接続は閉じる知らせのないまま止まる） #>
+    param($Client, [datetime]$Now, [int]$TimeoutSec = 10)
+    foreach ($p in $Client.Pending.Values) {
+        if (($Now - $p.SentAt).TotalSeconds -gt $TimeoutSec) { return $true }
+    }
+    return $false
+}
+
+function Add-CodexBytes {
+    <# proxy から読んだバイトを足し、揃ったテキストのメッセージを返す。Upgrade の応答が揃ったら initialize を送る。
+       ping には pong を返す。close を受けたか、Upgrade の応答が 101 でなければ、Phase を Closed にする #>
+    param($Client, [byte[]]$Bytes, [int]$Count, [datetime]$Now)
+    if ($Client.Phase -eq 'Handshake' -and $Client.RxCount -gt 65536) { throw 'Upgrade の応答が長すぎます' }
+    if ($Client.RxCount + $Count -gt $Client.Rx.Length) {
+        $grown = New-Object byte[] ([Math]::Max($Client.Rx.Length * 2, $Client.RxCount + $Count))
+        [Array]::Copy($Client.Rx, $grown, $Client.RxCount)
+        $Client.Rx = $grown
+    }
+    [Array]::Copy($Bytes, 0, $Client.Rx, $Client.RxCount, $Count)
+    $Client.RxCount += $Count
+    $messages = New-Object System.Collections.ArrayList
+    $pos = 0
+    if ($Client.Phase -eq 'Handshake') {
+        $h = Read-WebSocketHandshake -Buffer $Client.Rx -Count $Client.RxCount
+        if (-not $h) { return , $messages.ToArray() }
+        if (-not $h.Ok) { $Client.Phase = 'Closed'; return , $messages.ToArray() }
+        $pos = $h.Length
+        $Client.Phase = 'Initializing'
+        Send-CodexRequest -Client $Client -Method 'initialize' -Now $Now -Params @{
+            clientInfo = @{ name = 'andon'; title = 'andon'; version = $Client.Version }
+        }
+    }
+    while ($Client.Phase -ne 'Closed') {
+        $f = Read-WebSocketFrame -Buffer $Client.Rx -Offset $pos -Count ($Client.RxCount - $pos)
+        if (-not $f) { break }
+        $pos += $f.Length
+        if ($f.Opcode -eq 8) { $Client.Phase = 'Closed' }
+        elseif ($f.Opcode -eq 9) { Send-CodexFrame -Client $Client -Payload $f.Payload -Opcode 10 }
+        elseif ($f.Opcode -le 2) {
+            # 0 は続きのフレーム。FIN のフレームまでつないで、1 つのメッセージにする
+            if ($Client.Fragment.Length + $f.Payload.Length -gt 16MB) { throw 'メッセージが大きすぎます' }
+            $Client.Fragment.Write($f.Payload, 0, $f.Payload.Length)
+            if ($f.Fin) {
+                [void]$messages.Add([Text.Encoding]::UTF8.GetString($Client.Fragment.ToArray()))
+                $Client.Fragment.SetLength(0)
+            }
+        }
+    }
+    $rest = $Client.RxCount - $pos
+    if ($pos -gt 0 -and $rest -gt 0) { [Array]::Copy($Client.Rx, $pos, $Client.Rx, 0, $rest) }
+    $Client.RxCount = $rest
+    return , $messages.ToArray()
+}
+
+
+function Get-CodexDaemonEntries {
+    # hook で観測済みの共有デーモンの実行中・待ちだけを補う。完了は hook に任せる。エラーで止まったものは、次の hook まで尋ねない。
+    foreach ($entry in $script:State.Values) {
+        if ($entry.Kind -eq 'codex' -and $entry.HostKind -eq 'daemon' -and $entry.Status -in @('busy','waiting')) { $entry }
+    }
+}
+
+function Request-CodexRefresh {
+    param($Client, [datetime]$Now, [switch]$NewOnly)
+    if ($Client.Phase -ne 'Ready') { return }
+    foreach ($entry in Get-CodexDaemonEntries) {
+        $tid = $entry.Key.Substring($script:CodexKeyPrefix.Length)
+        if ($NewOnly -and $Client.Seen[$tid] -eq $entry.CodexAt) { continue }
+        if ($Client.Pending.Values.ThreadId -contains $tid) { continue }
+        $Client.Seen[$tid] = $entry.CodexAt
+        Send-CodexRequest $Client 'thread/read' @{ threadId = $tid; includeTurns = $false } $Now $tid
+    }
+}
+
+function Restore-CodexHookStatus {
+    param($Entry)
+    # 確かめる前に切れたか、読めなかった許可要求は、hook のとおりに出す（Resolve-CodexHolds）
+    if ($Entry.ApprovalHold -and -not $Entry.ApprovalHold.Answered) { $Entry.ApprovalHold.Until = [datetime]::MinValue }
+    if (-not $Entry.HookSnapshot) { return }
+    # 補完中に確認された要求を、切断や照会エラーで未確認に戻さない。
+    if (-not $Entry.Unread) { $Entry.HookSnapshot.Unread = $false }
+    # 切断は許可待ちの終了を意味しない。後着の hook と照合する情報は残す。
+    if ($Entry.DaemonWait) { $Entry.DaemonWait.Unread = $Entry.Unread }
+    foreach ($name in $Entry.HookSnapshot.Keys) { $Entry.$name = $Entry.HookSnapshot[$name] }
+    $Entry.HookSnapshot = $null
+}
+
+function Restore-CodexWait {
+    param($Entry)
+    $Entry.Status = 'waiting'
+    $Entry.Since = $Entry.DaemonWait.Since
+    $Entry.AlertAt = $Entry.DaemonWait.AlertAt
+    $Entry.Unread = $Entry.DaemonWait.Unread
+}
+
+# 許可要求の hook が届いてから、デーモンの答えを待つ時間（秒）。過ぎたら、hook のとおりに知らせる（D-244）
+$script:CodexHoldSec = 5
+
+function Test-CodexHoldReady {
+    <# 共有デーモンに、すぐに確かめられる見込みがあるか。なければ、許可要求を預からずに知らせる #>
+    param([datetime]$Now)
+    return [bool]($script:UseDaemon -and ($script:DaemonConnection -or $Now -ge $script:NextDaemonTry))
+}
+
+function Resolve-CodexHolds {
+    <# 預かっている許可要求のうち、確かめられなかったもの（時間が過ぎた、切れた、読めない）を、hook のとおりに出す。
+       知らせるものがあれば $true。知らせないより、余分に知らせるほうを選ぶ #>
+    param([datetime]$Now)
+    $alert = $false
+    foreach ($entry in $script:State.Values) {
+        $hold = $entry.ApprovalHold
+        if (-not $hold -or $hold.Answered -or $Now -lt $hold.Until) { continue }
+        $entry.ApprovalHold = $null
+        $entry.HookSnapshot = $null
+        $entry.DaemonWait = $null
+        $entry.Status = 'waiting'
+        $entry.WaitingFor = 'permission prompt'
+        $entry.Since = $Now
+        $entry.AlertAt = $Now
+        $entry.Unread = $true
+        $alert = $true
+    }
+    return $alert
+}
+
+function Invoke-CodexMessage {
+    param($Client, [string]$Text, [datetime]$Now)
+    $r = [pscustomobject]@{ Changed = $false; Alert = $false }
+    $m = ConvertFrom-Json -InputObject $Text -ErrorAction Stop
+    # サーバーからの要求には応答しない。状態変更の通知が来たら最新の状態を読み直す。
+    if ($m.method) {
+        if ($null -eq $m.id -and $m.method -eq 'thread/status/changed') {
+            $Client.Seen.Remove([string]$m.params.threadId)
+        }
+        return $r
+    }
+    $id = [string]$m.id
+    $req = $Client.Pending[$id]
+    if (-not $req) { return $r }
+    $Client.Pending.Remove($id)
+    if ($req.Method -eq 'initialize') {
+        if ($m.error -or -not $m.result) { $Client.Phase = 'Closed'; return $r }
+        Send-CodexFrame $Client ([Text.Encoding]::UTF8.GetBytes('{"method":"initialized"}'))
+        $Client.Phase = 'Ready'
+        $Client.Ready = $true
+        Request-CodexRefresh $Client $Now
+        return $r
+    }
+    $tid = $req.ThreadId
+    $entry = $script:State[$script:CodexKeyPrefix + $tid]
+    if (-not $entry -or $entry.HostKind -ne 'daemon' -or $entry.CodexAt -ne $Client.Seen[$tid]) { return $r }
+    $thread = $m.result.thread
+    $failed = -not $m.error -and $thread.id -ceq $tid -and $thread.status.type -ceq 'systemError'
+    if ($failed -and $entry.ErrorSkipTurn -and $entry.ErrorSkipTurn -ceq $entry.CodexTurn) { $failed = $false }
+    if (-not $failed -and ($m.error -or $thread.id -cne $tid -or $thread.status.type -ne 'active')) {
+        # ターンが終わっていれば、利用者を待っていない
+        if ($entry.ApprovalHold -and -not $m.error -and $thread.id -ceq $tid -and $thread.status.type -ceq 'idle') { $entry.ApprovalHold.Answered = $true }
+        $r.Changed = $null -ne $entry.HookSnapshot
+        Restore-CodexHookStatus $entry
+        return $r
+    }
+    $flags = $thread.status.activeFlags
+    $reason = ''
+    if ($failed) { $reason = 'error' }
+    elseif ($flags -contains 'waitingOnApproval') { $reason = 'approval' }
+    elseif ($flags -contains 'waitingOnUserInput') { $reason = 'input needed' }
+    elseif ($null -eq $flags -or $flags.Count) { return $r }
+    # 復元した表示が既に busy でも、待ちが解けたことを記録する。
+    if ($entry.DaemonWait -and $entry.DaemonWait.Reason -ne $reason) {
+        if ($entry.DaemonWait.Reason -eq 'approval') {
+            # hook の At はプロセスの起動時刻（UTC）。応答待ちの間に出た新しい要求を
+            # 捨てないよう、応答を受けた時刻ではなく照会を始めた時刻で区切る。
+            $entry.ResolvedApprovalAt = $req.SentAt.ToUniversalTime().Ticks
+        }
+        $entry.DaemonWait = $null
+    }
+    if ($failed) {
+        # 利用上限などのエラーでターンが終わると、Codex は Stop の hook を動かさない。ターンは終わっているので、待ちと違って、
+        # 切れても hook の状態（実行中）に戻さず、次の hook まで残す（D-242）
+        $entry.HookSnapshot = $null
+        $entry.ApprovalHold = $null
+        $entry.ErrorAskedAt = $req.SentAt.ToUniversalTime().Ticks
+        $entry.Status = 'error'
+        $entry.WaitingFor = ''
+        $entry.Since = $Now
+        $entry.AlertAt = $Now
+        $entry.Unread = $true
+        $r.Changed = $true
+        $r.Alert = $true
+        return $r
+    }
+    # 預かっていた許可要求に、答えが出た。Codex は、自動のレビューに回す許可でも hook を動かすので、待っていなければ知らせない（D-244）
+    if ($entry.ApprovalHold) {
+        if ($reason -eq 'approval') {
+            # 下で、新しい待ちとして知らせる。切れたときは、hook の許可要求に戻す
+            $entry.ApprovalHold = $null
+            $entry.HookSnapshot = @{ Status = 'waiting'; WaitingFor = 'permission prompt'; Since = $Now; AlertAt = $Now; Unread = $true }
+            $entry.Status = 'busy'
+            $entry.WaitingFor = ''
+        }
+        else {
+            # あとから本当に待つことがあるので（ほかの hook が終わるのを待っているなど）、預かった記録は残す
+            $entry.ApprovalHold.Answered = $true
+            if (-not $reason -and -not $entry.AgentAsk) {
+                $r.Changed = $entry.Status -ne 'busy'
+                [void](Set-EntryStatus -Entry $entry -Status 'busy' -Now $Now)
+                $entry.WaitingFor = ''
+                $entry.HookSnapshot = $null
+                return $r
+            }
+        }
+    }
+    # サブエージェントの許可要求は、親のセッションの ID で届くが、デーモンの印はサブエージェントのスレッドに付く。親が待っていなくても
+    # 解けたとは分からないので、hook の状態に戻すだけにする
+    if (-not $reason -and $entry.AgentAsk) {
+        $r.Changed = $null -ne $entry.HookSnapshot
+        Restore-CodexHookStatus $entry
+        return $r
+    }
+    $status = if ($reason) { 'waiting' } else { 'busy' }
+    if ($entry.Status -eq $status -and $entry.WaitingFor -eq $reason) { return $r }
+    if (-not $entry.HookSnapshot) {
+        $entry.HookSnapshot = @{}
+        foreach ($name in 'Status','WaitingFor','Since','AlertAt','Unread') { $entry.HookSnapshot[$name] = $entry.$name }
+    }
+    if ($entry.DaemonWait) {
+        Restore-CodexWait $entry
+        $entry.WaitingFor = $reason
+        $r.Changed = $true
+        return $r
+    }
+    $r.Alert = Set-EntryStatus $entry $status $Now
+    if ($reason -and $entry.WaitingFor -ne $reason -and -not ($reason -eq 'approval' -and $entry.WaitingFor -eq 'permission prompt')) {
+        $entry.Since = $Now
+        $entry.AlertAt = $Now
+        $entry.Unread = $true
+        $r.Alert = $true
+    }
+    # デーモンが通知した待ちを記憶し、再接続で同じ待ちなら既読と経過を戻す。AskedAt は照会を始めた時刻（hook の At と同じ UTC の Ticks）で、
+    # 待ちより前に起動した hook を見分けるのに使う（Update-CodexState）
+    if ($reason -and $r.Alert) {
+        $entry.DaemonWait = @{
+            Reason = $reason; Since = $entry.Since; AlertAt = $entry.AlertAt; Unread = $entry.Unread
+            AskedAt = $req.SentAt.ToUniversalTime().Ticks
+        }
+    }
+    $entry.WaitingFor = $reason
+    $r.Changed = $true
+    return $r
+}
+
+function Start-CodexConnection {
+    <# codex app-server proxy を起動し、Upgrade の要求を送る。起動できなければ例外 #>
+    param([string]$CodexExe, [string]$Version, [datetime]$Now)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $CodexExe
+    $psi.Arguments = 'app-server proxy'
+    $psi.WorkingDirectory = $env:USERPROFILE
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    # .NET Framework は、子の標準入力の先頭に、Console.InputEncoding の BOM を書く。BOM が付くと、デーモンは要求を読めない。
+    # BOM のある符号化のときだけ、起動するあいだ BOM なしの UTF-8 にする
+    $saved = $null
+    try {
+        if ([Console]::InputEncoding.GetPreamble().Length -gt 0) {
+            $saved = [Console]::InputEncoding
+            [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+        }
+    }
+    catch { $saved = $null }
+    try { $proc = [Diagnostics.Process]::Start($psi) }
+    finally { if ($saved) { try { [Console]::InputEncoding = $saved } catch { } } }
+    $startTime = $null
+    try { $startTime = $proc.StartTime } catch { }
+    [void]$proc.StandardError.ReadToEndAsync()   # 読まずにおくと、proxy の書き込みが詰まりうる
+    $conn = [pscustomobject]@{
+        Process = $proc; StartTime = $startTime; Input = $proc.StandardInput.BaseStream; Output = $proc.StandardOutput.BaseStream
+        Buffer = New-Object byte[] 65536; ReadTask = $null; Writer = $null; Client = (New-CodexClient -Version $Version)
+        StartedAt = $Now; NextHeartbeat = $null   # Receive-CodexConnection が決める
+    }
+    try {
+        # .NET Framework の標準入力の FileStream は、書いたものを Flush するまで溜める。Flush は、proxy が読まないあいだ画面を止めるので、
+        # 溜めない FileStream（バッファが 1 バイト）で同じパイプに書き、WriteAsync だけで届くようにする（Send-CodexOutbox）
+        $conn.Input = New-Object IO.FileStream($proc.StandardInput.BaseStream.SafeFileHandle, [IO.FileAccess]::Write, 1, $false)
+        $conn.ReadTask = $conn.Output.ReadAsync($conn.Buffer, 0, $conn.Buffer.Length)
+        $hs = [Text.Encoding]::ASCII.GetBytes((Get-WebSocketHandshake -Key $conn.Client.Key))
+        $conn.Input.Write($hs, 0, $hs.Length)
+        $conn.Input.Flush()
+    }
+    catch {
+        Stop-CodexConnection -Connection $conn
+        throw
+    }
+    return $conn
+}
+
+function Send-CodexOutbox {
+    param($Connection)
+    $out = $Connection.Client.Outbox
+    if ($Connection.Writer) {
+        if (-not $Connection.Writer.IsCompleted) { return }
+        if ($Connection.Writer.IsFaulted -or $Connection.Writer.IsCanceled) { throw 'proxy に送信できません' }
+    }
+    if ($out.Count -eq 0) { return }
+    $buffer = New-Object IO.MemoryStream
+    try {
+        foreach ($f in $out) { $buffer.Write($f, 0, $f.Length) }
+        $Connection.Writer = $Connection.Input.WriteAsync($buffer.ToArray(), 0, [int]$buffer.Length)
+        $out.Clear()
+    }
+    finally { $buffer.Dispose() }
+}
+
+function Receive-CodexConnection {
+    <# 読み終えたバイトを扱い、溜まったフレームを送る。待たない（timer から呼ぶ）。一覧が変わったら Changed、新しく待ち・エラー・
+       完了になったセッションがあれば Alert。切れたら Closed（proxy が終わった、close を受けた、応答が $TimeoutSec 秒ない、送れない）。
+       $HeartbeatSec ごとに取り直す（知らせを取りこぼしても、ここで合う。応答がなければ切れたと分かる） #>
+    param($Connection, [datetime]$Now, [int]$TimeoutSec = 10, [int]$HeartbeatSec = 30)
+    $r = [pscustomobject]@{ Changed = $false; Alert = $false; Closed = $false }
+    $c = $Connection
+    $client = $c.Client
+    try {
+        $chunks = 0
+        while ($c.ReadTask -and $c.ReadTask.IsCompleted -and $client.Phase -ne 'Closed' -and $chunks -lt 8) {
+            $chunks++
+            $n = 0
+            try { $n = $c.ReadTask.Result } catch { $n = 0 }
+            if ($n -le 0) { $client.Phase = 'Closed'; break }   # proxy が終わった（デーモンがない、入れ替わったなど）
+            $messages = Add-CodexBytes -Client $client -Bytes $c.Buffer -Count $n -Now $Now
+            $c.ReadTask = $c.Output.ReadAsync($c.Buffer, 0, $c.Buffer.Length)
+            foreach ($m in $messages) {
+                $x = Invoke-CodexMessage -Client $client -Text $m -Now $Now
+                if ($x.Changed) { $r.Changed = $true }
+                if ($x.Alert) { $r.Alert = $true }
+            }
+        }
+        if ($null -eq $c.NextHeartbeat) { $c.NextHeartbeat = $Now.AddSeconds($HeartbeatSec) }
+        if ($client.Phase -eq 'Ready' -and $Now -ge $c.NextHeartbeat) {
+            $c.NextHeartbeat = $Now.AddSeconds($HeartbeatSec)
+            Request-CodexRefresh -Client $client -Now $Now
+        }
+        else { Request-CodexRefresh $client $Now -NewOnly }
+        # Upgrade か initialize に答えない、または送った要求に答えない
+        if ($client.Phase -ne 'Ready' -and ($Now - $c.StartedAt).TotalSeconds -gt $TimeoutSec) { $client.Phase = 'Closed' }
+        if (Test-CodexStalled -Client $client -Now $Now -TimeoutSec $TimeoutSec) { $client.Phase = 'Closed' }
+        if ($client.Phase -ne 'Closed') { Send-CodexOutbox -Connection $c }
+    }
+    catch { $client.Phase = 'Closed' }
+    $r.Closed = ($client.Phase -eq 'Closed')
+    return $r
+}
+
+function Stop-CodexConnection {
+    <# proxy を止める。codex.cmd から起動すると cmd、node、codex.exe と続くので、子孫ごと止める #>
+    param($Connection)
+    if (-not $Connection) { return }
+    $p = $Connection.Process
+    try { if (-not $p.HasExited) { Stop-ProcessTree -Id $p.Id -StartTime $Connection.StartTime } } catch { }
+    try { $p.Dispose() } catch { }
+    try { $Connection.Client.Rng.Dispose() } catch { }
+    try { $Connection.Client.Fragment.Dispose() } catch { }
+}
+
+
+function Disconnect-CodexDaemon {
+    Stop-CodexConnection $script:DaemonConnection
+    $script:DaemonConnection = $null
+    foreach ($entry in Get-CodexDaemonEntries) { Restore-CodexHookStatus $entry }
+}
+
+function Update-CodexDaemon {
+    param([datetime]$Now)
+    if (-not $script:UseDaemon -or -not @(Get-CodexDaemonEntries).Count) {
+        if ($script:DaemonConnection) { Disconnect-CodexDaemon }
+        return
+    }
+    if (-not $script:DaemonConnection) {
+        if ($Now -lt $script:NextDaemonTry) { return }
+        # 別のデーモンに先に接続しないよう、hook が観測したプロセスの存在を確認する。
+        $observed = $false
+        foreach ($e in Get-CodexDaemonEntries) {
+            if ($e.HostPid -gt 0 -and $e.HostStart -gt 0 -and (Test-CodexHostAlive $e.HostPid $e.HostStart)) {
+                $observed = $true
+                break
+            }
+        }
+        if (-not $observed) { return }
+        $exe = Find-CodexCommand
+        if (-not $exe) { $script:NextDaemonTry = $Now.AddSeconds(30); return }
+        $script:DaemonConnection = Start-CodexConnection $exe $script:AndonVersion $Now
+    }
+    $result = Receive-CodexConnection $script:DaemonConnection $Now
+    if ($result.Closed) {
+        Disconnect-CodexDaemon
+        $script:NextDaemonTry = $Now.AddSeconds(30)
+        $result.Changed = $true
+        $result.Alert = $false
+    }
+    return $result
+}
+
 function Test-CodexKey {
     param([string]$Key)
     return $Key.StartsWith($script:CodexKeyPrefix, [StringComparison]::Ordinal)
@@ -2094,13 +2658,49 @@ function ConvertTo-CodexSession {
         Key = $script:CodexKeyPrefix + $id; Status = $status; WaitingFor = [string](Get-JsonValue $State 'WaitingFor')
         Done = [bool](Get-JsonValue $State 'Done'); Interrupted = [bool](Get-JsonValue $State 'Interrupted')
         Cwd = [string](Get-JsonValue $State 'Cwd'); At = [long](Get-JsonValue $State 'At')
+        Turn = [string](Get-JsonValue $State 'Turn')
         HostPid = [int](Get-JsonValue $State 'HostPid'); HostStart = [long](Get-JsonValue $State 'HostStart')
-        HostKind = [string](Get-JsonValue $State 'HostKind')
+        HostKind = [string](Get-JsonValue $State 'HostKind'); Agent = [bool](Get-JsonValue $State 'Agent')
     }
 }
 
+function Get-CodexDiagnostics {
+    # 記録や設定を変更せず、会話・コマンド・パスを表示しない。
+    param([string]$Path, [string]$Dir, [int]$Count)
+    $total = $script:AndonCodexHookEvents.Count
+    try {
+        $missing = @(Get-MissingCodexHooks (Read-AndonCodexHooksFile $Path))
+        $lines = @("hook の登録　$($total - $missing.Count) / $total")
+        if ($missing.Count) { $lines += '未登録　' + ($missing -join '、') }
+    }
+    catch { $lines = @('hooks.json を読み取れません') }
+    $errors = 0
+    $last = $null
+    if ([IO.Directory]::Exists($Dir)) {
+        try {
+            $files = [IO.Directory]::GetFiles($Dir, '*.json')
+            $lines += '記録フォルダ　あり'
+            foreach ($file in $files) {
+                try {
+                    $record = ConvertFrom-Json -InputObject (Read-AndonCodexText $file) -ErrorAction Stop
+                    if ($record.Status -ne 'ended' -and -not (ConvertTo-CodexSession $record)) { $errors++; continue }
+                    if ([long]$record.At -le 0) { $errors++; continue }
+                    $time = [datetime]::new([long]$record.At, [DateTimeKind]::Utc).ToLocalTime()
+                    if ($null -eq $last -or $time -gt $last) { $last = $time }
+                }
+                catch { $errors++ }
+            }
+        }
+        catch { $lines += '記録フォルダを読み取れません' }
+    }
+    else { $lines += '記録フォルダ　未作成またはアクセス不可' }
+    $when = if ($last) { $last.ToString('yyyy-MM-dd HH:mm:ss') } else { 'なし' }
+    $lines += "最新の記録　$when", "セッション数　$Count", "記録の読み取りエラー　$errors", 'hook の信頼状態は Codex の /hooks で確認してください。'
+    return ($lines -join "`n")
+}
+
 function Read-CodexSessions {
-    <# 記録のフォルダから、Codex のセッションを読む。最後のイベントから $StaleHours 時間たったものと、Codex のプロセスが
+    <# 記録のフォルダから、Codex のセッションを読む。専用のターミナルで生存を確認できず最後のイベントから $StaleHours 時間たったものと、Codex のプロセスが
        なくなったもの（$IsAlive が $false を返すもの）は、記録を消して除く（SessionEnd が来ないまま終わったときのため）。
        $IsAlive は、Codex のプロセスの PID と起動時刻（UTC の Ticks）を受け取る。読めない記録は、消さずに飛ばす。
        終了の印（hook が SessionEnd で書く ended。遅れて届いたイベントでセッションを戻さないためのもの。D-231）は、一覧に出さず、
@@ -2123,7 +2723,11 @@ function Read-CodexSessions {
                 if ([string](Get-JsonValue $record 'Status') -eq 'ended') { $dead = [long](Get-JsonValue $record 'At') -lt $endedLimit }
                 else {
                     $s = ConvertTo-CodexSession $record
-                    if ($s) { $dead = $s.At -lt $limit }
+                    # 共有プロセスは個々のセッションが終了しても残るため、期限を延長しない。
+                    if ($s) {
+                        $dedicated = $s.HostKind -eq 'terminal' -and $s.HostPid -gt 0 -and $s.HostStart -gt 0 -and $IsAlive
+                        $dead = $s.At -lt $limit -and -not $dedicated
+                    }
                 }
             }
             catch { $s = $null; $dead = $false }
@@ -2145,44 +2749,91 @@ function Read-CodexSessions {
     return , $result
 }
 
-function Test-CodexHostAlive {
-    <# Codex のプロセスがまだ動いているか。起動時刻が違えば、PID が使い回されたものとして $false。起動時刻を読めなければ $true #>
-    param([int]$HostPid, [long]$HostStart)
-    $p = $null
-    try { $p = [Diagnostics.Process]::GetProcessById($HostPid) }
-    catch { return $false }
-    try {
-        if ($HostStart -le 0) { return $true }
-        $start = $p.StartTime.ToUniversalTime().Ticks
-        return [Math]::Abs($start - $HostStart) -lt [TimeSpan]::TicksPerSecond
-    }
-    catch { return $true }
-    finally { $p.Dispose() }
-}
-
 function Update-CodexState {
     <# Codex のセッションの一覧（ConvertTo-CodexSession の形）を取り込み、新しく待ち・完了になったものがあれば $true を返す。
        一覧にない Codex のセッションは消す。Claude のセッションには触れない。
        完了（Stop）は、前の状態によらず未確認にする（PostToolUse を使わないので、許可したあとのターンの終わりも、待ちから
        待機に見えるため）。中断（Interrupt）は既読にする（手元で止めたので）。VS Code の拡張機能のセッションは、
-       待機なら一覧に出さない（Sdk。D-112） #>
-    param([object[]]$Sessions, [datetime]$Now)
+       待機なら一覧に出さない（Sdk。D-112）。$HoldApproval なら、共有デーモンの許可要求は、知らせずに預かる。デーモンの答え
+       （Invoke-CodexMessage）か、時間切れ（Resolve-CodexHolds）で知らせる。サブエージェントのものは、確かめられないので預からない #>
+    param([object[]]$Sessions, [datetime]$Now, [switch]$HoldApproval)
     $alert = $false
     $alive = @{}
     foreach ($s in $Sessions) {
         if (-not $s) { continue }
         $alive[$s.Key] = $true
         $entry = $script:State[$s.Key]
+        $sameHostApproval = $entry -and $s.At -gt $entry.CodexAt -and $s.Status -eq 'waiting' -and
+            $s.WaitingFor -eq 'permission prompt' -and -not $s.Agent -and $s.HostKind -eq 'daemon' -and
+            $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
+        # 待ちかエラーより前に起動した hook が、遅れて届いた（hook は、起動してから書くまでに 2 秒ほどかかる）。エラーでは、ターンが
+        # 終わっているので、許可要求も古い
+        $askedAt = [long]0
+        $lateStatus = @('busy')
+        if ($entry -and (Test-EntryError $entry)) { $askedAt = $entry.ErrorAskedAt; $lateStatus = @('busy', 'waiting') }
+        elseif ($entry -and $entry.DaemonWait) { $askedAt = $entry.DaemonWait.AskedAt }
+        $lateHook = $entry -and $lateStatus -contains $s.Status -and $s.At -gt $entry.CodexAt -and $s.At -le $askedAt -and
+            $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
+        # 解消済みの要求は再読しても表示に当てない。セッション自体は alive に残す。
+        if ($sameHostApproval -and $s.At -le $entry.ResolvedApprovalAt) { continue }
+        $hold = $null
+        if ($HoldApproval -and $s.Status -eq 'waiting' -and $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon' -and -not $s.Agent) {
+            $hold = @{ Until = $Now.AddSeconds($script:CodexHoldSec); Answered = $false }
+            # 続けて届いても、待つ時間を延ばさない
+            if ($entry.ApprovalHold -and -not $entry.ApprovalHold.Answered) { $hold.Until = $entry.ApprovalHold.Until }
+        }
+        if ($entry -and $entry.CodexAt -ne $s.At) { $entry.ApprovalHold = $null }
         if (-not $entry) {
-            $entry = New-StateEntry -Key $s.Key -Status $s.Status -StartedAt $null -Now $Now
+            $status = if ($hold) { 'busy' } else { $s.Status }
+            $entry = New-StateEntry -Key $s.Key -Status $status -StartedAt $null -Now $Now
+            $entry.ApprovalHold = $hold
             $entry.Kind = 'codex'   # ウィンドウは、Codex のプロセスがターミナルの中にあるときだけ探す（Get-SessionWindowProcessId）
             $script:State[$s.Key] = $entry
             if ($entry.Unread) { $alert = $true }
         }
+        elseif ($entry.DaemonWait.Reason -eq 'approval' -and $sameHostApproval) {
+            # 接続中なら復元先だけを更新。切断中なら通知せずに hook の表示に移る。
+            if ($entry.HookSnapshot) {
+                $entry.HookSnapshot = @{
+                    Status = $s.Status; WaitingFor = $s.WaitingFor; Since = $entry.Since
+                    AlertAt = $entry.AlertAt; Unread = $entry.Unread
+                }
+            }
+            else { Restore-CodexWait $entry }
+            $entry.DaemonWait = $null
+        }
+        elseif ($lateHook) {
+            # 待ちもエラーも続いているので、消さない（消すと、次の照会で同じものをもう一度通知し、既読も戻る）。待ちは、切れたときに
+            # 戻す先だけを、実行中にする
+            if (Test-EntryError $entry) { }
+            elseif ($entry.HookSnapshot) {
+                if ($entry.HookSnapshot.Status -ne 'busy') { $entry.HookSnapshot.Since = $Now }
+                $entry.HookSnapshot.Status = 'busy'
+                $entry.HookSnapshot.WaitingFor = ''
+                $entry.HookSnapshot.Unread = $false
+            }
+            else { [void](Set-EntryStatus -Entry $entry -Status 'busy' -Now $Now) }
+        }
+        elseif ($hold -and $entry.CodexAt -ne $s.At) {
+            # もう待ちを出しているなら、確かめるまで消さない
+            if (-not $sameHostApproval -or $entry.Status -ne 'waiting') {
+                Restore-CodexHookStatus $entry
+                $entry.DaemonWait = $null
+                [void](Set-EntryStatus -Entry $entry -Status 'busy' -Now $Now)
+                $entry.WaitingFor = ''
+            }
+            $entry.ApprovalHold = $hold
+        }
         elseif ($entry.CodexAt -ne $s.At) {
+            Restore-CodexHookStatus $entry
+            $entry.DaemonWait = $null
+            # デーモンは、ターンを止めないエラー（進行中のターンへの割り込みを断ったなど）でも systemError を返し、次のターンまで変えない。
+            # 同じターンが進んだら、止まっていなかったと分かるので、そのターンでは使わない（使うと、モデル呼び出しのたびに通知する）
+            if ((Test-EntryError $entry) -and $s.Status -eq 'busy' -and $s.Turn -ceq $entry.CodexTurn) { $entry.ErrorSkipTurn = $s.Turn }
             $changed = $false
-            if ($s.Done) {
-                if ($entry.Status -ne $s.Status) { $entry.Status = $s.Status; $entry.Since = $Now }
+            if ($s.Done -or $s.Status -eq 'waiting') {
+                # 許可要求は同じターンに続けて届く。新しい要求ごとに経過と通知をリセットする。
+                if ($s.Status -eq 'waiting' -or $entry.Status -ne $s.Status) { $entry.Status = $s.Status; $entry.Since = $Now }
                 $entry.Unread = $true
                 $entry.AlertAt = $Now
                 $changed = $true
@@ -2195,10 +2846,19 @@ function Update-CodexState {
             }
             if ($changed) { $alert = $true }
         }
+        # 解けた時刻より前の記録なら、残しておく（そのあとに、解けた許可要求の hook が届くことがある）
+        if ($s.At -gt $entry.ResolvedApprovalAt) { $entry.ResolvedApprovalAt = [long]0 }
         $entry.CodexAt = $s.At
+        $entry.CodexTurn = $s.Turn
+        # 親の許可要求を預かっているあいだは、その前に出したサブエージェントの許可要求の印を残す
+        $entry.AgentAsk = $s.Agent -or ($entry.ApprovalHold -and $entry.AgentAsk)
         $entry.Cwd = $s.Cwd
-        $entry.WaitingFor = $s.WaitingFor
+        if (-not $entry.HookSnapshot -and -not $entry.ApprovalHold) { $entry.WaitingFor = $s.WaitingFor }
         $entry.Sdk = ($s.HostKind -eq 'vscode')
+        # 同じセッション ID でも再開先のプロセスが違えば、所属を調べ直す。
+        if ($entry.HostPid -ne $s.HostPid -or $entry.HostStart -ne $s.HostStart -or $entry.HostKind -ne $s.HostKind) {
+            $entry.Group = $null
+        }
         $entry.HostPid = $s.HostPid
         $entry.HostStart = $s.HostStart
         $entry.HostKind = $s.HostKind
@@ -2207,6 +2867,26 @@ function Update-CodexState {
         if ((Test-CodexKey $k) -and -not $alive.ContainsKey($k)) { $script:State.Remove($k) }
     }
     return $alert
+}
+
+function Update-CodexNames {
+    <# 一覧に出す Codex のセッションの名前を決める。$Entries は、一覧に出すものだけ（Test-SessionVisible で絞ったもの）。
+       同じフォルダに 2 つ以上あれば、ID 順の番号を添える（「app #2」）。1 つだけなら空のまま（フォルダの名前で出る）。
+       出していないもの（待機中の VS Code のセッションなど）は数えない（数えると、1 行しか見えないのに番号が付く）。
+       確認しただけで一覧から消えるものがあるので、一覧を描くときと、通知を出すときに、そのつど決め直す #>
+    param([object[]]$Entries)
+    $rows = @($Entries | Where-Object { $_ -and $_.Kind -eq 'codex' } | Sort-Object { [string]$_.Key })
+    $totals = @{}
+    $numbers = @{}
+    foreach ($row in $rows) { $totals[[string]$row.Cwd]++ }
+    foreach ($row in $rows) {
+        $row.Name = ''
+        $cwd = [string]$row.Cwd
+        if ($totals[$cwd] -gt 1) {
+            $numbers[$cwd]++
+            $row.Name = '{0} #{1}' -f (Get-CwdLeaf $cwd), $numbers[$cwd]
+        }
+    }
 }
 
 function Clear-CodexState {
@@ -2730,10 +3410,6 @@ catch { }
 
 $script:ClaudeExe = (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 $script:CodeCmd = Find-CodeCmd
-if (-not $script:ClaudeExe) {
-    [void][System.Windows.Forms.MessageBox]::Show('claude が PATH に見つかりません。', 'andon')
-    return
-}
 # VS Code（code.cmd）は、なくても起動する。クリックで VS Code を開けないだけ（ターミナルのウィンドウは前面に出せる）
 $script:CodeExe = Find-CodeExe -CodeCmd $script:CodeCmd
 $script:SessionsDir = Join-Path (Get-ClaudeConfigDir) 'sessions'
@@ -3226,7 +3902,7 @@ function Update-Codex {
     # 読むあいだに消した記録があれば、署名は次の回に変わり、もう一度読む（害はない）
     $script:CodexSignature = $sig
     $script:NextCodexCheck = $Now.AddSeconds($FallbackSec)
-    $r.Alert = Update-CodexState -Sessions $sessions -Now $Now
+    $r.Alert = Update-CodexState -Sessions $sessions -Now $Now -HoldApproval:(Test-CodexHoldReady $Now)
     $r.Changed = $true
     return $r
 }
@@ -3237,7 +3913,7 @@ function Set-CodexHooksEnabled {
     <# トレイのメニューの「Codex の状態を出す」。~/.codex/hooks.json に andon の hook を足す（$Enabled）か、消す（D-110）。
        足したら、hook を信頼することと、VS Code を起動し直すことを案内する。消したら、hook が書いた記録と、一覧の Codex の
        セッションも消す。hooks.json を読めないときなどは、例外 #>
-    param([bool]$Enabled)
+    param([bool]$Enabled, [switch]$MissingOnly)
     # 外すと、andon の hook の後ろにあるほかの hook（ほかのアプリのもの）が前に詰まり、Codex で信頼し直しになる（D-116）。
     # そのときは、外す前に確かめる
     $shifted = @()
@@ -3251,7 +3927,7 @@ function Set-CodexHooksEnabled {
             if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
         }
     }
-    Set-AndonCodexHooks -Enabled $Enabled -Path (Get-CodexHooksPath) -Command (Get-AndonCodexHookCommand -ScriptPath $script:CodexHookScript)
+    Set-AndonCodexHooks -Enabled $Enabled -Path (Get-CodexHooksPath) -Command (Get-AndonCodexHookCommand -ScriptPath $script:CodexHookScript) -MissingOnly:$MissingOnly
     if ($Enabled) {
         $text = "Codex の hooks（$(Get-CodexHooksPath)）に、andon の hook を足しました。`n`n" +
         "Codex のセッションを一覧に出すには、次のことを行ってください。`n" +
@@ -3279,8 +3955,8 @@ function Invoke-Alert {
     param([datetime]$Now)
     if ($form.ContainsFocus) { return }
     try { [void](Update-SessionGroups -State $script:State -CodeProcessName $script:CodeProcessName) } catch { }
-    $hits = @($script:State.Values | Where-Object { $_.AlertAt -eq $Now -and (Get-Rank $_) -le 1 -and
-            (Test-SessionVisible $_ -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode) })
+    $visible = @($script:State.Values | Where-Object { Test-SessionVisible $_ -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode })
+    $hits = @($visible | Where-Object { $_.AlertAt -eq $Now -and (Get-Rank $_) -le 1 })
     if ($hits.Count -eq 0) { return }
     # ウィンドウは、点滅させるとき（andon を表示しているとき）だけ調べる
     if ($form.Visible) {
@@ -3288,6 +3964,7 @@ function Invoke-Alert {
         try { $windows = Get-AlertWindows -Hits $hits } catch { $windows = $null }
         Start-Flash -Hits $hits -Windows $windows
     }
+    Update-CodexNames -Entries $visible
     $quiet = Get-QuietKeys -Entries $hits -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode
     $notice = Get-AlertNotice -Entries $hits -Now $Now -Quiet $quiet
     if ($notice) {
@@ -3394,6 +4071,9 @@ $form.ClientSize = New-Object System.Drawing.Size([int](640 * $scale), [int](230
 # 覚えた位置と大きさがあれば戻す。なければ主画面の右下。画面の外になっていれば、一番近い画面に収める
 $script:SettingsKey = Get-AndonSettingsKey
 $script:Settings = Read-AndonSettings -Key $script:SettingsKey
+$script:UseDaemon = $script:Settings.UseDaemon -and $script:CodexHookLoaded
+$script:NextDaemonTry = [datetime]::MinValue
+$script:DaemonConnection = $null
 $screens = @([System.Windows.Forms.Screen]::AllScreens | Sort-Object { -not $_.Primary } | ForEach-Object {
         $area = $_.WorkingArea
         [pscustomobject]@{ Left = $area.Left; Top = $area.Top; Width = $area.Width; Height = $area.Height }
@@ -3458,6 +4138,15 @@ $miLogon = New-Object System.Windows.Forms.ToolStripMenuItem('ログオン時に
 # Codex の hooks に andon の hook を入れ外しする（D-110）。hook のスクリプトがなければ出さない。Codex を使っていなければ灰色
 $miCodex = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の状態を出す')
 [void]$trayMenu.Items.Add($miCodex)
+$miRepair = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を修復する')
+[void]$trayMenu.Items.Add($miRepair)
+$miDiagnostics = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を診断する')
+$miDiagnostics.Visible = $script:CodexHookLoaded
+[void]$trayMenu.Items.Add($miDiagnostics)
+$miDaemon = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の共有デーモンで待ちとエラーを補う')
+$miDaemon.Visible = $script:CodexHookLoaded
+$miDaemon.Checked = $script:UseDaemon
+[void]$trayMenu.Items.Add($miDaemon)
 # セッションのグループごとの扱い（D-156〜D-162）。「テーマ」と同じく、3 つから選ぶ。クリックでどれを選んだかを Tag で見分ける。
 # 「Orca のセッション」は、Orca が動いているときと、初めの値（表示するだけ）から変えたときだけ出す（メニューを開いたときに決める）
 function New-GroupModeMenu {
@@ -4108,6 +4797,7 @@ function Update-ListView {
     $entries = @($script:State.Values | Where-Object { Test-SessionVisible $_ -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode } | Sort-Object `
             @{ Expression = { Get-Rank $_ } }, `
             @{ Expression = { if ($_.Since) { $_.Since } else { [datetime]::MinValue } } })
+    Update-CodexNames -Entries $entries
     $list = Get-ActiveList
     $selectedKey = $null
     if ($list.SelectedItems.Count -gt 0) { $selectedKey = $list.SelectedItems[0].Tag }
@@ -4498,13 +5188,22 @@ $trayMenu.Add_Opening({
         $miLogon.Visible = $available
         $miLogon.Checked = $checked
         # Codex の hooks は、hooks.json に andon の hook があるかを、そのまま設定として使う（手で消しても、次に開いたときに表す）
+        $miRepair.Visible = $false
         $miCodex.Visible = $script:CodexHookLoaded
         if ($script:CodexHookLoaded) {
             $codexUsed = $false
             $codexOn = $false
             try {
                 $codexUsed = Test-Path -LiteralPath (Get-AndonCodexHome) -PathType Container
-                if ($codexUsed) { $codexOn = Test-AndonCodexHooks (Read-AndonCodexHooksFile -Path (Get-CodexHooksPath)) }
+                if ($codexUsed) {
+                    $json = Read-AndonCodexHooksFile -Path (Get-CodexHooksPath)
+                    $codexOn = Test-AndonCodexHooks $json
+                    if ($codexOn) {
+                        $missing = @(Get-MissingCodexHooks $json)
+                        $miRepair.Visible = $missing.Count -gt 0
+                        $miRepair.Text = "Codex の連携を修復する（不足 $($missing.Count) 件）"
+                    }
+                }
             }
             catch { $codexUsed = $false }
             $miCodex.Enabled = $codexUsed
@@ -4630,6 +5329,41 @@ $miLogon.Add_Click({
             $tray.ShowBalloonTip(10000, $what, $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
         }
     })
+$miDaemon.Add_Click({
+        $enabled = -not $script:UseDaemon
+        if ($enabled) {
+            $message = '実行中の Codex の共有デーモンから、許可待ち・質問待ちと、エラーで止まったことを取得します。' +
+                '接続順によってはデーモンの再起動まで、Codex が OpenAI に伝えるアプリ名が andon になる場合があります。オンにしますか？'
+            $answer = [System.Windows.Forms.MessageBox]::Show($message, 'andon', [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Information, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        }
+        try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ UseDaemon = [int]$enabled }) }
+        catch {
+            [void][System.Windows.Forms.MessageBox]::Show('共有デーモンの設定を保存できませんでした。', 'andon')
+            return
+        }
+        $script:UseDaemon = $enabled
+        $miDaemon.Checked = $enabled
+        $script:NextDaemonTry = [datetime]::MinValue
+        if (-not $enabled) { Disconnect-CodexDaemon; Update-ListView }
+    })
+$miDiagnostics.Add_Click({
+        $count = @($script:State.Keys | Where-Object { Test-CodexKey $_ }).Count
+        $report = Get-CodexDiagnostics -Path (Get-CodexHooksPath) -Dir $script:CodexStateDir -Count $count
+        $phase = 'オフ'
+        if ($script:UseDaemon) {
+            $phase = '対象なし、または再接続待ち'
+            if ($script:DaemonConnection) {
+                $phase = if ($script:DaemonConnection.Client.Ready) { '接続済み' } else { '接続中' }
+            }
+        }
+        [void][System.Windows.Forms.MessageBox]::Show("$report`n共有デーモン　$phase", 'Codex の連携')
+    })
+$miRepair.Add_Click({
+        try { Set-CodexHooksEnabled -Enabled $true -MissingOnly }
+        catch { [void][System.Windows.Forms.MessageBox]::Show('Codex の連携を修復できませんでした。hooks.json を確認してください。', 'andon') }
+    })
 $miCodex.Add_Click({
         $enable = -not $miCodex.Checked
         try { Set-CodexHooksEnabled -Enabled $enable }
@@ -4722,6 +5456,23 @@ $timer.Add_Tick({
                 if ($codex.Alert) { Invoke-Alert -Now $now }
             }
             catch { $script:CodexSignature = $null }
+            try {
+                $daemon = Update-CodexDaemon $now
+                if ($daemon.Changed) { Update-ListView }
+                if ($daemon.Alert) { Invoke-Alert -Now $now }
+            }
+            catch {
+                Disconnect-CodexDaemon
+                $script:NextDaemonTry = $now.AddSeconds(30)
+            }
+            # 預かった許可要求のうち、デーモンに確かめられなかったもの。上で失敗しても、知らせ損ねない（D-244）
+            try {
+                if (Resolve-CodexHolds $now) {
+                    Update-ListView
+                    Invoke-Alert -Now $now
+                }
+            }
+            catch { }
             # Orca のリモートのセッション。失敗しても、ほかのセッションの表示は続ける
             try {
                 $remote = Update-OrcaRemote -Now $now
@@ -4771,12 +5522,13 @@ $timer.Add_Tick({
                 return
             }
 
-            $sig = Get-SessionSignature -Path $script:SessionsDir
-            if ($sig -ne $script:LastSignature -or $now -ge $script:NextPoll) {
+            $sig = if ($script:ClaudeExe) { Get-SessionSignature -Path $script:SessionsDir } else { '' }
+            if (Test-ClaudePollDue $script:ClaudeExe $sig $script:LastSignature $now $script:NextPoll) {
                 $script:LastSignature = $sig
                 Start-Poll
                 return
             }
+            if (-not $script:ClaudeExe) { $lblStatus.Text = 'Claude Code なし' }
             if ($now -ge $script:NextRender) {
                 Update-ListView   # 経過時間の表示だけ更新する
                 $script:NextRender = $now.AddSeconds(5)
@@ -4795,6 +5547,7 @@ $timer.Add_Tick({
 
 $form.Add_FormClosed({
         $timer.Stop()
+        Disconnect-CodexDaemon
         $script:OrcaTimer.Stop()
         try { Stop-OrcaTabSwitch } catch { }
         try { Stop-OrcaRemotePoll } catch { }

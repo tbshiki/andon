@@ -273,7 +273,7 @@ function New-AndonShortcut {
         $iconPath = Join-Path $Launch.WorkingDirectory 'andon.ico'
         if (Test-Path -LiteralPath $iconPath -PathType Leaf) { $lnk.IconLocation = $iconPath + ',0' }
         else { $lnk.IconLocation = $Launch.PowerShell + ',0' }
-        $lnk.Description = 'Claude Code のセッションの待ち・完了を一覧する'
+        $lnk.Description = 'Claude Code・Codex のセッションの待ち・完了を一覧する'
         $lnk.Save()
     }
     finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
@@ -507,9 +507,9 @@ try {
     foreach ($required in @($launch.FilePath, $launch.PowerShell)) {
         if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { Write-Host "見つかりません: $required" -ForegroundColor Red; Exit-Install 1 }
     }
-    # なくても入れられる（後から入れればよい）。andon は、起動したときに見つからなければメッセージを出して終わる
+    # なくても入れられる。andon は、起動したときに見つからなければ、Claude Code の監視を省く（後から入れたら、andon を起動し直す）
     if (-not (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue)) {
-        Write-Host '注意: claude が PATH に見つかりません。andon は claude agents --json でセッションの状態を読みます。' -ForegroundColor Yellow
+        Write-Host 'claude が PATH に見つからないため Claude Code の監視を省きます。Codex 単独でも利用できます。' -ForegroundColor Yellow
     }
     # VS Code はなくても動く。クリックで VS Code を開けないだけ（VS Code の外のターミナルのウィンドウは前面に出せる）
     $codeCmd = @((Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\bin\code.cmd'), (Join-Path $env:ProgramFiles 'Microsoft VS Code\bin\code.cmd')) |
