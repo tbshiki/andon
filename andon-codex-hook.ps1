@@ -231,7 +231,7 @@ function ConvertFrom-AndonCodexHookEvent {
     if ($null -eq $Payload) { return $null }
     $session = [string]$Payload.session_id
     # ファイル名に使うので、英数字と . _ - だけのものに限る
-    if ($session -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { return $null }
+    if ($session -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z') { return $null }
     $e = [pscustomobject]@{
         SessionId = $session; Status = ''; WaitingFor = ''; Done = $false; Interrupted = $false; CreateOnly = $false
         Turn = [string]$Payload.turn_id; Cwd = [string]$Payload.cwd
@@ -315,7 +315,7 @@ function Find-AndonCodexHost {
                 if ($cmd -match '--managed-daemon') { $kind = 'daemon' }
                 else {
                     $parent = $byId[[int]$cur.ParentProcessId]
-                    if ($parent -and $parent.CreationDate -le $cur.CreationDate -and [string]$parent.Name -match '^Code( - Insiders)?\.exe$') { $kind = 'vscode' }
+                    if ($parent -and $parent.CreationDate -le $cur.CreationDate -and [string]$parent.Name -match '^Code( - Insiders)?\.exe\z') { $kind = 'vscode' }
                 }
             }
             return [pscustomobject]@{ Pid = [int]$cur.ProcessId; Start = ([datetime]$cur.CreationDate).ToUniversalTime().Ticks; Kind = $kind }

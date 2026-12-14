@@ -124,6 +124,7 @@ $script:AndonRepository = 'tbshiki/andon'
 
 $script:State = @{}        # pid -> エントリ
 $script:DeviceStateLast = $null   # デバイス表示用に最後に書いた状態（now を除く）。同じなら書き直さない（Export-AndonDeviceState）
+$script:DeviceStateMaxBytes = 16384 - 23   # 書く状態の大きさの上限。端末が受ける 1 行の上限（devices/protocol.md）から、ブリッジが包む {"t":"state","state":…} と改行の分を引く
 $script:DeviceStateLeft = $false   # デバイス表示用の状態ファイルを、消せずに残したか。真のあいだ、一覧を作るたびに消し直す（Remove-AndonDeviceState）
 
 function Get-JsonValue {
@@ -208,12 +209,16 @@ function Get-SessionFileStatus {
        claude agents --json は busy と返す（Claude Code 2.1.332 で見た動き。文書にはない。D-167）。
        中身のうち status だけを使う。ファイルの名前は PID から作るので、同じ場所の *.key には触れない #>
     param([string]$Path, [string]$ProcessId)
-    if (-not $Path -or $ProcessId -notmatch '^[1-9][0-9]{0,9}$') { return $null }
+    if (-not $Path -or $ProcessId -notmatch '^[1-9][0-9]{0,9}\z') { return $null }
     $file = Join-Path $Path ($ProcessId + '.json')
     try {
         $info = New-Object IO.FileInfo $file
         if (-not $info.Exists -or $info.Length -gt 262144) { return $null }   # Claude Code の記録は数百バイト
-        $record = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8)) -ErrorAction Stop
+        # Claude Code が書いている途中でも、邪魔をせずに読めるよう、書き込みと置き換えを許して開く
+        $stream = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try { $text = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd() }
+        finally { $stream.Dispose() }
+        $record = ConvertFrom-Json -InputObject $text -ErrorAction Stop
         # Get-JsonValue を通すと、要素が 1 つの配列が戻り値で展開されて文字列に見えるので、ここで型を見る
         $p = $record.PSObject.Properties['status']
         if ($p -and $p.Value -is [string]) { return $p.Value }
@@ -251,7 +256,9 @@ function Update-SessionState {
        Codex のセッション（キーが codex: で始まるもの）は Update-CodexState が、Orca のリモートのセッション（キーが orca: で
        始まるもの）は Update-OrcaRemoteState が扱うので、ここでは消さない。
        $SessionsDir（Claude Code の sessions フォルダ）を渡すと、busy のセッションは、そのファイルの status が
-       ちょうど shell なら shell にする（Get-SessionFileStatus。D-167） #>
+       ちょうど shell なら shell にする（Get-SessionFileStatus。D-167）。
+       shell だったセッションのファイルが一瞬読めないだけで busy に戻すと、次に読めたときに、同じ完了をもう一度知らせてしまう。
+       そのため、shell だったセッションだけ、20 ミリ秒おきに 3 回まで読み直す。それでも読めなければ busy のままにする（D-235） #>
     param([object[]]$Sessions, [datetime]$Now, [string]$SessionsDir = '')
     $alert = $false
     $alive = @{}
@@ -262,15 +269,22 @@ function Update-SessionState {
         $alive[$key] = $true
         $status = Get-JsonValue $s 'status'
         if (-not $status) { $status = 'unknown' }
-        if ($status -ceq 'busy' -and $SessionsDir -and (Get-SessionFileStatus -Path $SessionsDir -ProcessId $key) -ceq 'shell') {
-            $status = 'shell'
-        }
         $startedAt = Get-JsonValue $s 'startedAt'
 
         $entry = $script:State[$key]
         # 終わったセッションの PID を新しいセッションが使い回したときは、前の状態を引き継がない
         if ($entry -and $null -ne $startedAt -and $null -ne $entry.StartedAt -and $entry.StartedAt -ne $startedAt) {
             $entry = $null
+        }
+        if ($status -ceq 'busy' -and $SessionsDir) {
+            $fileStatus = Get-SessionFileStatus -Path $SessionsDir -ProcessId $key
+            if ($entry -and $entry.Status -ceq 'shell') {
+                for ($i = 0; $i -lt 3 -and $null -eq $fileStatus; $i++) {
+                    Start-Sleep -Milliseconds 20
+                    $fileStatus = Get-SessionFileStatus -Path $SessionsDir -ProcessId $key
+                }
+            }
+            if ($fileStatus -ceq 'shell') { $status = 'shell' }
         }
         if (-not $entry) {
             $entry = New-StateEntry -Key $key -Status $status -StartedAt $startedAt -Now $Now
@@ -537,7 +551,7 @@ function Update-ServerShells {
     $shells = @()
     foreach ($e in $Entries) {
         if ($null -eq $e) { continue }
-        if ($e.Status -eq 'shell' -and [string]$e.Key -match '^[1-9][0-9]{0,9}$') { $shells += $e }
+        if ($e.Status -eq 'shell' -and [string]$e.Key -match '^[1-9][0-9]{0,9}\z') { $shells += $e }
         elseif ($e.Status -ne 'shell') { $e.Server = $null }
     }
     if ($shells.Count -eq 0) { return }
@@ -750,13 +764,64 @@ function Find-VSCodeTarget {
     return Resolve-VSCodeTarget -Cwd $Cwd
 }
 
+function Get-ListTopIndex {
+    <# 一覧の中身を変えたあと、一番上に見せる行の番号。変える前に一番上に見えていたセッション（$TopKey）を、一番上に保つ。
+       そのセッションが消えていれば、同じ行数の位置（$TopIndex。届かなければ最後の行）。
+       先頭を見ていたときは先頭のままにする。上に増えた行（新しい待ちなど）が見えるように（D-235） #>
+    param([string[]]$Keys, [string]$TopKey, [int]$TopIndex)
+    if ($TopIndex -le 0 -or -not $Keys) { return 0 }
+    $i = [Array]::IndexOf($Keys, $TopKey)
+    if ($i -ge 0) { return $i }
+    return [Math]::Min($TopIndex, $Keys.Count - 1)
+}
+
+function Set-ListRows {
+    <# 一覧（ListView）の行を、$Rows（上から順の Key、Texts、Back、Fore、Bold）に合わせる。Back と Fore は、Empty なら一覧の色。
+       行を消して入れ直すと、スクロールバーのつまみが先頭へ動いて戻るのが見えるので、今ある行を使い、変わったところだけを書き換える。
+       数が違えば、末尾で足すか消す（D-237）。$SelectedKey の行があれば、その行を選んでおく #>
+    param($List, [object[]]$Rows, [string]$SelectedKey, $BoldFont)
+    $selected = -1
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $row = $Rows[$i]
+        $isNew = $i -ge $List.Items.Count
+        if ($isNew) { $item = New-Object System.Windows.Forms.ListViewItem(, [string[]]$row.Texts) }
+        else {
+            $item = $List.Items[$i]
+            for ($j = 0; $j -lt $row.Texts.Count; $j++) {
+                if ($item.SubItems[$j].Text -cne $row.Texts[$j]) { $item.SubItems[$j].Text = $row.Texts[$j] }
+            }
+        }
+        $item.Tag = $row.Key
+        $shown = $row.Back
+        if ($shown.IsEmpty) { $shown = $List.BackColor }
+        if ($item.BackColor.ToArgb() -ne $shown.ToArgb()) { $item.BackColor = $row.Back }
+        $shown = $row.Fore
+        if ($shown.IsEmpty) { $shown = $List.ForeColor }
+        if ($item.ForeColor.ToArgb() -ne $shown.ToArgb()) { $item.ForeColor = $row.Fore }
+        if ([object]::ReferenceEquals($item.Font, $BoldFont) -ne $row.Bold) {
+            if ($row.Bold) { $item.Font = $BoldFont } else { $item.Font = $null }   # $null なら一覧の字
+        }
+        if ($isNew) { [void]$List.Items.Add($item) }
+        if ($SelectedKey -and $row.Key -ceq $SelectedKey) { $selected = $i }
+    }
+    while ($List.Items.Count -gt $Rows.Count) { $List.Items.RemoveAt($List.Items.Count - 1) }
+    $current = -1
+    if ($List.SelectedIndices.Count -gt 0) { $current = $List.SelectedIndices[0] }
+    if ($current -ne $selected) {
+        $List.SelectedIndices.Clear()
+        if ($selected -ge 0) { $List.Items[$selected].Selected = $true; $List.Items[$selected].Focused = $true }
+    }
+}
+
 function Get-VSCodeRootName {
     <# VS Code がウィンドウの題名に出す、開いているものの名前。workspace はファイル名から拡張子を除いたもの、
-       フォルダはフォルダ名。分からなければ $null #>
+       フォルダはフォルダ名。ドライブの直下（C:\）は C:（VS Code は c: と出す）。分からなければ $null #>
     param([string]$Target)
     if (-not $Target) { return $null }
+    $folder = $Target.TrimEnd('\')
     if ($Target -imatch '\.code-workspace$') { $name = [IO.Path]::GetFileNameWithoutExtension($Target) }
-    else { $name = Split-Path -Leaf $Target.TrimEnd('\') }
+    elseif ($folder -match '^[A-Za-z]:\z') { $name = $folder }   # Split-Path -Leaf は、そのドライブの今のフォルダの名前を返す
+    else { $name = Split-Path -Leaf $folder }
     if (-not $name) { return $null }
     return $name
 }
@@ -764,13 +829,18 @@ function Get-VSCodeRootName {
 function Test-VSCodeWindowTitle {
     <# VS Code のウィンドウの題名に、開いているものの名前（Get-VSCodeRootName）が入っているか。
        題名は既定で「ファイル - 名前 - Visual Studio Code」で、workspace は「名前 (Workspace)」と出る。
-       3 つ以上に分かれるときは、先頭（エディタで開いているファイル）は見ない #>
+       名前とアプリの名前のほかにも何かあるときは、先頭（エディタで開いているファイル）は見ない。
+       名前に「 - 」が入っていれば、題名も、同じ数だけ続けて比べる #>
     param([string]$Title, [string]$RootName)
     if (-not $Title -or -not $RootName) { return $false }
     $parts = @($Title -split ' - ' | ForEach-Object { $_.Trim() })
-    if ($parts.Count -ge 3) { $parts = $parts[1..($parts.Count - 1)] }
-    foreach ($p in $parts) {
-        if ($p -ieq $RootName -or $p.StartsWith($RootName + ' (', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $nameParts = @($RootName -split ' - ' | ForEach-Object { $_.Trim() })
+    $name = $nameParts -join ' - '
+    $first = 0
+    if ($parts.Count -ge $nameParts.Count + 2) { $first = 1 }
+    for ($i = $first; $i + $nameParts.Count -le $parts.Count; $i++) {
+        $p = $parts[$i..($i + $nameParts.Count - 1)] -join ' - '
+        if ($p -ieq $name -or $p.StartsWith($name + ' (', [StringComparison]::OrdinalIgnoreCase)) { return $true }
     }
     return $false
 }
@@ -1282,7 +1352,7 @@ function Select-OrcaTerminal {
         elseif ($length -eq $bestLength) { $best += $handle }
     }
     # 形の違う handle も数えてから確かめる（除いてから数えると、残ったもう 1 つを選んでしまうため）
-    if ($best.Count -eq 1 -and $best[0] -cmatch '^[A-Za-z0-9][A-Za-z0-9_.:-]*$') { return $best[0] }
+    if ($best.Count -eq 1 -and $best[0] -cmatch '^[A-Za-z0-9][A-Za-z0-9_.:-]*\z') { return $best[0] }
     return $null
 }
 
@@ -1396,7 +1466,7 @@ function Stop-ProcessTree {
 function Test-NewerVersion {
     <# $Version が $Current より新しい版か。どちらかが MAJOR.MINOR.PATCH の形でなければ $false #>
     param([string]$Version, [string]$Current)
-    if ($Version -notmatch '^\d+\.\d+\.\d+$' -or $Current -notmatch '^\d+\.\d+\.\d+$') { return $false }
+    if ($Version -notmatch '^\d+\.\d+\.\d+\z' -or $Current -notmatch '^\d+\.\d+\.\d+\z') { return $false }
     try { return ([version]$Version) -gt ([version]$Current) }
     catch { return $false }   # 数が大きすぎて版として読めない
 }
@@ -1413,7 +1483,7 @@ function Get-UpdateInfo {
         if ($value -isnot [bool] -or $value -ne $flag[1]) { return $null }
     }
     $tag = [string](Get-JsonValue $Release 'tag_name')
-    $m = [regex]::Match($tag, '^v(\d+\.\d+\.\d+)$')
+    $m = [regex]::Match($tag, '^v(\d+\.\d+\.\d+)\z')
     if (-not $m.Success) { return $null }
     $version = $m.Groups[1].Value
     if (-not (Test-NewerVersion -Version $version -Current $CurrentVersion)) { return $null }
@@ -1426,7 +1496,7 @@ function Get-UpdateInfo {
     }
     if (-not $asset) { return $null }
     if ([string](Get-JsonValue $asset 'browser_download_url') -cne $url) { return $null }
-    $d = [regex]::Match([string](Get-JsonValue $asset 'digest'), '^sha256:([0-9a-fA-F]{64})$')
+    $d = [regex]::Match([string](Get-JsonValue $asset 'digest'), '^sha256:([0-9a-fA-F]{64})\z')
     if (-not $d.Success) { return $null }
     return [pscustomobject]@{
         Version = $version
@@ -1487,7 +1557,7 @@ function Expand-UpdatePackage {
             $entries = @{}   # 名前の大文字小文字を区別しない（Windows のファイル名と同じ）
             $total = 0
             foreach ($e in $zip.Entries) {
-                if ($e.FullName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "zip に扱えない項目があります: $($e.FullName)" }
+                if ($e.FullName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\z') { throw "zip に扱えない項目があります: $($e.FullName)" }
                 if ($entries.ContainsKey($e.FullName)) { throw "zip に同じ名前の項目が 2 つあります: $($e.FullName)" }
                 $entries[$e.FullName] = $e
                 $total += $e.Length
@@ -1588,23 +1658,24 @@ function Set-LogonStartup {
          install.ps1 が作るものと中身が同じになり、リンク先の末尾に付けた引数（-ScanMs など）も揃う
        - 外すとき: スタートアップの andon のショートカットを消す
        どちらでも、Windows が残しているタスク マネージャーの有効・無効の記録を消す。ショートカットを消しても記録は残り、
-       入れ直したときに前の「無効」がまた効いてしまうため。記録がなければ、Windows は有効として扱う #>
+       入れ直したときに前の「無効」がまた効いてしまうため。記録がなければ、Windows は有効として扱う。
+       変えられなければ例外にする（呼ぶ側が知らせる）。andon は $ErrorActionPreference を変えていないので、-ErrorAction Stop を付ける #>
     param([bool]$Enabled, [string]$StartMenu, [string]$Startup, [string]$ApprovedKey)
     if ($Enabled) {
         if (-not (Test-LogonStartupShortcut -Path $Startup)) {
             if (-not (Test-LogonStartupShortcut -Path $StartMenu)) { throw "スタートメニューに andon のショートカットがありません: $StartMenu" }
             $dir = Split-Path -Parent $Startup
-            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-            Copy-Item -LiteralPath $StartMenu -Destination $Startup -Force
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
+            Copy-Item -LiteralPath $StartMenu -Destination $Startup -Force -ErrorAction Stop
         }
     }
     elseif (Test-LogonStartupShortcut -Path $Startup) {
-        Remove-Item -LiteralPath $Startup -Force
+        Remove-Item -LiteralPath $Startup -Force -ErrorAction Stop
     }
     # andon のものでない andon.lnk が残っているなら、記録はそのショートカットのものなので触れない
     if ((Test-Path -LiteralPath $Startup -PathType Leaf) -and -not (Test-LogonStartupShortcut -Path $Startup)) { return }
     if ($ApprovedKey -and (Test-Path -LiteralPath $ApprovedKey) -and ((Get-Item -LiteralPath $ApprovedKey).GetValueNames() -contains 'andon.lnk')) {
-        Remove-ItemProperty -LiteralPath $ApprovedKey -Name 'andon.lnk'
+        Remove-ItemProperty -LiteralPath $ApprovedKey -Name 'andon.lnk' -ErrorAction Stop
     }
 }
 
@@ -2167,7 +2238,7 @@ function Test-OrcaId {
     <# Orca の CLI が返す ID（ペアリング先の ID、区画の paneKey、ターミナルの handle）の形。CLI の引数やキーに使うので、
        英数字で始まり、英数字と _ . : - だけの、128 文字までのものに限る #>
     param([string]$Value)
-    return $Value -cmatch '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
+    return $Value -cmatch '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z'
 }
 
 function ConvertTo-OrcaText {
@@ -2260,7 +2331,7 @@ function ConvertTo-OrcaRemoteSessions {
                 'done' { $status = 'idle'; $done = ((Get-JsonValue $a 'interrupted') -ne $true) }
                 'idle' { $status = 'idle' }
                 # andon が自分の意味で使う状態の名前（busy、shell）は、知らない状態として出さない
-                default { if ($state -cmatch '^[a-z][a-z-]{0,23}$' -and @('busy', 'shell') -cnotcontains $state) { $status = $state } }
+                default { if ($state -cmatch '^[a-z][a-z-]{0,23}\z' -and @('busy', 'shell') -cnotcontains $state) { $status = $state } }
             }
             if (-not $status) { continue }
             $at = [long]0
@@ -2446,6 +2517,23 @@ function Get-DeviceStateModel {
     }
 }
 
+function Limit-DeviceStateRows {
+    <# 状態（Get-DeviceStateModel）の JSON が $MaxBytes を超えるなら、収まるまで後ろの行を除く。超えると、ブリッジは送らず、
+       端末は古い表示のまま残るため。並びは待ち・完了が先なので、除くのは見てほしい順の低い行。全体の状態（alert）と件数（pending）は、
+       除いた行も数えたまま #>
+    param($Model, [int]$MaxBytes = $script:DeviceStateMaxBytes)
+    $utf8 = [Text.Encoding]::UTF8
+    $size = $utf8.GetByteCount(($Model | ConvertTo-Json -Depth 5 -Compress))
+    if ($size -le $MaxBytes) { return }
+    $rows = @($Model.rows)
+    $count = $rows.Count
+    while ($size -gt $MaxBytes -and $count -gt 0) {
+        $count--
+        $size -= $utf8.GetByteCount(($rows[$count] | ConvertTo-Json -Depth 5 -Compress)) + 1   # 1 は区切りのカンマ
+    }
+    $Model.rows = @($rows | Select-Object -First $count)
+}
+
 function Get-AndonDeviceStatePath {
     <# デバイス表示用の状態ファイル。Codex の記録（%LOCALAPPDATA%\andon\codex）と同じ置き場所の流儀 #>
     return Join-Path $env:LOCALAPPDATA 'andon\device\state.json'
@@ -2459,6 +2547,7 @@ function Export-AndonDeviceState {
     param([object[]]$Entries, [datetime]$Now, [string]$Path = (Get-AndonDeviceStatePath))
     try {
         $model = Get-DeviceStateModel -Entries $Entries -Now $Now
+        Limit-DeviceStateRows -Model $model
         $json = $model | ConvertTo-Json -Depth 5 -Compress
         $model.Remove('now')
         $compare = $model | ConvertTo-Json -Depth 5 -Compress
@@ -2825,6 +2914,18 @@ function Open-Session {
     if (-not $target) { return }
     Start-VSCode -Target $target -CodeExe $script:CodeExe -CodeCmd $script:CodeCmd
     $Entry.Unread = $false
+}
+
+function Invoke-OpenSession {
+    <# 行か通知のクリックで、セッションを開く。開けなければ（VS Code を起動できないときなど）、通知で知らせる。
+       イベントの中の例外をそのまま出すと、Windows Forms がエラーの画面を出してしまう #>
+    param($Entry)
+    try { Open-Session -Entry $Entry }
+    catch {
+        $script:NoticeKey = $null   # この通知のクリックでは、何も開かない
+        $script:NoticeUpdate = $false
+        $tray.ShowBalloonTip(10000, 'セッションを開けませんでした', $_.Exception.GetBaseException().Message, [System.Windows.Forms.ToolTipIcon]::Warning)
+    }
 }
 
 # Orca のタブの切り替え（D-124、D-131）。andon の画面を止めないよう、Orca の CLI は裏で動かし、$script:OrcaTimer で受け取る
@@ -3482,10 +3583,19 @@ $lblStatus.Margin = New-Object System.Windows.Forms.Padding(6, 8, 3, 3)
 $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
 $panel.Controls.AddRange(@($chkTop, $btnRead, $lblStatus))
 
-# Fill を先、Top を後に追加する（後に追加したものから先に配置される）。横と縦の一覧は、表示している方だけが場所を取る
+# 新しい版があるあいだだけ、下端に 1 行で出す。押すと、通知のクリックやトレイの「アップデート」と同じ画面を出す（D-233）。
+# 上の段は折り返さず、幅の狭い縦表示では右の端が切れるので、下端に置く
+$btnUpdate = New-Object System.Windows.Forms.Button
+$btnUpdate.Dock = 'Bottom'
+$btnUpdate.AutoSize = $true
+$btnUpdate.AutoEllipsis = $true
+$btnUpdate.Visible = $false
+
+# Fill を先、Top と Bottom を後に追加する（後に追加したものから先に配置される）。横と縦の一覧は、表示している方だけが場所を取る
 $form.Controls.Add($lv)
 $form.Controls.Add($lvV)
 $form.Controls.Add($panel)
+$form.Controls.Add($btnUpdate)
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $miOpen = $menu.Items.Add('開く')
@@ -3624,6 +3734,7 @@ function Update-AndonTheme {
     Set-ThemeColors -Control $panel -Back $p.Back -Fore $p.Text
     Set-ThemeColors -Control $chkTop -Back $p.Back -Fore $p.Text
     Set-ThemeButton -Button $btnRead -Palette $p
+    Set-ThemeButton -Button $btnUpdate -Palette $p
     $lblStatus.ForeColor = ConvertTo-ThemeColor $p.SubText
     Set-ThemeColors -Control $lv -Back $p.List -Fore $p.ListText
     Set-ThemeColors -Control $lvV -Back $p.List -Fore $p.ListText
@@ -3834,7 +3945,7 @@ function Get-SelectedEntry {
 # マウスを乗せた行の中身を出す小さな窓（Get-HoverTipText、Initialize-HoverTipType）。縦の一覧と横の一覧の両方につないでいる。
 # 行の上でマウスを止めると、少し待って出す。行から外す、クリックする、ホイールを回す、ウィンドウを隠すと消す。
 # 乗せたままでも、しばらくすると消す（マウスを置いたまま、ほかのウィンドウで作業することがあるため。動かせば、また出る）。
-# 乗せている行は、行の番号ではなくセッションのキーで覚える（一覧は作り直すので、同じ番号が別の行を指すことがある）
+# 乗せている行は、行の番号ではなくセッションのキーで覚える（行は使い回すので、同じ番号が別のセッションを指すことがある）
 # ---------------------------------------------------------------------------
 $script:HoverTip = $null       # 窓。作れなければ $null のまま（何も出さずに続ける）
 $script:HoverKey = $null       # マウスを乗せている行のセッションのキー。行の上になければ $null
@@ -3895,7 +4006,7 @@ function Get-HoverKey {
 
 function Show-HoverTip {
     <# マウスを乗せている行（$script:HoverKey）の中身を、窓に出す。-Refresh なら、出している窓の文字だけを差し替える
-       （一覧を作り直したとき。経過や状態が変わる）。場所は、出したときのカーソルの場所から決める（Get-HoverTipLocation） #>
+       （一覧を書き換えたとき。経過や状態が変わる）。場所は、出したときのカーソルの場所から決める（Get-HoverTipLocation） #>
     param([switch]$Refresh)
     $w = $script:HoverTip
     if (-not $w) { return }
@@ -3952,7 +4063,7 @@ function Update-HoverRow {
     <# 一覧の上でマウスが動いたときに呼ぶ。$Point は、一覧の中の座標 #>
     param($List, [System.Drawing.Point]$Point)
     if (-not $script:HoverTip) { return }
-    # 一覧を作り直したときなどは、マウスが動いていなくても MouseMove が来る。動いていなければ、何もしない
+    # 一覧を書き換えたときなどは、マウスが動いていなくても MouseMove が来る。動いていなければ、何もしない
     if ($null -ne $script:HoverPoint -and $script:HoverPoint -eq $Point) { return }
     $script:HoverPoint = $Point
     $hit = $List.GetItemAt($Point.X, $Point.Y)
@@ -3968,7 +4079,7 @@ function Update-HoverRow {
 }
 
 function Sync-HoverTip {
-    <# 一覧を作り直したあとに呼ぶ。窓を出しているか、出すのを待っているときだけ見る。行の並びが変わって、カーソルの下が別の行に
+    <# 一覧を書き換えたあとに呼ぶ。窓を出しているか、出すのを待っているときだけ見る。行の並びが変わって、カーソルの下が別の行に
        なっていたら、その行に変える（行がなくなっていたら消す）。同じ行なら、文字だけ差し替える #>
     if (-not $script:HoverTip) { return }
     if (-not $script:HoverTip.Visible -and -not $hoverShowTimer.Enabled) { return }
@@ -4000,34 +4111,38 @@ function Update-ListView {
     $list = Get-ActiveList
     $selectedKey = $null
     if ($list.SelectedItems.Count -gt 0) { $selectedKey = $list.SelectedItems[0].Tag }
+    # 並びが変わっても、一番上に見えていたセッションを一番上に保つ。行を書き換える前に覚えておき、あとで合わせる
+    $topKey = $null
+    $topIndex = -1
+    try { if ($list.TopItem) { $topKey = [string]$list.TopItem.Tag; $topIndex = $list.TopItem.Index } } catch { }
 
-    $list.BeginUpdate()
-    $list.Items.Clear()
-    foreach ($e in $entries) {
-        $elapsed = ''
-        if ($e.Since) { $elapsed = Format-Elapsed ($now - $e.Since) }
-        $item = New-Object System.Windows.Forms.ListViewItem((Get-StatusLabel $e))
-        [void]$item.SubItems.Add($elapsed)
-        # 縦の中の段は、名前がなければフォルダの名前にする（Show-VerticalItem が描く）。
-        # Claude Code か Codex かの印は、横では名前の前に付け、縦では中の段の右端に描く（5 つ目の SubItem。D-175、D-179）
-        $label = Get-AgentLabel $e
-        if ($script:Vertical) { $name = Get-VerticalName -Name $e.Name -Cwd $e.Cwd }
-        else { $name = Get-HorizontalName -Name $e.Name -Label $label }
-        [void]$item.SubItems.Add($name)
-        [void]$item.SubItems.Add((Get-EntryFolder $e))
-        if ($script:Vertical) { [void]$item.SubItems.Add($label) }
-        $item.Tag = $e.Key
-        # 行の色はテーマの色の組（Get-ThemePalette）から。実行中は見てほしい行ではないので、太字にしない
-        $style = Get-RowStyle -Palette $script:Palette -Entry $e
-        if ($style.Back) { $item.BackColor = ConvertTo-ThemeColor $style.Back }
-        if ($style.Fore) { $item.ForeColor = ConvertTo-ThemeColor $style.Fore }
-        if ($style.Bold) { $item.Font = $boldFont }
-        [void]$list.Items.Add($item)
-        if ($e.Key -eq $selectedKey) { $item.Selected = $true }
-    }
-    $list.EndUpdate()
+    $rows = @(foreach ($e in $entries) {
+            $elapsed = ''
+            if ($e.Since) { $elapsed = Format-Elapsed ($now - $e.Since) }
+            # 縦の中の段は、名前がなければフォルダの名前にする（Show-VerticalItem が描く）。
+            # Claude Code か Codex かの印は、横では名前の前に付け、縦では中の段の右端に描く（5 つ目の SubItem。D-175、D-179）
+            $label = Get-AgentLabel $e
+            if ($script:Vertical) { $name = Get-VerticalName -Name $e.Name -Cwd $e.Cwd }
+            else { $name = Get-HorizontalName -Name $e.Name -Label $label }
+            $texts = @((Get-StatusLabel $e), $elapsed, $name, (Get-EntryFolder $e))
+            if ($script:Vertical) { $texts += $label }
+            # 行の色はテーマの色の組（Get-ThemePalette）から。実行中は見てほしい行ではないので、太字にしない
+            $style = Get-RowStyle -Palette $script:Palette -Entry $e
+            $back = [System.Drawing.Color]::Empty
+            $fore = [System.Drawing.Color]::Empty
+            if ($style.Back) { $back = ConvertTo-ThemeColor $style.Back }
+            if ($style.Fore) { $fore = ConvertTo-ThemeColor $style.Fore }
+            [pscustomobject]@{ Key = $e.Key; Texts = $texts; Back = $back; Fore = $fore; Bold = [bool]$style.Bold }
+        })
+    Set-ListRows -List $list -Rows $rows -SelectedKey $selectedKey -BoldFont $boldFont
     if ($script:Vertical) { Update-VerticalColumn }
-    # マウスを乗せた行の中身を出しているなら、作り直した一覧に合わせる。合わせられなくても、一覧は出す
+    # スクロール位置を合わせる。動かすのは、並びが変わったときだけ。合わせられなくても、一覧は出す
+    try {
+        $top = Get-ListTopIndex -Keys @($entries | ForEach-Object { [string]$_.Key }) -TopKey $topKey -TopIndex $topIndex
+        if ($list.TopItem -and $list.TopItem.Index -ne $top) { $list.TopItem = $list.Items[$top] }
+    }
+    catch { }
+    # マウスを乗せた行の中身を出しているなら、書き換えた一覧に合わせる。合わせられなくても、一覧は出す
     try { Sync-HoverTip } catch { }
 
     $pending = @($entries | Where-Object { (Get-Rank $_) -le 1 }).Count
@@ -4124,21 +4239,29 @@ function New-UpdateClient {
     return $client
 }
 
+function Set-UpdateAction {
+    <# アップデートを、トレイのメニューと、ウィンドウの下端のボタンに、同じ文で出す。$Enabled が偽なら、メニューは選べないようにする。
+       ボタンは選べるままにする。ダークでは、選べないボタンの文字が背景に沈んで読めないため。zip を落としているあいだに押しても、
+       何もしない（Request-AndonUpdate） #>
+    param([string]$Text, [bool]$Enabled)
+    $miUpdate.Text = $Text
+    $miUpdate.Enabled = $Enabled
+    $miUpdate.Visible = $true
+    $btnUpdate.Text = $Text
+    $btnUpdate.Visible = $true
+}
+
 function Show-UpdateAvailable {
-    <# 新しい版をトレイのメニューに出し、その版をまだ知らせていなければ通知する #>
+    <# 新しい版をトレイのメニューとウィンドウの下端に出し、その版をまだ知らせていなければ通知する #>
     param($Info)
     $script:Update = $Info
-    if (-not $script:DownloadTask) {
-        $miUpdate.Text = "アップデート（v$($Info.Version)）"
-        $miUpdate.Enabled = $true
-        $miUpdate.Visible = $true
-    }
+    if (-not $script:DownloadTask) { Set-UpdateAction -Text "アップデート（v$($Info.Version)）" -Enabled $true }
     if ($script:NotifiedUpdate -ne $Info.Version) {
         $script:NotifiedUpdate = $Info.Version
         $script:NoticeKey = $null
         $script:NoticeUpdate = $true
         $tray.ShowBalloonTip(10000, 'andon の新しいバージョンがあります',
-            ('クリックすると、v{0} にアップデートするかを選べます。あとでアップデートするときは、トレイのメニューの「アップデート（v{0}）」を選びます。' -f $Info.Version),
+            ('クリックすると、v{0} にアップデートするかを選べます。あとでアップデートするときは、andon のウィンドウの下端か、トレイのメニューの「アップデート（v{0}）」を押します。' -f $Info.Version),
             [System.Windows.Forms.ToolTipIcon]::None)
     }
 }
@@ -4197,7 +4320,7 @@ function Confirm-AndonUpdate {
 
 $script:Confirming = $false
 function Request-AndonUpdate {
-    <# 通知のクリックとトレイの「アップデート」。アップデートするかを尋ね、「アップデートする」なら zip を落とし始める。
+    <# 通知のクリックと、トレイとウィンドウの下端の「アップデート」。アップデートするかを尋ね、「アップデートする」なら zip を落とし始める。
        尋ねている間は、もう 1 つの画面を出さない（トレイのメニューは、画面を出している間も開ける） #>
     if (-not $script:Update -or $script:DownloadTask -or $script:Confirming) { return }
     $script:Confirming = $true
@@ -4208,11 +4331,10 @@ function Request-AndonUpdate {
 }
 
 function Start-AndonUpdate {
-    <# トレイの「アップデート」。新しい版の zip を落とし始める。続きは Complete-AndonUpdate #>
+    <# 新しい版の zip を落とし始める。続きは Complete-AndonUpdate #>
     if (-not $script:Update -or $script:DownloadTask) { return }
     $info = $script:Update
-    $miUpdate.Enabled = $false
-    $miUpdate.Text = "アップデート（v$($info.Version)）を準備しています…"
+    Set-UpdateAction -Text "アップデート（v$($info.Version)）を準備しています…" -Enabled $false
     try {
         $script:DownloadInfo = $info
         $script:DownloadClient = New-UpdateClient
@@ -4227,8 +4349,7 @@ function Start-AndonUpdate {
 
 function Show-UpdateFailure {
     param($Info, [string]$Message)
-    $miUpdate.Text = "アップデート（v$($Info.Version)）"
-    $miUpdate.Enabled = $true
+    Set-UpdateAction -Text "アップデート（v$($Info.Version)）" -Enabled $true
     $script:NoticeKey = $null
     $script:NoticeUpdate = $false
     $tray.ShowBalloonTip(10000, 'andon をアップデートできませんでした', $Message, [System.Windows.Forms.ToolTipIcon]::Warning)
@@ -4310,13 +4431,13 @@ function Clear-ListSelection {
 # 開いたら、行の選択を外す（Clear-ListSelection）
 $onItemActivate = {
     $e = Get-SelectedEntry
-    if ($e) { Open-Session -Entry $e; Clear-ListSelection; Update-ListView }
+    if ($e) { Invoke-OpenSession -Entry $e; Clear-ListSelection; Update-ListView }
 }
 $lv.Add_ItemActivate($onItemActivate)
 $lvV.Add_ItemActivate($onItemActivate)
 $miOpen.Add_Click({
         $e = Get-SelectedEntry
-        if ($e) { Open-Session -Entry $e; Clear-ListSelection; Update-ListView }
+        if ($e) { Invoke-OpenSession -Entry $e; Clear-ListSelection; Update-ListView }
     })
 $miRead.Add_Click({
         $e = Get-SelectedEntry
@@ -4358,9 +4479,10 @@ $tray.Add_BalloonTipClicked({
             return
         }
         $e = $script:State[[string]$script:NoticeKey]
-        if ($e) { Open-Session -Entry $e; Update-ListView }
+        if ($e) { Invoke-OpenSession -Entry $e; Update-ListView }
     })
 $miUpdate.Add_Click({ Request-AndonUpdate })
+$btnUpdate.Add_Click({ Request-AndonUpdate })
 $miShow.Add_Click({ Show-AndonWindow })
 $miTrayRead.Add_Click({ Set-AllRead })
 # メニューを開くたびに読み直す。タスク マネージャーで無効にしたり、ショートカットを手で消したりしても、次に開いたときに表す

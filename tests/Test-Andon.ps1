@@ -512,6 +512,30 @@ try {
     Assert-True (Test-Path -LiteralPath $devicePath) 'デバイス表示: 消したあとは、中身が同じでも書き直す'
     Remove-AndonDeviceState -Path $devicePath
     Assert-True (-not (Test-Path -LiteralPath $devicePath)) 'デバイス表示: 消すとファイルがなくなる'
+
+    # 端末が受ける 1 行の上限（devices/protocol.md）に収まらないときは、後ろの行を除く
+    $bridgeText = Get-Content -LiteralPath (Join-Path $root 'andon-device-bridge.ps1') -Raw -Encoding UTF8
+    $bridgeMax = [int][regex]::Match($bridgeText, '(?m)^\$script:MaxLineBytes = (\d+)').Groups[1].Value
+    Assert-Equal ($script:DeviceStateMaxBytes + 23) $bridgeMax 'デバイス表示: 大きさの上限は、ブリッジが送れる大きさ（包む 23 バイトを除く）と同じ'
+    $manyEntries = @(foreach ($i in 1..120) {
+            $e = New-StateEntry -Key "$i" -Status 'busy' -StartedAt $null -Now $deviceNow
+            $e.Name = ('セッション' * 8) + $i; $e.Cwd = "C:\work\folder$i"
+            $e
+        })
+    $manyEntries[119].Status = 'waiting'
+    Export-AndonDeviceState -Entries $manyEntries -Now $deviceNow -Path $devicePath
+    $bytes = [IO.File]::ReadAllBytes($devicePath).Length
+    $many = [IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    $sent = @($many.rows).Count
+    # 入らなかった最初の行の大きさ（区切りのカンマを含む）
+    $nextRow = @((Get-DeviceStateModel -Entries $manyEntries -Now $deviceNow).rows)[[Math]::Min($sent, 119)]
+    $next = [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $nextRow -Compress)) + 1
+    Assert-True ($bytes -le $script:DeviceStateMaxBytes -and $bytes + $next -gt $script:DeviceStateMaxBytes) "デバイス表示: 長すぎれば、上限に収まるだけの行を書く（$bytes バイト、$sent 行）"
+    Assert-Equal "$($many.rows[0].name)|$($many.rows[-1].name)" "$($manyEntries[0].Name)|$($manyEntries[$sent - 1].Name)" 'デバイス表示: 除くのは後ろの行'
+    Assert-Equal "$($many.alert)|$($many.pending)" 'waiting|1' 'デバイス表示: 除いた行も、全体の状態と件数には数える'
+    Export-AndonDeviceState -Entries $manyEntries -Now $deviceNow.AddMinutes(1) -Path $devicePath
+    Assert-Equal ([IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8) | ConvertFrom-Json).now $many.now 'デバイス表示: 行を除いていても、中身が同じなら書き直さない'
+    Remove-AndonDeviceState -Path $devicePath
     Remove-AndonDeviceState -Path $devicePath
     Assert-True (-not (Test-Path -LiteralPath $devicePath)) 'デバイス表示: ないファイルを消しても失敗しない'
 }
@@ -644,11 +668,58 @@ try {
 }
 finally { if (Test-Path -LiteralPath $bridgeDir) { Remove-Item -LiteralPath $bridgeDir -Recurse -Force } }
 
+Write-Host '== 一覧の行を書き換える（Set-ListRows）'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+function New-TestRow {
+    param([string]$Key, [string]$Text, $Back = [System.Drawing.Color]::Empty, $Fore = [System.Drawing.Color]::Empty, [bool]$Bold = $false)
+    return [pscustomobject]@{ Key = $Key; Texts = @($Text, "$Text-2"); Back = $Back; Fore = $Fore; Bold = $Bold }
+}
+function Get-ListText { param($List) return (@(foreach ($i in $List.Items) { "$($i.Tag)=$($i.SubItems[0].Text),$($i.SubItems[1].Text)" }) -join ' ') }
+$rowList = New-Object System.Windows.Forms.ListView
+$rowBold = New-Object System.Drawing.Font($rowList.Font, [System.Drawing.FontStyle]::Bold)
+try {
+    $rowList.View = [System.Windows.Forms.View]::Details
+    $rowList.MultiSelect = $false
+    [void]$rowList.Columns.Add('a', 100); [void]$rowList.Columns.Add('b', 100)
+    [void]$rowList.Handle   # ウィンドウを作り、Windows の一覧に行を渡す（画面には出さない）
+    $red = [System.Drawing.Color]::FromArgb(255, 200, 0, 0)
+    Set-ListRows -List $rowList -Rows @((New-TestRow 'a' '1' $red $red $true), (New-TestRow 'b' '2'), (New-TestRow 'c' '3')) -SelectedKey 'b' -BoldFont $rowBold
+    Assert-Equal (Get-ListText $rowList) 'a=1,1-2 b=2,2-2 c=3,3-2' '空の一覧に行を足す'
+    Assert-Equal "$($rowList.Items[0].BackColor.ToArgb() -eq $red.ToArgb())|$($rowList.Items[0].ForeColor.ToArgb() -eq $red.ToArgb())|$([object]::ReferenceEquals($rowList.Items[0].Font, $rowBold))" 'True|True|True' '行の色と太字'
+    Assert-Equal "$($rowList.Items[1].BackColor -eq $rowList.BackColor)|$($rowList.Items[1].Font.Bold)" 'True|False' '色を決めない行は、一覧の色と字'
+    Assert-Equal (@($rowList.SelectedItems | ForEach-Object { $_.Tag }) -join ',') 'b' 'キーの行を選ぶ'
+    $before = @($rowList.Items | ForEach-Object { $_ })
+    Set-ListRows -List $rowList -Rows @((New-TestRow 'n' '9'), (New-TestRow 'a' '1'), (New-TestRow 'b' '2x' $red $red $true), (New-TestRow 'c' '3')) -SelectedKey 'b' -BoldFont $rowBold
+    Assert-Equal (Get-ListText $rowList) 'n=9,9-2 a=1,1-2 b=2x,2x-2 c=3,3-2' '行が増え、並びが変わったら、書き換える'
+    Assert-Equal (@(0..2 | Where-Object { [object]::ReferenceEquals($before[$_], $rowList.Items[$_]) }).Count) 3 '今ある行は、消さずに使う（スクロールバーを動かさない）'
+    Assert-Equal "$($rowList.Items[0].BackColor -eq $rowList.BackColor)|$($rowList.Items[0].ForeColor -eq $rowList.ForeColor)|$($rowList.Items[0].Font.Bold)" 'True|True|False' '前の行の色と太字が残らない'
+    Assert-Equal "$($rowList.Items[2].BackColor.ToArgb() -eq $red.ToArgb())|$([object]::ReferenceEquals($rowList.Items[2].Font, $rowBold))" 'True|True' '今ある行にも、色と太字を付ける'
+    Assert-Equal (@($rowList.SelectedItems | ForEach-Object { $_.Tag }) -join ',') 'b' '並びが変わっても、同じセッションを選んだままにする'
+    $rowList.BackColor = [System.Drawing.Color]::FromArgb(255, 10, 20, 30)
+    Set-ListRows -List $rowList -Rows @((New-TestRow 'n' '9'), (New-TestRow 'c' '3')) -SelectedKey 'b' -BoldFont $rowBold
+    Assert-Equal (Get-ListText $rowList) 'n=9,9-2 c=3,3-2' '行が減ったら、末尾を消す'
+    Assert-Equal "$($rowList.Items[0].BackColor.ToArgb() -eq $rowList.BackColor.ToArgb())|$($rowList.SelectedItems.Count)" 'True|0' '一覧の色が変わったら従い、選んでいたセッションが消えたら選ばない'
+    Set-ListRows -List $rowList -Rows @() -SelectedKey '' -BoldFont $rowBold
+    Assert-Equal $rowList.Items.Count 0 '行がなければ空にする'
+}
+finally { $rowList.Dispose(); $rowBold.Dispose() }
+
+Write-Host '== 一覧を書き換えたあとのスクロール位置（Get-ListTopIndex）'
+Assert-Equal (Get-ListTopIndex -Keys @('a', 'b', 'c', 'd') -TopKey 'c' -TopIndex 2) 2 '並びが同じなら、同じ位置'
+Assert-Equal (Get-ListTopIndex -Keys @('x', 'a', 'b', 'c') -TopKey 'c' -TopIndex 2) 3 '上に行が増えても、一番上に見えていたセッションを一番上に保つ'
+Assert-Equal (Get-ListTopIndex -Keys @('c', 'd') -TopKey 'c' -TopIndex 2) 0 '上の行が減っても、一番上に見えていたセッションを一番上に保つ'
+Assert-Equal (Get-ListTopIndex -Keys @('a', 'b', 'd', 'e') -TopKey 'c' -TopIndex 2) 2 'そのセッションが消えたら、同じ行数の位置'
+Assert-Equal (Get-ListTopIndex -Keys @('a', 'b') -TopKey 'z' -TopIndex 5) 1 '行が減って届かなければ、最後の行'
+Assert-Equal (Get-ListTopIndex -Keys @('x', 'a', 'b') -TopKey 'a' -TopIndex 0) 0 '先頭を見ていたら、上に増えた行（新しい待ちなど）が見えるよう、先頭のまま'
+Assert-Equal (Get-ListTopIndex -Keys @() -TopKey 'a' -TopIndex 3) 0 '行がなければ 0'
+Assert-Equal (Get-ListTopIndex -Keys @('a', 'b') -TopKey $null -TopIndex -1) 0 '前の一覧に行がなければ 0'
+
 Write-Host '== 点滅を止める（Get-VSCodeRootName / Test-VSCodeWindowTitle / Get-PendingFlashKeys）'
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj\proj.code-workspace') 'proj' 'workspace はファイル名から拡張子を除いたもの'
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj') 'proj' 'フォルダはフォルダ名'
 Assert-Equal (Get-VSCodeRootName 'C:\work\proj\') 'proj' '末尾の区切りを無視する'
 Assert-Equal (Get-VSCodeRootName '') $null '開くものがなければ $null'
+Assert-Equal "$(Get-VSCodeRootName 'C:\')|$(Get-VSCodeRootName 'd:')" 'C:|d:' 'ドライブの直下は、ドライブの文字（今のフォルダの名前を返さない）'
 
 Assert-True (Test-VSCodeWindowTitle 'andon.ps1 - proj - Visual Studio Code' 'proj') '既定の題名（ファイル - フォルダ - アプリ）'
 Assert-True (Test-VSCodeWindowTitle 'proj - Visual Studio Code' 'proj') 'エディタを開いていない題名'
@@ -658,6 +729,13 @@ Assert-True (Test-VSCodeWindowTitle '● andon.ps1 - PROJ - Visual Studio Code' 
 Assert-True (Test-VSCodeWindowTitle 'a.ps1 - proj - Work - Visual Studio Code' 'proj') 'プロファイル名が入った題名'
 Assert-Equal (Test-VSCodeWindowTitle 'proj - other - Visual Studio Code' 'proj') $false '先頭（開いているファイル名）は見ない'
 Assert-Equal (Test-VSCodeWindowTitle 'a.ps1 - project2 - Visual Studio Code' 'proj') $false '名前の前半が同じだけの別のフォルダは数えない'
+Assert-True (Test-VSCodeWindowTitle 'a.ps1 - c: - Visual Studio Code' 'C:') 'ドライブの直下を開いた題名'
+Assert-True (Test-VSCodeWindowTitle 'a.ps1 - My - Proj - Visual Studio Code' 'My - Proj') '名前に「 - 」が入るフォルダの題名'
+Assert-True (Test-VSCodeWindowTitle 'My - Proj - Visual Studio Code' 'My - Proj') '名前に「 - 」が入り、エディタを開いていない題名'
+Assert-True (Test-VSCodeWindowTitle 'a.ps1 - My - Proj (Workspace) - Visual Studio Code' 'My - Proj') '名前に「 - 」が入る workspace の題名'
+Assert-Equal (Test-VSCodeWindowTitle 'My - Proj - other - Visual Studio Code' 'My - Proj') $false '名前に「 - 」が入っていても、先頭（開いているファイル名）は見ない'
+Assert-Equal (Test-VSCodeWindowTitle 'a.ps1 - My - Other - Visual Studio Code' 'My - Proj') $false '「 - 」の前だけが同じ別のフォルダは数えない'
+Assert-Equal (Test-VSCodeWindowTitle 'My' 'My - Proj') $false '題名のほうが短ければ数えない'
 Assert-Equal (Test-VSCodeWindowTitle '' 'proj') $false '前面が VS Code でなければ（題名が空なら）数えない'
 Assert-Equal (Test-VSCodeWindowTitle 'proj - Visual Studio Code' $null) $false '名前が分からなければ数えない'
 
@@ -1081,6 +1159,16 @@ Assert-Equal (Get-AndonVersion -Path (Join-Path $root 'andon.ps1')) $script:Ando
 Assert-Equal (Get-AndonVersion -Path (Join-Path $root 'no-such-file.ps1')) $null '読めなければ $null'
 
 # ---------------------------------------------------------------------------
+Write-Host '== 形を確かめる式は、末尾の改行を通さない'
+# .NET の正規表現の $ は、末尾の改行の前にも合う。形を確かめる式（^ で始まるもの）は \z で終える
+foreach ($name in 'andon.ps1', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1', 'install.ps1') {
+    $text = Get-Content -LiteralPath (Join-Path $root $name) -Raw -Encoding UTF8
+    $loose = @([regex]::Matches($text, "'\^[^'\r\n]*(?<!\\)\$'") | ForEach-Object { $_.Value })
+    Assert-Equal ($loose -join ' ') '' "$name の、形を確かめる式は \z で終える"
+}
+Assert-Equal (Test-NewerVersion -Version "0.2.0`n" -Current '0.1.0') $false '版の末尾の改行は通さない'
+Assert-Equal (Test-OrcaId "tab-1`n") $false 'Orca の ID の末尾の改行は通さない'
+
 Write-Host '== 更新の確認: 版を比べる（Test-NewerVersion）'
 Assert-True (Test-NewerVersion -Version '0.1.1' -Current '0.1.0') 'PATCH が上がれば新しい'
 Assert-True (Test-NewerVersion -Version '0.2.0' -Current '0.1.9') 'MINOR が上がれば新しい'
@@ -1673,7 +1761,7 @@ Assert-True ($andonText -match '\$lvV\.Add_ItemActivate\(') '縦の一覧も、�
 Assert-True ($andonText -match '\$lvV\.ContextMenuStrip = \$menu') '縦の一覧も、右クリックのメニューを出す'
 Assert-True ($andonText -match 'if \(\$script:Vertical\) \{ \$name = Get-VerticalName ') '縦の一覧の中の段は、Get-VerticalName で作る（名前がなければフォルダの名前）'
 Assert-True ($andonText -match '\$label = Get-AgentLabel \$e\s+if \(\$script:Vertical\) \{ \$name = Get-VerticalName -Name \$e\.Name -Cwd \$e\.Cwd \}\s+else \{ \$name = Get-HorizontalName -Name \$e\.Name -Label \$label \}') '横の一覧の「セッション」は、Get-HorizontalName で印を名前の前に付ける'
-Assert-True ($andonText -match 'if \(\$script:Vertical\) \{ \[void\]\$item\.SubItems\.Add\(\$label\) \}') '縦の一覧は、印を 5 つ目の SubItem に入れる（横の一覧には足さない）'
+Assert-True ($andonText -match '\$texts = @\(\(Get-StatusLabel \$e\), \$elapsed, \$name, \(Get-EntryFolder \$e\)\)\s+if \(\$script:Vertical\) \{ \$texts \+= \$label \}') '縦の一覧は、印を 5 つ目の SubItem に入れる（横の一覧には足さない）'
 $verticalItemAst = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-VerticalItem' }, $true)
 $verticalItemText = ''
 if ($verticalItemAst) { $verticalItemText = $verticalItemAst.Extent.Text }
@@ -1967,7 +2055,7 @@ $startSwitch = Get-AndonFunctionText 'Start-OrcaTabSwitch'
 Assert-True ($startSwitch.Contains("@('terminal', 'list', '--environment', `$Environment, '--json')") -and $startSwitch.Contains('Test-OrcaId $Environment) -or -not (Test-OrcaId $PaneKey)')) 'リモートのタブの一覧は、形を確かめたペアリング先の ID で取る'
 $updateSwitch = Get-AndonFunctionText 'Update-OrcaTabSwitch'
 Assert-True ($updateSwitch.Contains('Select-OrcaTerminalByPane -Terminals $terminals -PaneKey $s.PaneKey') -and $updateSwitch.Contains("'--terminal', `$handle, '--environment', `$s.Environment, '--json'")) 'リモートのタブは区画で選び、そのペアリング先に向けて切り替える'
-Assert-True ((Get-AndonFunctionText 'Update-ListView').Contains('SubItems.Add((Get-EntryFolder $e))')) '一覧の「フォルダ」は Get-EntryFolder（リモートは、ペアリング先の名前を前に付ける）'
+Assert-True ((Get-AndonFunctionText 'Update-ListView').Contains('(Get-EntryFolder $e))')) '一覧の「フォルダ」は Get-EntryFolder（リモートは、ペアリング先の名前を前に付ける）'
 Assert-True ((Get-AndonFunctionText 'Get-AlertWindows') -match '(?s)if \(Test-OrcaKey .{0,300}OrcaPath = \[string\]\$app.Path') 'リモートのセッションの点滅は、この PC の Orca のウィンドウで見分ける'
 Assert-True ($andonText -match '(?s)\$remote = Update-OrcaRemote -Now \$now.{0,400}catch \{ try \{ Stop-OrcaRemotePoll \} catch \{ \} \}') 'リモートを読む処理が失敗しても、ほかのセッションの表示は続ける'
 Assert-True ($andonText -match '(?s)\$form.Add_FormClosed\(\{.{0,300}Stop-OrcaRemotePoll') '終了するときに、リモートを読んでいる CLI を止める'
@@ -2100,6 +2188,24 @@ try {
         Remove-Item -LiteralPath $startLnk -Force
         Assert-Throws { Set-LogonStartup -Enabled $true -StartMenu (Join-Path $installTmp 'menu\none.lnk') -Startup $startLnk -ApprovedKey $logonKey } 'スタートメニューのショートカットがなければ、入れられない（例外にする）'
         Assert-Equal (Test-Path -LiteralPath $startLnk) $false '入れられなかったときは、何も作らない'
+
+        # ファイルを変えられなければ例外にする（画面で知らせるため）。andon の画面の部分と同じく、エラーで止めない設定（Continue）で呼ぶ
+        $logonEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            Copy-Item -LiteralPath $other -Destination $startLnk
+            $held = New-Object IO.FileStream($startLnk, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try { Assert-Throws { Set-LogonStartup -Enabled $true -StartMenu $menuLnk -Startup $startLnk -ApprovedKey $logonKey 2>$null } 'ショートカットを書けなければ例外にする' }
+            finally { $held.Dispose() }
+            Copy-Item -LiteralPath $menuLnk -Destination $startLnk -Force
+            $held = New-Object IO.FileStream($startLnk, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try { Assert-Throws { Set-LogonStartup -Enabled $false -StartMenu $menuLnk -Startup $startLnk -ApprovedKey $logonKey 2>$null } 'ショートカットを消せなければ例外にする' }
+            finally { $held.Dispose() }
+        }
+        finally { $ErrorActionPreference = $logonEap }
+        $changes = @((Get-Command Set-LogonStartup).ScriptBlock.Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
+                    $n.GetCommandName() -match '^(New|Copy|Remove|Set|Move)-Item' }, $true))
+        Assert-Equal "$($changes.Count)|$(@($changes | Where-Object { $_.Extent.Text -notmatch '-ErrorAction Stop' }).Count)" '4|0' '変える操作は、どれも失敗したら例外にする'
     }
     finally {
         if (Test-Path -LiteralPath $logonKey) { Remove-Item -LiteralPath $logonKey -Recurse -Force }
@@ -2108,9 +2214,9 @@ try {
     Write-Host '== install.ps1: 配る zip'
     foreach ($name in Get-AndonPayload) {
         # 古い andon は、アップデートの zip を展開する前に、項目の名前をこの形に限って確かめる（andon.ps1 の Expand-UpdatePackage）
-        Assert-True ($name -match '^[A-Za-z0-9][A-Za-z0-9._-]*$') "配るファイルの名前は英数字と . _ - だけ: $name"
+        Assert-True ($name -match '^[A-Za-z0-9][A-Za-z0-9._-]*\z') "配るファイルの名前は英数字と . _ - だけ: $name"
     }
-    Assert-True ($andonText.Contains('''^[A-Za-z0-9][A-Za-z0-9._-]*$''')) 'andon.ps1 が zip の項目の名前を確かめる形は、上と同じ'
+    Assert-True ($andonText.Contains('''^[A-Za-z0-9][A-Za-z0-9._-]*\z''')) 'andon.ps1 が zip の項目の名前を確かめる形は、上と同じ'
     $cmdBytes = [IO.File]::ReadAllBytes((Join-Path $root 'install.cmd'))
     $cmdText = [Text.Encoding]::ASCII.GetString($cmdBytes)
     Assert-Equal @($cmdBytes | Where-Object { $_ -ge 0x80 }).Count 0 'install.cmd は ASCII だけ（cmd.exe はコンソールのコード ページで読む）'
@@ -2539,10 +2645,75 @@ try {
     [IO.File]::WriteAllText((Join-Path $sessions '202.json'), '{"pid":202,"status":"busy"}', $utf8)
     $null = Update-SessionState -Sessions @((New-Session 201 'idle'), (New-Session 202 'busy')) -Now $ts.AddSeconds(45) -SessionsDir $sessions
     Assert-Equal (Get-StatusLabel $script:State['202']) '実行中' '記録が busy に戻れば実行中'
+
+    # 記録が一瞬読めない（Claude Code が書いている途中など）。待った回数を数え、$hold.ReleaseAt 回目で読めるようにする
+    $hold = @{ Waits = 0; ReleaseAt = 2; Stream = $null }
+    function Start-Sleep {
+        param([int]$Milliseconds)
+        $hold.Waits++
+        if ($hold.Waits -eq $hold.ReleaseAt -and $hold.Stream) { $hold.Stream.Dispose(); $hold.Stream = $null }
+    }
+    try {
+        $file202 = Join-Path $sessions '202.json'
+        [IO.File]::WriteAllText($file202, '{"pid":202,"status":"shell"}', $utf8)
+        $alert = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(50) -SessionsDir $sessions
+        Assert-Equal "$alert|$(Get-StatusLabel $script:State['202'])" 'True|完了' '（準備）返事が終わって、裏のシェルだけが動いている'
+        $hold.Stream = New-Object IO.FileStream($file202, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $alert = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(55) -SessionsDir $sessions
+        Assert-Equal "$alert|$($script:State['202'].Status)|$($hold.Waits)" 'False|shell|2' 'shell のセッションの記録が一瞬読めなければ、読み直す'
+        $alert = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(56) -SessionsDir $sessions
+        Assert-Equal "$alert|$($script:State['202'].AlertAt -eq $ts.AddSeconds(50))" 'False|True' '記録が一瞬読めなくても、同じ完了を知らせ直さない'
+        # 書いている途中でも、書く側の邪魔をせずに読める
+        $hold.Waits = 0
+        $hold.Stream = New-Object IO.FileStream($file202, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        Assert-Equal (Get-SessionFileStatus -Path $sessions -ProcessId '202') 'shell' 'Claude Code が記録を開いていても読める（書き込みと置き換えを許して開く）'
+        $hold.Stream.Dispose(); $hold.Stream = $null
+        # ずっと読めなければ、claude agents --json に従う
+        $hold.Waits = 0; $hold.ReleaseAt = 99
+        $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(58) -SessionsDir $sessions
+        $hold.Stream = New-Object IO.FileStream($file202, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(60) -SessionsDir $sessions
+        Assert-Equal "$($script:State['202'].Status)|$($hold.Waits)" 'busy|3' '3 回読み直しても読めなければ、claude agents --json に従う'
+        $hold.Waits = 0
+        $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(65) -SessionsDir $sessions
+        Assert-Equal "$($script:State['202'].Status)|$($hold.Waits)" 'busy|0' '実行中のセッションの記録は、読めなくても読み直さない（画面を止めない）'
+        $hold.Stream.Dispose(); $hold.Stream = $null
+        # 読めて shell でないなら、待たずに従う
+        [IO.File]::WriteAllText($file202, '{"pid":202,"status":"shell"}', $utf8)
+        $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(70) -SessionsDir $sessions
+        [IO.File]::WriteAllText($file202, '{"pid":202,"status":"busy"}', $utf8)
+        $hold.Waits = 0
+        $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(75) -SessionsDir $sessions
+        Assert-Equal "$($script:State['202'].Status)|$($hold.Waits)" 'busy|0' '記録が読めて shell でなければ、読み直さずに実行中へ戻す'
+    }
+    finally {
+        Remove-Item -LiteralPath 'Function:\Start-Sleep' -Force
+        if ($hold.Stream) { $hold.Stream.Dispose() }
+    }
     $script:State = @{}
     Remove-Item -LiteralPath (Join-Path $sessions '100.0123abcd.json'), (Join-Path $tmp '201.json') -Force
     # 画面の部分（ドットソースの境界より後ろ）で、claude agents --json の結果を取り込むときに sessions フォルダを渡しているか
     $stateCalls = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-SessionState' }, $true))
+    # 一覧の中身は、行を消さずに書き換える（消すと、スクロールバーのつまみが動いて見える）。スクロール位置は、書き換える前に覚え、あとで合わせる
+    $listText = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Update-ListView' }, $true).Extent.Text
+    $order = @('$list.TopItem.Tag', 'Set-ListRows', 'Update-VerticalColumn', 'Get-ListTopIndex', '$list.TopItem = ', 'Sync-HoverTip') | ForEach-Object { $listText.IndexOf($_) }
+    Assert-True (($order -notcontains -1) -and (($order -join ',') -eq (($order | Sort-Object) -join ','))) 'スクロール位置は、一覧を書き換える前に覚え、書き換え終えてから合わせる'
+    Assert-Equal ([regex]::Matches($listText, 'Items\.Clear|BeginUpdate|EndUpdate').Count) 0 '一覧を書き換えるとき、行を全部は消さない'
+    # クリックで開くのに失敗しても、例外の画面を出さない。Open-Session は、失敗を通知する Invoke-OpenSession からだけ呼ぶ
+    function Get-CallerNames {
+        <# $Match に合うものを含む関数の名前（重なりは 1 つにする）。関数の外なら「（関数の外）」 #>
+        param([scriptblock]$Match)
+        $names = @(foreach ($n in $andonAst.FindAll($Match, $true)) {
+                $f = $n.Parent
+                while ($f -and $f -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $f = $f.Parent }
+                if ($f) { $f.Name } else { '（関数の外）' }
+            })
+        return (@($names | Sort-Object -Unique) -join ',')
+    }
+    Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Open-Session' }) 'Invoke-OpenSession' 'Open-Session は、失敗を通知する Invoke-OpenSession からだけ呼ぶ'
+    # アップデートの表示は、トレイのメニューとウィンドウの下端のボタンで、いつも揃える
+    Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -match '^\$(miUpdate|btnUpdate)\.(Text|Enabled)$' }) 'Set-UpdateAction' 'アップデートの文と、選べるかを、メニューかボタンの片方だけで変えない'
+    Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Set-UpdateAction' }) 'Show-UpdateAvailable,Show-UpdateFailure,Start-AndonUpdate' '見つけたとき、落とし始めたとき、失敗したときに、メニューとボタンをまとめて変える'
     Assert-True ($stateCalls.Count -ge 1 -and @($stateCalls | Where-Object { $_.Extent.Text -notmatch '-SessionsDir\s+\$script:SessionsDir\b' }).Count -eq 0) 'Update-SessionState を呼ぶ所は、どれも sessions フォルダを渡す'
 
     Write-Host '== Resolve-VSCodeTarget'
@@ -2866,6 +3037,7 @@ Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Extra @{ agent_id = 'a1
 Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Extra @{ agent_type = 'worker' })) 'null' 'サブエージェントの Stop（agent_type）は当てない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'Interrupt')) 'idle||False|True|False' 'Interrupt は待機（既読）'
 Assert-Equal (Get-HookEventText (New-HookPayload 'SessionEnd')) 'ended||False|False|False' 'SessionEnd は終了'
+Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Session "s1`n")) 'null' 'セッションの ID の末尾の改行は通さない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'PreToolUse')) 'null' '使わないイベントは当てない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Session '..\x')) 'null' 'ファイル名に使えないセッションの ID は当てない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Session '')) 'null' 'セッションの ID がなければ当てない'
