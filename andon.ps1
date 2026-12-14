@@ -2696,10 +2696,13 @@ function Update-CodexState {
         $sameHostApproval = $entry -and $s.At -gt $entry.CodexAt -and $s.Status -eq 'waiting' -and
             $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon' -and
             $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
-        # 待ちかエラーより前に起動した hook が、遅れて届いた（hook は、起動してから書くまでに 2 秒ほどかかる）
+        # 待ちかエラーより前に起動した hook が、遅れて届いた（hook は、起動してから書くまでに 2 秒ほどかかる）。エラーでは、ターンが
+        # 終わっているので、許可要求も古い
         $askedAt = [long]0
-        if ($entry) { $askedAt = if (Test-EntryError $entry) { $entry.ErrorAskedAt } elseif ($entry.DaemonWait) { $entry.DaemonWait.AskedAt } else { [long]0 } }
-        $lateBusy = $entry -and $s.Status -eq 'busy' -and $s.At -gt $entry.CodexAt -and $s.At -le $askedAt -and
+        $lateStatus = @('busy')
+        if ($entry -and (Test-EntryError $entry)) { $askedAt = $entry.ErrorAskedAt; $lateStatus = @('busy', 'waiting') }
+        elseif ($entry -and $entry.DaemonWait) { $askedAt = $entry.DaemonWait.AskedAt }
+        $lateHook = $entry -and $lateStatus -contains $s.Status -and $s.At -gt $entry.CodexAt -and $s.At -le $askedAt -and
             $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
         # 解消済みの要求は再読しても表示に当てない。セッション自体は alive に残す。
         if ($sameHostApproval -and $s.At -le $entry.ResolvedApprovalAt) { continue }
@@ -2720,7 +2723,7 @@ function Update-CodexState {
             else { Restore-CodexWait $entry }
             $entry.DaemonWait = $null
         }
-        elseif ($lateBusy) {
+        elseif ($lateHook) {
             # 待ちもエラーも続いているので、消さない（消すと、次の照会で同じものをもう一度通知し、既読も戻る）。待ちは、切れたときに
             # 戻す先だけを、実行中にする
             if (Test-EntryError $entry) { }

@@ -4040,6 +4040,10 @@ Assert-Equal "$($entry.Status)|$($entry.Unread)" 'busy|False' '次のプロン�
 Assert-True (Send-TestThreadType $client $t0.AddSeconds(23) 'systemError').Alert '次のターンのエラーは、もう一度通知する'
 Assert-Equal (Update-CodexState @((New-TurnRecord 21 'b')) $t0.AddSeconds(24)) $false '次のターンの遅れた hook でも通知しない'
 Assert-Equal $entry.Status 'error' '次のターンの遅れた hook でも、エラーを消さない'
+$asked = New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(22)) -WaitingFor 'permission prompt'
+$asked.Turn = 'b'
+Assert-Equal (Update-CodexState @($asked) $t0.AddSeconds(25)) $false 'エラーより前の許可要求の hook が遅れて届いても通知しない'
+Assert-Equal "$($entry.Status)|$(Get-StatusLabel $entry)" 'error|エラー' 'エラーより前の許可要求の hook で、エラーを消さない'
 # 進行中のターンへの割り込みを断ったときなどは、ターンが続いていても systemError になる。進んだと分かったら、そのターンでは使わない
 $null = Update-CodexState @((New-TurnRecord 30 'b')) $t0.AddSeconds(32)
 Assert-Equal $entry.Status 'busy' '同じターンが進んだら、エラーを取り消す'
@@ -4078,6 +4082,10 @@ foreach ($type in 'idle', 'notLoaded') {
 $script:State = @{}
 Assert-Equal (Update-SessionState -Sessions @((New-Session 1 'error')) -Now $t0) $false 'Claude の知らない状態は通知しない'
 Assert-Equal "$(Get-Rank $script:State['1'])|$(Get-StatusLabel $script:State['1'])" '3|error' 'Claude の知らない状態は、そのまま出す'
+$orca = New-StateEntry -Key 'orca:x' -Status 'error' -StartedAt $null -Now $t0
+$orca.Kind = 'orca'
+$orca.Agent = 'codex'
+Assert-Equal "$(Get-Rank $orca)|$(Get-StatusLabel $orca)" '3|error' 'Orca の Codex の知らない状態も、そのまま出す'
 Assert-Equal (ConvertTo-CodexSession (New-CodexRecord 't1' 'busy' 1)).Turn 't' '記録のターンの ID を読む'
 $script:State = @{}
 
