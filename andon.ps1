@@ -2381,9 +2381,13 @@ function Invoke-CodexMessage {
         $entry.Unread = $true
         $r.Alert = $true
     }
-    # デーモンが通知した待ちを記憶し、再接続で同じ待ちなら既読と経過を戻す。
+    # デーモンが通知した待ちを記憶し、再接続で同じ待ちなら既読と経過を戻す。AskedAt は照会を始めた時刻（hook の At と同じ UTC の Ticks）で、
+    # 待ちより前に起動した hook を見分けるのに使う（Update-CodexState）
     if ($reason -and $r.Alert) {
-        $entry.DaemonWait = @{ Reason = $reason; Since = $entry.Since; AlertAt = $entry.AlertAt; Unread = $entry.Unread }
+        $entry.DaemonWait = @{
+            Reason = $reason; Since = $entry.Since; AlertAt = $entry.AlertAt; Unread = $entry.Unread
+            AskedAt = $req.SentAt.ToUniversalTime().Ticks
+        }
     }
     $entry.WaitingFor = $reason
     $r.Changed = $true
@@ -2680,6 +2684,18 @@ function Update-CodexState {
             else { Restore-CodexWait $entry }
             $entry.DaemonWait = $null
         }
+        elseif ($entry.DaemonWait -and $s.Status -eq 'busy' -and $s.At -gt $entry.CodexAt -and $s.At -le $entry.DaemonWait.AskedAt -and
+            $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart) {
+            # 待ちより前に起動した hook が、遅れて届いた（hook は、起動してから書くまでに 2 秒ほどかかる）。待ちは続いているので、
+            # 消さない（消すと、次の照会で同じ待ちをもう一度通知し、既読も戻る）。切れたときに戻す先だけを、実行中にする
+            if ($entry.HookSnapshot) {
+                if ($entry.HookSnapshot.Status -ne 'busy') { $entry.HookSnapshot.Since = $Now }
+                $entry.HookSnapshot.Status = 'busy'
+                $entry.HookSnapshot.WaitingFor = ''
+                $entry.HookSnapshot.Unread = $false
+            }
+            else { [void](Set-EntryStatus -Entry $entry -Status 'busy' -Now $Now) }
+        }
         elseif ($entry.CodexAt -ne $s.At) {
             Restore-CodexHookStatus $entry
             $entry.DaemonWait = $null
@@ -2699,7 +2715,8 @@ function Update-CodexState {
             }
             if ($changed) { $alert = $true }
         }
-        if ($entry.CodexAt -ne $s.At) { $entry.ResolvedApprovalAt = [long]0 }
+        # 解けた時刻より前の記録なら、残しておく（そのあとに、解けた許可要求の hook が届くことがある）
+        if ($s.At -gt $entry.ResolvedApprovalAt) { $entry.ResolvedApprovalAt = [long]0 }
         $entry.CodexAt = $s.At
         $entry.Cwd = $s.Cwd
         if (-not $entry.HookSnapshot) { $entry.WaitingFor = $s.WaitingFor }

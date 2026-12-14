@@ -3936,6 +3936,49 @@ foreach ($newHost in $true, $false) {
     }
     Assert-True (Update-CodexState @($next) $t0.AddSeconds(6)) '照会中の新しい要求や再開先の要求は通知する'
 }
+
+# モデル呼び出しなどの hook は、起動してから記録を書くまでに 2 秒ほどかかる。待ちより前に起動した分が、待ちのあとに届く
+function Get-TestTicks { param([datetime]$At) return $At.ToUniversalTime().Ticks }
+foreach ($flag in 'waitingOnUserInput', 'waitingOnApproval') {
+    foreach ($disconnect in $true, $false) {
+        $script:State = @{}
+        $null = Update-CodexState @($cli) $t0
+        $entry = $script:State['codex:t1']
+        Assert-True (Send-TestDaemonStatus $client $t0.AddSeconds(6) @($flag)).Alert "${flag}: 待ちを通知する"
+        $entry.Unread = $false
+        if ($disconnect) { Disconnect-CodexDaemon }
+        $late = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(5))
+        Assert-Equal (Update-CodexState @($late) $t0.AddSeconds(7)) $false "${flag}: 待ちより前の hook が遅れて届いても通知しない"
+        if (-not $disconnect) { Assert-Equal $entry.Status 'waiting' "${flag}: 待ちより前の hook で、待ちを消さない" }
+        Assert-Equal (Send-TestDaemonStatus $client $t0.AddSeconds(8) @($flag)).Alert $false "${flag}: 同じ待ちを 2 回通知しない"
+        Assert-Equal "$($entry.Status)|$($entry.Unread)|$($entry.Since -eq $t0.AddSeconds(6))" 'waiting|False|True' "${flag}: 既読と経過を保つ"
+        Disconnect-CodexDaemon
+        Assert-Equal "$($entry.Status)|$($entry.Unread)" 'busy|False' "${flag}: 切れたら、遅れて届いた hook の実行中に戻す"
+        $null = Send-TestDaemonStatus $client $t0.AddSeconds(9) @($flag)
+        $late.At = Get-TestTicks $t0.AddSeconds(10)
+        Assert-Equal (Update-CodexState @($late) $t0.AddSeconds(11)) $false "${flag}: 待ちのあとに進んだら、実行中に戻す（通知しない）"
+        Assert-Equal $entry.Status 'busy' "${flag}: 待ちのあとの hook で、待ちを消す"
+        Assert-True (Send-TestDaemonStatus $client $t0.AddSeconds(12) @($flag)).Alert "${flag}: 進んだあとの次の待ちは通知する"
+    }
+}
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+$next = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(5))
+$next.HostStart = 88
+$null = Update-CodexState @($next) $t0.AddSeconds(7)
+Assert-Equal $entry.Status 'busy' '別のプロセスで再開したら、前の待ちを残さない'
+# 許可がすぐに下りると、解けたあとに、前のモデル呼び出しと許可要求の hook が続けて届く
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+$null = Send-TestDaemonStatus $client $t0.AddSeconds(7)
+$null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(5)))) $t0.AddSeconds(7)
+$late = New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(6)) -WaitingFor 'permission prompt'
+Assert-Equal (Update-CodexState @($late) $t0.AddSeconds(8)) $false '解けた許可要求は、前のモデル呼び出しの hook のあとに届いても通知しない'
+Assert-Equal $entry.Status 'busy' '解けた許可要求で、実行中から戻さない'
 $script:State = @{}
 
 Write-Host '== Orca のリモートのセッション（D-141、D-143、D-145、D-147）'
