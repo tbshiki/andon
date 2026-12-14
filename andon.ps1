@@ -162,7 +162,7 @@ function New-StateEntry {
         Name = ''; Cwd = ''; Kind = ''; WaitingFor = ''; AlertAt = $null
         Sdk = $null   # 拡張機能のパネルなど、ターミナルではなく SDK から動かしているか。$null は未判定
         StartedAt = $StartedAt
-        HookSnapshot = $null
+        HookSnapshot = $null; ApprovalBeforeHook = $false
         CodexAt = $null   # Codex のセッションの、最後に当てたイベントの時刻（Update-CodexState）
         # Codex のセッションの、Codex のプロセス（PID と起動時刻（UTC の Ticks））と、その種類（terminal、daemon、vscode）
         HostPid = 0; HostStart = [long]0; HostKind = ''
@@ -2300,6 +2300,9 @@ function Request-CodexRefresh {
 function Restore-CodexHookStatus {
     param($Entry)
     if (-not $Entry.HookSnapshot) { return }
+    # 補完中に確認された要求を、切断や照会エラーで未確認に戻さない。
+    if (-not $Entry.Unread) { $Entry.HookSnapshot.Unread = $false }
+    $Entry.ApprovalBeforeHook = $false
     foreach ($name in $Entry.HookSnapshot.Keys) { $Entry.$name = $Entry.HookSnapshot[$name] }
     $Entry.HookSnapshot = $null
 }
@@ -2354,6 +2357,8 @@ function Invoke-CodexMessage {
         $entry.Unread = $true
         $r.Alert = $true
     }
+    # hook が先なら補完は表示だけ。デーモンが先に通知した場合だけ次の許可要求と照合する。
+    $entry.ApprovalBeforeHook = $reason -eq 'approval' -and $r.Alert
     $entry.WaitingFor = $reason
     $r.Changed = $true
     return $r
@@ -2632,6 +2637,16 @@ function Update-CodexState {
             $entry.Kind = 'codex'   # ウィンドウは、Codex のプロセスがターミナルの中にあるときだけ探す（Get-SessionWindowProcessId）
             $script:State[$s.Key] = $entry
             if ($entry.Unread) { $alert = $true }
+        }
+        elseif ($entry.ApprovalBeforeHook -and $s.At -gt $entry.CodexAt -and $s.Status -eq 'waiting' -and
+            $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon' -and
+            $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart) {
+            # 同じ待ちの後着分。切断時の復元先だけを更新し、次の要求は通常どおり通知する。
+            $entry.ApprovalBeforeHook = $false
+            $entry.HookSnapshot = @{
+                Status = $s.Status; WaitingFor = $s.WaitingFor; Since = $entry.Since
+                AlertAt = $entry.AlertAt; Unread = $entry.Unread
+            }
         }
         elseif ($entry.CodexAt -ne $s.At) {
             Restore-CodexHookStatus $entry

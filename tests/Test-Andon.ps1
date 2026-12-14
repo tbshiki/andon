@@ -3799,6 +3799,47 @@ $null = Update-CodexState @((New-CodexSession 't1' 'idle' 2 -Done)) $t0
 $null = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @('waitingOnApproval')) $t0
 Assert-Equal (Get-StatusLabel $entry) '完了' '遅れた応答で新しい完了を上書きしない'
 Assert-True ($script:State.ContainsKey('1')) 'Claude の行には触れない'
+
+# 同じ要求が hook と共有デーモンの双方から届く。先着順を入れ替えて確認する。
+function Send-TestApproval {
+    param($Client, [datetime]$Now)
+    Request-CodexRefresh $Client $Now
+    $request = ConvertFrom-Json (Read-Outbox $Client)[0].Text
+    return Invoke-CodexMessage $Client (New-ThreadResult $request.id 't1' 'active' @('waitingOnApproval')) $Now
+}
+foreach ($daemonFirst in $true, $false) {
+    $script:State = @{}
+    $null = Update-CodexState @($cli) $t0
+    $entry = $script:State['codex:t1']
+    $permission = New-CodexSession 't1' 'waiting' 2 -WaitingFor 'permission prompt'
+    if ($daemonFirst) {
+        Assert-True (Send-TestApproval $client $t0).Alert 'デーモンで先に検出した許可要求を知らせる'
+        $entry.Unread = $false
+        Assert-Equal (Update-CodexState @($permission) $t0.AddSeconds(1)) $false '遅れて届いた同じ hook で再通知しない'
+        Assert-Equal $entry.Unread $false '後着の hook で既読を戻さない'
+        Assert-Equal (Get-StatusLabel $entry) '許可待ち' 'デーモンで確認できた表示を維持する'
+    }
+    else {
+        Assert-True (Update-CodexState @($permission) $t0) 'hook が先でも通知する'
+    }
+    Assert-Equal (Send-TestApproval $client $t0.AddSeconds(2)).Alert $false '同じ待ちを再照会しても通知しない'
+    $entry.Unread = $false
+    Disconnect-CodexDaemon
+    Assert-Equal "$($entry.Unread)|$(Get-StatusLabel $entry)" 'False|許可要求' '切断で表示だけを戻して既読を保つ'
+    $null = Send-TestApproval $client $t0.AddSeconds(3)
+    $permission.At = 3
+    Assert-True (Update-CodexState @($permission) $t0.AddSeconds(4)) '同じターンで次の要求は通知する'
+    Assert-True $entry.Unread '次の要求を未確認にする'
+    $null = Send-TestApproval $client $t0.AddSeconds(5)
+    Disconnect-CodexDaemon
+    Assert-True $entry.Unread '確認していない要求は切断しても未確認のまま'
+    $null = Update-CodexState @($cli) $t0
+    $null = Send-TestApproval $client $t0.AddSeconds(6)
+    $null = Update-CodexState @($permission) $t0.AddSeconds(7)
+    $permission.At = 4
+    Assert-True (Update-CodexState @($permission) $t0.AddSeconds(8)) '接続したままでも後着分を一度だけまとめる'
+}
+
 $script:State = @{}
 
 Write-Host '== Orca のリモートのセッション（D-141、D-143、D-145、D-147）'
