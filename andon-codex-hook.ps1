@@ -29,7 +29,7 @@
 # ---------------------------------------------------------------------------
 
 # andon が使うイベント（D-111、D-115）。PreToolUse と PostToolUse は使わない
-$script:AndonCodexHookEvents = @('SessionStart', 'UserPromptSubmit', 'PermissionRequest', 'Stop', 'Interrupt', 'SessionEnd')
+$script:AndonCodexHookEvents = @('SessionStart', 'UserPromptSubmit', 'PermissionRequest', 'PreModelRequest', 'Stop', 'Interrupt', 'SessionEnd')
 # andon の hook は、コマンドにこの名前を含むもので見分ける
 $script:AndonCodexHookName = 'andon-codex-hook.ps1'
 # 記録を読み書きするあいだ取るミューテックス（hook どうしと、andon の読み取りが重ならないように）
@@ -239,6 +239,12 @@ function ConvertFrom-AndonCodexHookEvent {
     switch ([string]$Payload.hook_event_name) {
         'SessionStart' { $e.Status = 'idle'; $e.CreateOnly = $true }
         'UserPromptSubmit' { $e.Status = 'busy' }
+        'PreModelRequest' {
+            # 同じターンの親が次の推論を始めたときだけ、許可要求を解除する。
+            if (-not $e.Turn -or $Payload.agent_id -or $Payload.agent_type) { return $null }
+            $e.Status = 'busy'
+            $e | Add-Member -NotePropertyName ModelRequest -NotePropertyValue $true
+        }
         'PermissionRequest' { $e.Status = 'waiting'; $e.WaitingFor = 'permission prompt' }
         'Stop' {
             if ([string]$Payload.agent_id -or [string]$Payload.agent_type) { return $null }
@@ -269,6 +275,9 @@ function Merge-AndonCodexState {
        終了は、記録を「終了」の印に置き換える。記録のほうが新しければ（再開したあとなら）置き換えない。記録が終了の印なら、それより
        新しいイベントだけを、記録がないときと同じように当てる（別のプロセスで再開するので、印には Codex のプロセスを残さない） #>
     param($Current, $Event, [long]$At, $HostInfo)
+    # 実行中でも同じターンの推論時刻を At に残す。遅れて書きに来た古い許可要求は下の時刻比較で除く。
+    if ($Event.ModelRequest -and (-not $Current -or $Current.Status -notin @('busy', 'waiting') -or
+        $Current.Turn -cne $Event.Turn)) { return $null }
     if ($Event.Status -eq 'ended') {
         if ($Current -and [long]$Current.At - (Get-AndonCodexEndMargin $Current) -gt $At) { return $null }
         return [pscustomobject][ordered]@{ SessionId = $Event.SessionId; Status = 'ended'; At = $At }
@@ -408,7 +417,7 @@ function Invoke-AndonCodexHook {
     $known = $null
     if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
     # SessionEnd の hook は、Codex が 3 秒までしか待たない。終了の印に Codex のプロセスは要らないので、探さない
-    if ($e.Status -ne 'ended') {
+    if ($e.Status -ne 'ended' -and -not $e.ModelRequest) {
         # Codex のプロセスを探すのは数百ミリ秒かかるので、ミューテックスを取る前に済ませる
         $known = Read-AndonCodexState -Path $path
         if (-not ($known -and [int]$known.HostPid -gt 0)) {

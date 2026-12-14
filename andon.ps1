@@ -318,6 +318,7 @@ function Get-StatusLabel {
     param($Entry)
     switch ($Entry.Status) {
         'waiting' {
+            if ($Entry.Kind -eq 'codex' -and $Entry.WaitingFor -eq 'permission prompt') { return '許可要求' }
             if ($Entry.WaitingFor -eq 'permission prompt') { return '許可待ち' }
             if ($Entry.WaitingFor -eq 'input needed') { return '質問待ち' }
             if ($Entry.WaitingFor) { return "待ち（$($Entry.WaitingFor)）" }
@@ -394,6 +395,7 @@ function Get-AlertNotice {
     if ((Test-CodexKey $hits[0].Key) -or $hits[0].Agent -eq 'codex') { $tool = 'Codex' }
     $heading = "$tool が完了しました"
     if ((Get-Rank $hits[0]) -eq 0) { $heading = "$tool が待っています" }
+    if ($hits[0].Kind -eq 'codex' -and $hits[0].WaitingFor -eq 'permission prompt' -and $hits[0].Status -eq 'waiting') { $heading = 'Codex が許可を求めました' }
     return [pscustomobject]@{ Title = $heading; Text = $text; Key = $hits[0].Key }
 }
 
@@ -2181,8 +2183,9 @@ function Update-CodexState {
         }
         elseif ($entry.CodexAt -ne $s.At) {
             $changed = $false
-            if ($s.Done) {
-                if ($entry.Status -ne $s.Status) { $entry.Status = $s.Status; $entry.Since = $Now }
+            if ($s.Done -or $s.Status -eq 'waiting') {
+                # 許可要求は同じターンに続けて届く。新しい要求ごとに経過と通知をリセットする。
+                if ($s.Status -eq 'waiting' -or $entry.Status -ne $s.Status) { $entry.Status = $s.Status; $entry.Since = $Now }
                 $entry.Unread = $true
                 $entry.AlertAt = $Now
                 $changed = $true

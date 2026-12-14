@@ -62,9 +62,9 @@ Codex CLI（`codex`）を使っていれば、Codex のセッションも一覧�
 出るもの:
 
 - ターミナルの `codex` と、VS Code の Codex 拡張機能のセッションが出ます。
-- 状態は、実行中（プロンプトを送った）、許可待ち（Codex が許可を求めた）、完了（返事が終わった）、待機です。質問待ちは出ません（Codex の hooks に、そのイベントがないため）。
-- 許可待ちは、許可したあとも、その返事が終わるまで赤のまま残ります。許可したことを知らせるイベントがないためです。
-- 許可の求めを自動のレビューに回す設定（`approvals_reviewer = "auto_review"`）では、許可待ちになりません。Codex で信頼していないフォルダでは、Codex は許可を求めません。
+- 状態は、実行中（プロンプトを送った）、許可要求（Codex が許可を求めた）、完了（返事が終わった）、待機です。質問待ちは出ません（Codex の hooks に、そのイベントがないため）。
+- 「許可要求」は、許可を求めたことを示します。許可した瞬間は分からないため、コマンドの実行中も赤のままです。同じターンで次のモデル呼び出しが始まると「実行中」に戻ります。次の呼び出しがなければ、完了か中断で表示が変わります。
+- 許可の求めを自動のレビューに回す設定（`approvals_reviewer = "auto_review"`）では、許可要求が出ないことがあります。Codex で信頼していないフォルダでは、Codex は許可を求めません。
 - ターミナルの `codex` は、最初のプロンプトを送ったときに一覧に出ます。終了してから 1 分ほどで消えます。
 - VS Code の Codex 拡張機能のセッションは、Claude Code の拡張機能のパネルと同じく、待機中は表示しません。
 - セッション名は出ません（hooks に題名がないため）。
@@ -260,7 +260,7 @@ clone で `install.ps1` を実行すると、clone の `andon.ps1` を `%LOCALAP
 - 無関係な workspace を開かないよう、repository の root より上の階層の `*.code-workspace` は、`folders` で repository を挙げていない限り使いません。`folders` に親フォルダ全体（`..` など）を挙げているだけの workspace も使いません。
 - Claude Code が作る worktree（`<repo>\.claude\worktrees\<name>`）は、元の repository として扱います。
 - **Codex のセッション:** Codex は、hooks に書いたコマンドを、イベントのたびに動かします。andon の hook（`andon-codex-hook.ps1`）は、次のイベントで動き、セッションごとの状態を `%LOCALAPPDATA%\andon\codex\<セッションの ID>.json` に書きます。andon は、そのフォルダのファイル名と更新時刻を 1 秒ごとに見て、変わったら読みます。
-  - `SessionStart` は待機、`UserPromptSubmit` は実行中、`PermissionRequest` は許可待ち、`Stop` は完了、`Interrupt`（中断）は既読の待機です。`SessionEnd` で、記録を「終了」の印（ID と時刻だけ）に置き換え、一覧から消します。ツールを使うたびのイベント（`PreToolUse`、`PostToolUse`）は使いません。
+  - `SessionStart` は待機、`UserPromptSubmit` は実行中、`PermissionRequest` は許可要求、同じターンの親の `PreModelRequest` は許可要求から実行中に戻し、`Stop` は完了、`Interrupt`（中断）は既読の待機です。`SessionEnd` で、記録を「終了」の印（ID と時刻だけ）に置き換え、一覧から消します。ツールを使うたびのイベント（`PreToolUse`、`PostToolUse`）は使いません。
   - hook は `async: true`（裏で動かす）で足します。Codex は hook の終わりを待たず（`SessionEnd` だけは、最大 3 秒待ちます）、hook は許可などの判断に関われません。hook は何も出力しません。
   - 書くのは、セッションの ID、状態、作業フォルダ、時刻、セッションを動かしている Codex のプロセス（PID、起動時刻、VS Code の拡張機能か）だけです。プロンプト、コマンド、返事の中身は書きません。Codex のプロセスは、セッションの最初のイベントのときだけ、hook のプロセスから親へたどって調べます。
   - hook は裏で動くので、届く順が入れ替わることがあります。記録のほうが新しければ書きません。「終了」の印があれば、それより古いイベントでは、セッションを一覧に戻しません（完了・許可待ち・中断は、終了から 2 秒以内のものも戻しません）。andon は、印を 5 分たったら消します。最初のプロンプトのときの `SessionStart` は、記録がまだないときだけ使います。

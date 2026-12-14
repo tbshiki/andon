@@ -1753,7 +1753,7 @@ Assert-Equal (Get-HorizontalName -Name 'proj-a : main (2)' -Label 'Codex') 'Code
 Assert-Equal (Get-HorizontalName -Name '' -Label 'Codex') 'Codex' '名前がなければ、印だけ（Codex のセッションには名前がない）'
 Assert-Equal (Get-HorizontalName -Name '  ' -Label 'Claude') 'Claude' '空白だけの名前も、ないものとして扱う'
 $labelEntry = [pscustomobject]@{ Key = 'codex:n'; Kind = 'codex'; Agent = ''; Status = 'waiting'; Unread = $true; Name = ''; Cwd = 'C:\work\proj'; WaitingFor = 'permission prompt'; AlertAt = $t0 }
-Assert-Equal (Get-AlertNotice -Entries @($labelEntry) -Now $t0).Text '許可待ち: proj' '通知の本文には、印を付けない（題で分かる。D-177）'
+Assert-Equal (Get-AlertNotice -Entries @($labelEntry) -Now $t0).Text '許可要求: proj' '通知の本文には、印を付けない（題で分かる。D-177）'
 
 # 縦の一覧は GUI の部分（ドットソースの境界より後ろ）で作るので、つなぎ方を本文で確かめる
 Assert-True ($andonText -match '\$lvV\.Activation = ''OneClick''') '縦の一覧も、1 回のクリックで開く（Activation = OneClick）'
@@ -3044,6 +3044,15 @@ Assert-Equal (Get-HookEventText (New-HookPayload 'Stop' -Session '')) 'null' '�
 
 $hostInfo = [pscustomobject]@{ Pid = 100; Start = 5; Kind = 'vscode' }
 function New-HookEvent { param([string]$EventName, [string]$Turn = 't1') return ConvertFrom-AndonCodexHookEvent (New-HookPayload $EventName -Turn $Turn) }
+$wait = Merge-AndonCodexState $null (New-HookEvent 'PermissionRequest') 10 $hostInfo
+$model = New-HookEvent 'PreModelRequest'
+Assert-Equal (Merge-AndonCodexState $wait $model 11 $null).Status 'busy' '同じターンの推論再開で許可要求を解除する'
+Assert-Equal (Merge-AndonCodexState $wait $model 9 $null) $null '遅れて届いた古い推論では解除しない'
+Assert-Equal (Merge-AndonCodexState $wait (New-HookEvent 'PreModelRequest' 'other') 11 $null) $null '別ターンの推論では解除しない'
+Assert-Equal (Merge-AndonCodexState $null $model 11 $null) $null '推論だけでセッションを作らない'
+Assert-Equal (Get-HookEventText (New-HookPayload 'PreModelRequest' -Extra @{ agent_id = 'child' })) 'null' '子の推論は無視する'
+$finished = Merge-AndonCodexState $wait (New-HookEvent 'Stop') 12 $null
+Assert-Equal (Merge-AndonCodexState $finished $model 13 $null) $null '推論イベントで完了を取り消さない'
 $st1 = Merge-AndonCodexState -Current $null -Event (New-HookEvent 'SessionStart') -At 10 -HostInfo $hostInfo
 Assert-Equal "$($st1.Status)|$($st1.HostPid)|$($st1.HostStart)|$($st1.HostKind)|$($st1.Cwd)|$($st1.At)" 'idle|100|5|vscode|C:\work\c1|10' '最初のイベントで記録を作り、Codex のプロセスを書く'
 $st2 = Merge-AndonCodexState -Current $st1 -Event (New-HookEvent 'UserPromptSubmit') -At 20 -HostInfo $null
@@ -3093,6 +3102,10 @@ function Get-OrderResults {
 Assert-Equal @(Get-Orders @('a', 'b', 'c', 'd') | Sort-Object -Unique).Count 24 '（準備）4 つのイベントの並べ方は 24 通り'
 $mark = Merge-AndonCodexState -Current $st2 -Event (New-HookEvent 'SessionEnd') -At 30 -HostInfo $hostInfo
 Assert-Equal (@($mark.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ',') 'SessionId=s1,Status=ended,At=30' '終了の印には、ID と時刻だけを残す'
+$outOfOrder = @('UserPromptSubmit@10', 'PreModelRequest@30', 'PermissionRequest@20')
+Assert-Equal (Get-MergeText $outOfOrder) 'busy@30' '実行中に推論が先に届いても古い許可要求に戻らない'
+Assert-Equal (Get-MergeText ($outOfOrder + 'PermissionRequest@40')) 'waiting@40' '推論より新しい許可要求は残す'
+Assert-Equal (Get-MergeText @('UserPromptSubmit@10', 'PreModelRequest@30#t2', 'PermissionRequest@20')) 'waiting@20' '別ターンの推論で許可要求を落とさない'
 Assert-Equal (Get-MergeText @('SessionEnd@10')) 'ended@10' '記録がなくても、終了の印を書く'
 Assert-Equal (Get-MergeText @('SessionEnd@10', 'UserPromptSubmit@5')) 'ended@10' '終了より古いイベントでは、セッションを戻さない'
 Assert-Equal (Get-MergeText @('SessionEnd@10', 'UserPromptSubmit@10')) 'ended@10' '終了と同じ時刻のイベントでも、セッションを戻さない'
@@ -3154,7 +3167,7 @@ $hookCmd = Get-AndonCodexHookCommand -ScriptPath "C:\Users\O'Brien\andon\andon-c
 Assert-Equal $hookCmd "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'C:\Users\O''Brien\andon\andon-codex-hook.ps1'" 'パスは単一引用符で囲み、単一引用符は 2 つ重ねる'
 $added = Add-AndonCodexHooks -Json '' -Command $hookCmd
 $hj = ConvertFrom-Json $added
-Assert-Equal (@($hj.hooks.PSObject.Properties.Name) -join ',') 'SessionStart,UserPromptSubmit,PermissionRequest,Stop,Interrupt,SessionEnd' '空の hooks.json に、6 つのイベントを足す'
+Assert-Equal (@($hj.hooks.PSObject.Properties.Name) -join ',') 'SessionStart,UserPromptSubmit,PermissionRequest,PreModelRequest,Stop,Interrupt,SessionEnd' '空の hooks.json に、7 つのイベントを足す'
 Assert-Equal "$(Get-HooksField $hj 'Stop' -Field type)|$(Get-HooksField $hj 'Stop' -Field async)|$(Get-HooksField $hj 'Stop')" "command|True|$hookCmd" 'andon の hook は async（Codex は待たず、判断に関われない）'
 Assert-Equal "$(Get-HooksField $hj 'SessionEnd' -Field timeout)|$(Get-HooksField $hj 'Stop' -Field timeout)" '3|30' 'SessionEnd の待ち時間は、上限の 3 秒'
 Assert-True (Test-AndonCodexHooks $added) '足したら andon の hook がある'
@@ -3523,7 +3536,7 @@ Assert-Equal "$($script:State['codex:t'].HostPid)|$($script:State['codex:t'].Hos
 Assert-Equal (Get-SessionWindowProcessId $script:State['codex:t']) 84 '記録から作った Codex のセッションも、ターミナルの中なら Codex のプロセスから探す'
 $null = Update-CodexState -Sessions @((New-CodexSession 'a' 'idle' 1), (New-CodexSession 'b' 'busy' 1)) -Now $t0
 $alert = Update-CodexState -Sessions @((New-CodexSession 'a' 'idle' 1), (New-CodexSession 'b' 'waiting' 2 -WaitingFor 'permission prompt')) -Now $t0.AddSeconds(5)
-Assert-Equal "$alert|$(Get-StatusLabel $script:State['codex:b'])" 'True|許可待ち' '許可待ちになったら知らせる'
+Assert-Equal "$alert|$(Get-StatusLabel $script:State['codex:b'])" 'True|許可要求' '許可要求を知らせる'
 $alert = Update-CodexState -Sessions @((New-CodexSession 'a' 'idle' 1), (New-CodexSession 'b' 'idle' 3 -Done)) -Now $t0.AddSeconds(10)
 Assert-Equal "$alert|$(Get-StatusLabel $script:State['codex:b'])" 'True|完了' '許可待ちのあとの Stop も完了（許可したあとにターンが終わった）'
 $alert = Update-CodexState -Sessions @((New-CodexSession 'a' 'idle' 1), (New-CodexSession 'b' 'idle' 3 -Done)) -Now $t0.AddSeconds(15)
@@ -3550,8 +3563,13 @@ Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t0).Title '
 $script:State = @{}
 $null = Update-CodexState -Sessions @((New-CodexSession 'a' 'waiting' 1 -WaitingFor 'permission prompt')) -Now $t0
 $notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t0
-Assert-Equal "$($notice.Title)|$($notice.Text)|$($notice.Key)" 'Codex が待っています|許可待ち: a|codex:a' 'Codex のセッションの待ちの通知（名前がなければフォルダの名前）'
-$null = Update-CodexState -Sessions @((New-CodexSession 'a' 'idle' 2 -Done)) -Now $t0.AddSeconds(5)
+Assert-Equal "$($notice.Title)|$($notice.Text)|$($notice.Key)" 'Codex が許可を求めました|許可要求: a|codex:a' 'Codex のセッションの待ちの通知（名前がなければフォルダの名前）'
+$script:State['codex:a'].Unread = $false
+$repeat = New-CodexSession 'a' 'waiting' 2 -WaitingFor 'permission prompt'
+Assert-True (Update-CodexState @($repeat) $t0.AddSeconds(2)) '状態が同じでも次の許可要求を知らせる'
+Assert-True ($script:State['codex:a'].Unread -and $script:State['codex:a'].Since -eq $t0.AddSeconds(2)) '未確認と経過を更新する'
+Assert-Equal (Update-CodexState @($repeat) $t0.AddSeconds(3)) $false '同じ許可要求の再読は通知しない'
+$null = Update-CodexState -Sessions @((New-CodexSession 'a' 'idle' 3 -Done)) -Now $t0.AddSeconds(5)
 Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t0.AddSeconds(5)).Title 'Codex が完了しました' 'Codex のセッションの完了の通知の題'
 $script:State = @{}
 
