@@ -3636,6 +3636,171 @@ Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t0.AddSecon
 $script:State = @{}
 
 # ---------------------------------------------------------------------------
+Write-Host '== WebSocket（Codex のデーモンとのやり取り）'
+function Join-Bytes {
+    param([object[]]$Parts)
+    $ms = New-Object System.IO.MemoryStream
+    foreach ($p in $Parts) { $ms.Write([byte[]]$p, 0, $p.Length) }
+    return , $ms.ToArray()
+}
+function Get-AsciiBytes { param([string]$Text) return , [Text.Encoding]::ASCII.GetBytes($Text) }
+function New-ServerFrame {
+    <# デーモンから届くフレーム（マスクなし） #>
+    param([string]$Text = '', [int]$Opcode = 1, [bool]$Fin = $true, [byte[]]$Bytes = $null)
+    if ($null -eq $Bytes) { $Bytes = [Text.Encoding]::UTF8.GetBytes($Text) }
+    $len = $Bytes.Length
+    $f = New-Object System.Collections.Generic.List[byte]
+    $b0 = $Opcode
+    if ($Fin) { $b0 = $b0 -bor 0x80 }
+    $f.Add([byte]$b0)
+    if ($len -lt 126) { $f.Add([byte]$len) }
+    elseif ($len -lt 65536) { $f.Add([byte]126); $f.Add([byte]($len -shr 8)); $f.Add([byte]($len -band 0xFF)) }
+    else { $f.Add([byte]127); for ($i = 7; $i -ge 0; $i--) { $f.Add([byte](([long]$len -shr (8 * $i)) -band 0xFF)) } }
+    $f.AddRange($Bytes)
+    return , $f.ToArray()
+}
+
+$mask = [byte[]](1, 2, 3, 4)
+foreach ($case in @(@(5, 5), @(125, 125), @(126, 126), @(65535, 126), @(65536, 127))) {
+    $len = $case[0]
+    $payload = New-Object byte[] $len
+    for ($i = 0; $i -lt $len; $i++) { $payload[$i] = [byte]($i % 251) }
+    $frame = New-WebSocketFrame -Payload $payload -Opcode 1 -Mask $mask
+    Assert-Equal ($frame[1] -band 0x7F) $case[1] "$len バイト: 長さの書き方"
+    Assert-True (($frame[1] -band 0x80) -ne 0) "$len バイト: クライアントのフレームはマスクの印を立てる"
+    $d = Read-WebSocketFrame -Buffer $frame -Count $frame.Length
+    Assert-Equal $d.Length $frame.Length "$len バイト: フレームを丸ごと読む"
+    Assert-Equal ([Convert]::ToBase64String($d.Payload)) ([Convert]::ToBase64String($payload)) "$len バイト: マスクを外すと元に戻る"
+}
+$frame = New-WebSocketFrame -Payload ([byte[]](0, 0)) -Opcode 1 -Mask $mask
+Assert-Equal "$($frame[6]),$($frame[7])" '1,2' '中身はマスクして送る'
+Assert-Equal ($frame[0]) ([byte]0x81) 'FIN とテキストの種類'
+$c0 = New-CodexClient -Version '1'
+Send-CodexFrame -Client $c0 -Payload ([byte[]](0))
+Send-CodexFrame -Client $c0 -Payload ([byte[]](0))
+Assert-True (([Convert]::ToBase64String($c0.Outbox[0], 2, 4)) -ne ([Convert]::ToBase64String($c0.Outbox[1], 2, 4))) 'マスクはフレームごとに乱数で変える'
+
+$frame = New-ServerFrame -Text 'hello'
+Assert-Equal (Read-WebSocketFrame -Buffer $frame -Count 1) $null '1 バイトでは読まない'
+Assert-Equal (Read-WebSocketFrame -Buffer $frame -Count ($frame.Length - 1)) $null '中身が揃うまでは読まない'
+$big = New-ServerFrame -Bytes (New-Object byte[] 300)
+Assert-Equal (Read-WebSocketFrame -Buffer $big -Count 3) $null '長さの続きが揃うまでは読まない'
+Assert-Throws { Read-WebSocketFrame -Buffer $big -Count $big.Length -MaxLength 100 } '大きすぎるフレームは例外'
+$two = Join-Bytes @((New-ServerFrame -Text 'a'), (New-ServerFrame -Text 'bc'))
+$d1 = Read-WebSocketFrame -Buffer $two -Count $two.Length
+Assert-Equal $d1.Length 3 '1 つ目のフレームの長さ'
+$d2 = Read-WebSocketFrame -Buffer $two -Offset $d1.Length -Count ($two.Length - $d1.Length)
+Assert-Equal ([Text.Encoding]::UTF8.GetString($d2.Payload)) 'bc' '続けて 2 つ目のフレームを読む'
+
+$hsText = Get-WebSocketHandshake -Key 'dGVzdA=='
+Assert-True ($hsText.StartsWith("GET / HTTP/1.1`r`n")) 'Upgrade の要求の 1 行目'
+Assert-True ($hsText.Contains("`r`nUpgrade: websocket`r`n") -and $hsText.Contains("`r`nSec-WebSocket-Key: dGVzdA==`r`n")) 'Upgrade の要求の見出し'
+Assert-True ($hsText.EndsWith("`r`n`r`n")) 'Upgrade の要求は空行で終わる'
+$hs101 = Get-AsciiBytes "HTTP/1.1 101 Switching Protocols`r`nUpgrade: websocket`r`nConnection: Upgrade`r`n`r`n"
+Assert-Equal (Read-WebSocketHandshake -Buffer $hs101 -Count ($hs101.Length - 1)) $null '見出しが揃うまでは読まない'
+$h = Read-WebSocketHandshake -Buffer $hs101 -Count $hs101.Length
+Assert-Equal $h.Ok $true '101 なら繋がった'
+Assert-Equal $h.Length $hs101.Length '見出しの長さ'
+$h = Read-WebSocketHandshake -Buffer (Get-AsciiBytes "HTTP/1.1 400 Bad Request`r`n`r`n") -Count 28
+Assert-Equal $h.Ok $false '101 でなければ繋がっていない'
+$h = Read-WebSocketHandshake -Buffer (Get-AsciiBytes "HTTP/1.1 1010 X`r`n`r`n") -Count 19
+Assert-Equal $h.Ok $false '101 で始まる別の番号は、繋がっていない'
+
+# ---------------------------------------------------------------------------
+Write-Host '== Codex のデーモンとのやり取り'
+function Send-ToClient {
+    <# デーモンから届いたバイトとして渡し、メッセージを扱う #>
+    param($Client, [byte[]]$Bytes, [datetime]$Now)
+    $msgs = Add-CodexBytes -Client $Client -Bytes $Bytes -Count $Bytes.Length -Now $Now
+    $r = [pscustomobject]@{ Changed = $false; Alert = $false; Count = @($msgs).Count }
+    foreach ($m in $msgs) {
+        $x = Invoke-CodexMessage -Client $Client -Text $m -Now $Now
+        if ($x.Changed) { $r.Changed = $true }
+        if ($x.Alert) { $r.Alert = $true }
+    }
+    return $r
+}
+function Read-Outbox {
+    <# andon が送ろうとしているフレームを読んで、空にする #>
+    param($Client)
+    $list = foreach ($f in $Client.Outbox) {
+        $d = Read-WebSocketFrame -Buffer $f -Count $f.Length
+        [pscustomobject]@{ Opcode = $d.Opcode; Text = [Text.Encoding]::UTF8.GetString($d.Payload); Masked = (($f[1] -band 0x80) -ne 0) }
+    }
+    $Client.Outbox.Clear()
+    return , @($list)
+}
+function Get-OutboxMethods { param($Out) return (@($Out | ForEach-Object { (ConvertFrom-Json $_.Text).method }) -join ',') }
+function New-ThreadResult {
+    param($Id, [string]$ThreadId, [string]$Type, [string[]]$Flags = @())
+    $status = @{ type = $Type }
+    if ($Type -eq 'active') { $status.activeFlags = $Flags }
+    return ConvertTo-Json -Compress -Depth 6 @{ id = $Id; result = @{ thread = @{ id = $ThreadId; status = $status; name = "n-$ThreadId"; cwd = "C:\work\$ThreadId"; createdAt = 1 } } }
+}
+
+$script:State = @{}
+$null = Update-SessionState -Sessions @((New-Session 1 'busy')) -Now $t0
+$cli = New-CodexSession 't1' 'busy' 1 -Kind 'daemon'
+$extension = New-CodexSession 't2' 'busy' 1 -Kind 'vscode'
+$null = Update-CodexState @($cli,$extension) $t0
+$script:UseDaemon = $false
+$script:DaemonConnection = $null
+Assert-Equal (Update-CodexDaemon $t0) $null '既定では共有デーモンに接続しない'
+$client = New-CodexClient -Version '9.9.9'
+# Upgrade の応答を 2 回に分けて渡す。見出しの直後に最初のフレームが続いても読む
+$r = Send-ToClient $client ([byte[]]$hs101[0..9]) $t0
+Assert-Equal $client.Phase 'Handshake' '見出しが揃うまでは Upgrade の応答を待つ'
+$r = Send-ToClient $client (Join-Bytes @(([byte[]]$hs101[10..($hs101.Length - 1)]), (New-ServerFrame -Text '{"method":"configWarning","params":{}}'))) $t0
+Assert-Equal $client.Phase 'Initializing' '101 を受けたら initialize の答えを待つ'
+Assert-Equal $r.Count 1 '見出しの直後のフレームも読む'
+$out = Read-Outbox $client
+Assert-Equal $out.Count 1 '送るのは initialize だけ'
+Assert-True $out[0].Masked '送るフレームはマスクする'
+$init = ConvertFrom-Json $out[0].Text
+Assert-Equal $init.method 'initialize' 'Upgrade のあと initialize を送る'
+Assert-Equal "$($init.params.clientInfo.name)|$($init.params.clientInfo.version)" 'andon|9.9.9' 'initialize に andon と版を書く'
+$r = Send-ToClient $client (New-ServerFrame -Text ('{"id":' + $init.id + ',"result":{"userAgent":"x"}}')) $t0
+Assert-Equal "$($client.Phase)|$($client.Ready)" 'Ready|True' 'initialize が通ったら Ready'
+$out = Read-Outbox $client
+
+Assert-Equal (Get-OutboxMethods $out) 'initialized,thread/read' '共有デーモンの対象だけを読む'
+$stream = New-Object IO.MemoryStream
+$testConn = [pscustomobject]@{ Client = $client; Input = $stream; Writer = $null }
+Send-CodexFrame $client ([byte[]](65,66))
+Send-CodexOutbox $testConn
+$testConn.Writer.GetAwaiter().GetResult() | Out-Null
+Assert-Equal (Read-WebSocketFrame -Buffer $stream.ToArray() -Count $stream.Length).Payload.Length 2 '非同期の送信でもフレームを保つ'
+$stream.Dispose()
+$req = ConvertFrom-Json $out[1].Text
+Assert-Equal "$($req.params.threadId)|$($req.params.includeTurns)" 't1|False' '会話は要求しない'
+$entry = $script:State['codex:t1']
+$r = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @('waitingOnUserInput')) $t0
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $entry)" 'True|質問待ち' '質問待ちを通知する'
+$null = Update-CodexState @($cli,$extension) $t0
+Assert-Equal (Get-StatusLabel $entry) '質問待ち' '同一の hook 記録を再読しても補完を維持する'
+foreach ($flag in 'waitingOnApproval','none') {
+    $null = Invoke-CodexMessage $client '{"method":"thread/status/changed","params":{"threadId":"t1"}}' $t0
+    Request-CodexRefresh $client $t0 -NewOnly
+    $req = ConvertFrom-Json (Read-Outbox $client)[0].Text
+    $flags = @()
+    if ($flag -ne 'none') { $flags += $flag }
+    $r = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' $flags) $t0
+    if ($flag -eq 'none') { Assert-Equal $entry.Status 'busy' '許可後は実行中に戻る' }
+    else { Assert-Equal (Get-StatusLabel $entry) '許可待ち' '許可待ちを区別する' }
+}
+Request-CodexRefresh $client $t0
+$req = ConvertFrom-Json (Read-Outbox $client)[0].Text
+$null = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @('waitingOnApproval')) $t0
+Disconnect-CodexDaemon
+Assert-Equal $entry.Status 'busy' '切断時は hook の状態に戻す'
+Request-CodexRefresh $client $t0
+$req = ConvertFrom-Json (Read-Outbox $client)[0].Text
+$null = Update-CodexState @((New-CodexSession 't1' 'idle' 2 -Done)) $t0
+$null = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @('waitingOnApproval')) $t0
+Assert-Equal (Get-StatusLabel $entry) '完了' '遅れた応答で新しい完了を上書きしない'
+Assert-True ($script:State.ContainsKey('1')) 'Claude の行には触れない'
+$script:State = @{}
+
 Write-Host '== Orca のリモートのセッション（D-141、D-143、D-145、D-147）'
 # 例の値は作りもの。ペアリング先の ID、区画、パス、名前に、実在のものを書かない
 $envA = '11111111-2222-3333-4444-555555555555'
