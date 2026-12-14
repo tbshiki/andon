@@ -3801,11 +3801,15 @@ Assert-Equal (Get-StatusLabel $entry) '完了' '遅れた応答で新しい完�
 Assert-True ($script:State.ContainsKey('1')) 'Claude の行には触れない'
 
 # 同じ要求が hook と共有デーモンの双方から届く。先着順を入れ替えて確認する。
-function Send-TestApproval {
-    param($Client, [datetime]$Now)
+function Send-TestDaemonStatus {
+    param($Client, [datetime]$Now, [string[]]$Flags = @())
     Request-CodexRefresh $Client $Now
     $request = ConvertFrom-Json (Read-Outbox $Client)[0].Text
-    return Invoke-CodexMessage $Client (New-ThreadResult $request.id 't1' 'active' @('waitingOnApproval')) $Now
+    return Invoke-CodexMessage $Client (New-ThreadResult $request.id 't1' 'active' $Flags) $Now
+}
+function Send-TestApproval {
+    param($Client, [datetime]$Now)
+    return Send-TestDaemonStatus $Client $Now @('waitingOnApproval')
 }
 foreach ($daemonFirst in $true, $false) {
     $script:State = @{}
@@ -3877,6 +3881,61 @@ Request-CodexRefresh $client $t0
 $req = ConvertFrom-Json (Read-Outbox $client)[0].Text
 $null = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @()) $t0
 Assert-True (Send-TestApproval $client $t0.AddSeconds(1)).Alert '再接続後に実行再開が確認できれば次の待ちは通知する'
+$script:State = @{}
+
+foreach ($unread in $true, $false) {
+    $script:State = @{}
+    $null = Update-CodexState @($cli) $t0
+    $entry = $script:State['codex:t1']
+    $question = @('waitingOnUserInput')
+    Assert-True (Send-TestDaemonStatus $client $t0 $question).Alert '最初の質問を通知する'
+    $entry.Unread = $unread
+    foreach ($n in 1,2) {
+        Disconnect-CodexDaemon
+        $reconnected = New-CodexClient '1'
+        $reconnected.Phase = 'Ready'
+        $r = Send-TestDaemonStatus $reconnected $t0.AddSeconds($n) $question
+        Assert-Equal $r.Alert $false '同じ質問は再接続しても通知しない'
+        Assert-Equal $entry.Unread $unread '質問の確認状態を維持する'
+        Assert-Equal $entry.Since $t0 '質問の経過を維持する'
+        Assert-Equal (Get-StatusLabel $entry) '質問待ち' '再接続で質問待ちを表示する'
+    }
+    $null = Send-TestDaemonStatus $reconnected $t0.AddSeconds(3)
+    Assert-True (Send-TestDaemonStatus $reconnected $t0.AddSeconds(4) $question).Alert '再開後の別の質問は通知する'
+    Assert-True (Send-TestApproval $reconnected $t0.AddSeconds(5)).Alert '質問から許可待ちへの変化は通知する'
+}
+foreach ($disconnect in $true, $false) {
+    $script:State = @{}
+    $null = Update-CodexState @($cli) $t0
+    $entry = $script:State['codex:t1']
+    $null = Send-TestApproval $client $t0.AddSeconds(1)
+    $entry.Unread = $false
+    if ($disconnect) { Disconnect-CodexDaemon }
+    $null = Send-TestDaemonStatus $client $t0.AddSeconds(3)
+    $late = New-CodexSession 't1' 'waiting' ($t0.AddSeconds(1).ToUniversalTime().Ticks) -WaitingFor 'permission prompt'
+    Assert-Equal (Update-CodexState @($late) $t0.AddSeconds(4)) $false '実行再開前の許可要求が遅れても通知しない'
+    Assert-Equal (Update-CodexState @($late) $t0.AddSeconds(5)) $false '遅れた記録を再読しても通知しない'
+    Assert-Equal "$($entry.Status)|$($entry.Unread)" 'busy|False' '古い要求で実行中から未確認に戻さない'
+    $late.At = $t0.AddSeconds(6).ToUniversalTime().Ticks
+    Assert-True (Update-CodexState @($late) $t0.AddSeconds(7)) '再開後の新しい許可要求は通知する'
+}
+$script:State = @{}
+
+# 同じホストで照会前に起動した hook だけを、解消済みの要求として扱う。
+foreach ($newHost in $true, $false) {
+    $script:State = @{}
+    $null = Update-CodexState @($cli) $t0
+    $null = Send-TestApproval $client $t0.AddSeconds(1)
+    Request-CodexRefresh $client $t0.AddSeconds(3)
+    $req = ConvertFrom-Json (Read-Outbox $client)[0].Text
+    $null = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @()) $t0.AddSeconds(5)
+    $next = New-CodexSession 't1' 'waiting' ($t0.AddSeconds(4).ToUniversalTime().Ticks) -WaitingFor 'permission prompt'
+    if ($newHost) {
+        $next.HostStart = 88
+        $next.At = $t0.AddSeconds(2).ToUniversalTime().Ticks
+    }
+    Assert-True (Update-CodexState @($next) $t0.AddSeconds(6)) '照会中の新しい要求や再開先の要求は通知する'
+}
 $script:State = @{}
 
 Write-Host '== Orca のリモートのセッション（D-141、D-143、D-145、D-147）'

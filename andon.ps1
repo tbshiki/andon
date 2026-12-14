@@ -162,7 +162,7 @@ function New-StateEntry {
         Name = ''; Cwd = ''; Kind = ''; WaitingFor = ''; AlertAt = $null
         Sdk = $null   # 拡張機能のパネルなど、ターミナルではなく SDK から動かしているか。$null は未判定
         StartedAt = $StartedAt
-        HookSnapshot = $null; ApprovalBeforeHook = $null
+        HookSnapshot = $null; DaemonWait = $null; ResolvedApprovalAt = [long]0
         CodexAt = $null   # Codex のセッションの、最後に当てたイベントの時刻（Update-CodexState）
         # Codex のセッションの、Codex のプロセス（PID と起動時刻（UTC の Ticks））と、その種類（terminal、daemon、vscode）
         HostPid = 0; HostStart = [long]0; HostKind = ''
@@ -2303,17 +2303,17 @@ function Restore-CodexHookStatus {
     # 補完中に確認された要求を、切断や照会エラーで未確認に戻さない。
     if (-not $Entry.Unread) { $Entry.HookSnapshot.Unread = $false }
     # 切断は許可待ちの終了を意味しない。後着の hook と照合する情報は残す。
-    if ($Entry.ApprovalBeforeHook) { $Entry.ApprovalBeforeHook.Unread = $Entry.Unread }
+    if ($Entry.DaemonWait) { $Entry.DaemonWait.Unread = $Entry.Unread }
     foreach ($name in $Entry.HookSnapshot.Keys) { $Entry.$name = $Entry.HookSnapshot[$name] }
     $Entry.HookSnapshot = $null
 }
 
-function Restore-CodexApproval {
+function Restore-CodexWait {
     param($Entry)
     $Entry.Status = 'waiting'
-    $Entry.Since = $Entry.ApprovalBeforeHook.Since
-    $Entry.AlertAt = $Entry.ApprovalBeforeHook.AlertAt
-    $Entry.Unread = $Entry.ApprovalBeforeHook.Unread
+    $Entry.Since = $Entry.DaemonWait.Since
+    $Entry.AlertAt = $Entry.DaemonWait.AlertAt
+    $Entry.Unread = $Entry.DaemonWait.Unread
 }
 
 function Invoke-CodexMessage {
@@ -2353,16 +2353,23 @@ function Invoke-CodexMessage {
     if ($flags -contains 'waitingOnApproval') { $reason = 'approval' }
     elseif ($flags -contains 'waitingOnUserInput') { $reason = 'input needed' }
     elseif ($null -eq $flags -or $flags.Count) { return $r }
-    # 切断時の復元で既に busy に見えていても、実際の再開を確認したら照合を終える。
-    if ($reason -ne 'approval') { $entry.ApprovalBeforeHook = $null }
+    # 復元した表示が既に busy でも、待ちが解けたことを記録する。
+    if ($entry.DaemonWait -and $entry.DaemonWait.Reason -ne $reason) {
+        if ($entry.DaemonWait.Reason -eq 'approval') {
+            # hook の At はプロセスの起動時刻（UTC）。応答待ちの間に出た新しい要求を
+            # 捨てないよう、応答を受けた時刻ではなく照会を始めた時刻で区切る。
+            $entry.ResolvedApprovalAt = $req.SentAt.ToUniversalTime().Ticks
+        }
+        $entry.DaemonWait = $null
+    }
     $status = if ($reason) { 'waiting' } else { 'busy' }
     if ($entry.Status -eq $status -and $entry.WaitingFor -eq $reason) { return $r }
     if (-not $entry.HookSnapshot) {
         $entry.HookSnapshot = @{}
         foreach ($name in 'Status','WaitingFor','Since','AlertAt','Unread') { $entry.HookSnapshot[$name] = $entry.$name }
     }
-    if ($entry.ApprovalBeforeHook) {
-        Restore-CodexApproval $entry
+    if ($entry.DaemonWait) {
+        Restore-CodexWait $entry
         $entry.WaitingFor = $reason
         $r.Changed = $true
         return $r
@@ -2374,9 +2381,9 @@ function Invoke-CodexMessage {
         $entry.Unread = $true
         $r.Alert = $true
     }
-    # hook が先なら補完は表示だけ。デーモンが先に通知した場合だけ次の許可要求と照合する。
-    if ($reason -eq 'approval' -and $r.Alert) {
-        $entry.ApprovalBeforeHook = @{ Since = $entry.Since; AlertAt = $entry.AlertAt; Unread = $entry.Unread }
+    # デーモンが通知した待ちを記憶し、再接続で同じ待ちなら既読と経過を戻す。
+    if ($reason -and $r.Alert) {
+        $entry.DaemonWait = @{ Reason = $reason; Since = $entry.Since; AlertAt = $entry.AlertAt; Unread = $entry.Unread }
     }
     $entry.WaitingFor = $reason
     $r.Changed = $true
@@ -2651,15 +2658,18 @@ function Update-CodexState {
         if (-not $s) { continue }
         $alive[$s.Key] = $true
         $entry = $script:State[$s.Key]
+        $sameHostApproval = $entry -and $s.At -gt $entry.CodexAt -and $s.Status -eq 'waiting' -and
+            $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon' -and
+            $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
+        # 解消済みの要求は再読しても表示に当てない。セッション自体は alive に残す。
+        if ($sameHostApproval -and $s.At -le $entry.ResolvedApprovalAt) { continue }
         if (-not $entry) {
             $entry = New-StateEntry -Key $s.Key -Status $s.Status -StartedAt $null -Now $Now
             $entry.Kind = 'codex'   # ウィンドウは、Codex のプロセスがターミナルの中にあるときだけ探す（Get-SessionWindowProcessId）
             $script:State[$s.Key] = $entry
             if ($entry.Unread) { $alert = $true }
         }
-        elseif ($entry.ApprovalBeforeHook -and $s.At -gt $entry.CodexAt -and $s.Status -eq 'waiting' -and
-            $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon' -and
-            $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart) {
+        elseif ($entry.DaemonWait.Reason -eq 'approval' -and $sameHostApproval) {
             # 接続中なら復元先だけを更新。切断中なら通知せずに hook の表示に移る。
             if ($entry.HookSnapshot) {
                 $entry.HookSnapshot = @{
@@ -2667,12 +2677,12 @@ function Update-CodexState {
                     AlertAt = $entry.AlertAt; Unread = $entry.Unread
                 }
             }
-            else { Restore-CodexApproval $entry }
-            $entry.ApprovalBeforeHook = $null
+            else { Restore-CodexWait $entry }
+            $entry.DaemonWait = $null
         }
         elseif ($entry.CodexAt -ne $s.At) {
             Restore-CodexHookStatus $entry
-            $entry.ApprovalBeforeHook = $null
+            $entry.DaemonWait = $null
             $changed = $false
             if ($s.Done -or $s.Status -eq 'waiting') {
                 # 許可要求は同じターンに続けて届く。新しい要求ごとに経過と通知をリセットする。
@@ -2689,6 +2699,7 @@ function Update-CodexState {
             }
             if ($changed) { $alert = $true }
         }
+        if ($entry.CodexAt -ne $s.At) { $entry.ResolvedApprovalAt = [long]0 }
         $entry.CodexAt = $s.At
         $entry.Cwd = $s.Cwd
         if (-not $entry.HookSnapshot) { $entry.WaitingFor = $s.WaitingFor }
