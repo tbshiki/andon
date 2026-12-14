@@ -4120,6 +4120,187 @@ foreach ($type in 'idle', 'notLoaded') {
     $r = Send-TestThreadType $client $t0.AddSeconds(2) $type
     Assert-Equal "$($r.Alert)|$($script:State['codex:t1'].Status)" 'False|busy' "${type}: 完了は hook に任せる"
 }
+# Codex は、自動のレビューに回す許可でも PermissionRequest の hook を動かす。連携がオンなら、デーモンに確かめてから知らせる（D-244）
+function Start-TestHold {
+    # 実行中のセッションに、許可要求の hook が届いて、預かったところまで進める
+    $script:State = @{}
+    $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
+    $held = Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(4) -HoldApproval
+    return "$held|$(Get-StatusLabel $script:State['codex:t1'])|$($script:State['codex:t1'].Unread)"
+}
+Assert-Equal (Start-TestHold) 'False|実行中|False' '確かめるまで、許可要求を知らせない'
+$entry = $script:State['codex:t1']
+Assert-Equal (Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(5) -HoldApproval) $false '預かっているあいだに同じ記録を読み直しても、知らせない'
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(8)) $false '5 秒たつまでは待つ'
+$r = Send-TestApproval $client $t0.AddSeconds(8)
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $entry)|$($entry.AlertAt -eq $t0.AddSeconds(8))" 'True|許可待ち|True' '本当に待っていれば、知らせる'
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(20)) $false '確かめたあとは、時間がたっても 2 回知らせない'
+Assert-Equal (Get-StatusLabel $entry) '許可待ち' '確かめた許可待ちを保つ'
+Disconnect-CodexDaemon
+Assert-Equal "$(Get-StatusLabel $entry)|$(Resolve-CodexHolds $t0.AddSeconds(21))" '許可要求|False' '確かめたあとで切れたら、hook の許可要求に戻す（知らせない）'
+
+$null = Start-TestHold
+$entry = $script:State['codex:t1']
+$r = Send-TestDaemonStatus $client $t0.AddSeconds(5)
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $entry)" 'False|実行中' '自動のレビューなら、知らせない'
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(30))|$(Get-StatusLabel $entry)" 'False|実行中' '自動のレビューなら、時間がたっても知らせない'
+Assert-Equal (Send-TestApproval $client $t0.AddSeconds(31)).Alert $true 'あとから本当の許可待ちになれば、知らせる'
+
+$null = Start-TestHold
+$null = Send-TestDaemonStatus $client $t0.AddSeconds(5)
+Assert-Equal (Update-CodexState @((New-AskRecord 10)) $t0.AddSeconds(12) -HoldApproval) $false '次の許可要求も、確かめるまで知らせない'
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(17)) $true '次の許可要求も、答えがなければ知らせる'
+
+$null = Start-TestHold
+$entry = $script:State['codex:t1']
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Get-StatusLabel $entry)|$($entry.Unread)|$($entry.AlertAt -eq $t0.AddSeconds(9))" 'True|許可要求|True|True' '答えがなければ、hook のとおり知らせる'
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(10)) $false '答えがないときも、知らせるのは 1 回'
+
+$null = Start-TestHold
+$entry = $script:State['codex:t1']
+Disconnect-CodexDaemon
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(5))|$(Get-StatusLabel $entry)|$($entry.Unread)" 'True|許可要求|True' '確かめる前に切れたら、すぐに知らせる'
+$null = Start-TestHold
+$null = Send-TestThreadType $client $t0.AddSeconds(5) 'notLoaded'
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(5)) $true '読めなければ、すぐに知らせる'
+$null = Start-TestHold
+Request-CodexRefresh $client $t0.AddSeconds(5)
+$req = ConvertFrom-Json (Read-Outbox $client)[0].Text
+$null = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @('somethingNew')) $t0.AddSeconds(5)
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(6))|$(Resolve-CodexHolds $t0.AddSeconds(9))" 'False|True' '知らない待ちは、確かめたことにしない'
+
+$null = Start-TestHold
+$entry = $script:State['codex:t1']
+$r = Send-TestThreadType $client $t0.AddSeconds(5) 'systemError'
+Assert-Equal "$($r.Alert)|$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Get-StatusLabel $entry)" 'True|False|エラー' '預かっているあいだにエラーで止まったら、エラーだけを知らせる'
+$null = Start-TestHold
+$entry = $script:State['codex:t1']
+$null = Update-CodexState @((New-TurnRecord 5 'a')) $t0.AddSeconds(6) -HoldApproval
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Get-StatusLabel $entry)" 'False|実行中' '確かめる前に次へ進んだら、知らせない'
+$null = Start-TestHold
+$entry = $script:State['codex:t1']
+Assert-Equal (Update-CodexState @((New-TurnRecord 5 'a' 'idle' -Done)) $t0.AddSeconds(6) -HoldApproval) $true '確かめる前に終わったら、完了を知らせる'
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Get-StatusLabel $entry)" 'False|完了' '完了のあとに、許可要求を知らせない'
+
+$script:State = @{}
+Assert-Equal (Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(4) -HoldApproval) $false '初めて見た許可要求も、確かめるまで知らせない'
+Assert-Equal "$((Send-TestApproval $client $t0.AddSeconds(5)).Alert)|$(Get-StatusLabel $script:State['codex:t1'])" 'True|許可待ち' '初めて見た許可要求も、確かめたら知らせる'
+$script:State = @{}
+$null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
+$null = Send-TestApproval $client $t0.AddSeconds(3)
+Assert-Equal "$(Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(4) -HoldApproval)|$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Get-StatusLabel $script:State['codex:t1'])" 'False|False|許可待ち' 'デーモンが先に知らせた許可待ちは、預からない'
+# 待っていないと答えたあとで切れても、知らせない
+$null = Start-TestHold
+$entry = $script:State['codex:t1']
+$null = Send-TestDaemonStatus $client $t0.AddSeconds(5)
+Disconnect-CodexDaemon
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(20))|$(Get-StatusLabel $entry)|$($null -eq $entry.HookSnapshot)" 'False|実行中|True' '待っていないと分かったあとで切れても、知らせない'
+$null = Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(21) -HoldApproval
+Assert-Equal "$($entry.WaitingFor)|$(Get-StatusLabel $entry)" '|実行中' '同じ記録を読み直しても、預かった状態を崩さない'
+# あとから本当に待ったときは、切れたら hook の許可要求に戻す
+$null = Send-TestApproval $client $t0.AddSeconds(22)
+Disconnect-CodexDaemon
+Assert-Equal (Get-StatusLabel $entry) '許可要求' 'あとから確かめた許可待ちも、切れたら許可要求に戻す'
+# ターンが終わっていれば（idle）、利用者を待っていない。完了は hook に任せる
+$null = Start-TestHold
+$null = Send-TestThreadType $client $t0.AddSeconds(5) 'idle'
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(20)) $false 'ターンが終わっていれば、許可要求を知らせない'
+# 答えがないので知らせたあとで、答えが届いた
+$null = Start-TestHold
+$entry = $script:State['codex:t1']
+$null = Resolve-CodexHolds $t0.AddSeconds(9)
+Assert-Equal "$((Send-TestApproval $client $t0.AddSeconds(10)).Alert)|$(Get-StatusLabel $entry)" 'False|許可待ち' '知らせたあとで確かめられても、2 回知らせない'
+# 預かる前に送った照会の答えは使わない
+$script:State = @{}
+$null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
+Request-CodexRefresh $client $t0.AddSeconds(3)
+$req = ConvertFrom-Json (Read-Outbox $client)[0].Text
+$null = Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(4) -HoldApproval
+$null = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @()) $t0.AddSeconds(5)
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(9)) $true '預かる前の照会の答えでは、待っていないことにしない'
+# 続けて届いても、待つ時間を延ばさない
+$null = Start-TestHold
+$null = Update-CodexState @((New-AskRecord 6)) $t0.AddSeconds(8) -HoldApproval
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(9)) $true '次の許可要求が続いても、5 秒を超えて預からない'
+# もう待ちを出しているときは、確かめるまで消さない
+$null = Update-CodexState @((New-AskRecord 12)) $t0.AddSeconds(14) -HoldApproval
+$entry = $script:State['codex:t1']
+Assert-Equal (Get-StatusLabel $entry) '許可要求' '出している許可要求を、確かめるあいだ消さない'
+Assert-Equal "$((Send-TestApproval $client $t0.AddSeconds(15)).Alert)|$(Get-StatusLabel $entry)" 'True|許可待ち' '出しているときも、次の要求を確かめたら知らせる'
+$null = Update-CodexState @((New-AskRecord 22)) $t0.AddSeconds(24) -HoldApproval
+$r = Send-TestDaemonStatus $client $t0.AddSeconds(25)
+Assert-Equal "$($r.Changed)|$($r.Alert)|$(Get-StatusLabel $entry)" 'True|False|実行中' '次の要求が自動のレビューなら、出していた許可待ちを消す'
+# 質問待ちのあいだに届いたとき
+$script:State = @{}
+$null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestDaemonStatus $client $t0.AddSeconds(2) @('waitingOnUserInput')
+$null = Update-CodexState @((New-AskRecord 3)) $t0.AddSeconds(5) -HoldApproval
+Assert-Equal (Get-StatusLabel $entry) '質問待ち' '預かるあいだも、質問待ちを残す'
+$r = Send-TestDaemonStatus $client $t0.AddSeconds(6) @('waitingOnUserInput')
+Assert-Equal "$($r.Alert)|$(Resolve-CodexHolds $t0.AddSeconds(20))|$(Get-StatusLabel $entry)" 'False|False|質問待ち' '質問待ちのままなら、もう一度知らせない'
+# サブエージェントの許可要求は、親の状態では確かめられない
+$script:State = @{}
+$null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
+$entry = $script:State['codex:t1']
+Assert-Equal (Update-CodexState @((New-AskRecord 2 -Agent)) $t0.AddSeconds(4) -HoldApproval) $true 'サブエージェントの許可要求は、預からずに知らせる'
+$null = Update-CodexState @((New-AskRecord 5)) $t0.AddSeconds(7) -HoldApproval
+$r = Send-TestDaemonStatus $client $t0.AddSeconds(8)
+Assert-Equal "$($r.Alert)|$(Resolve-CodexHolds $t0.AddSeconds(20))|$(Get-StatusLabel $entry)" 'False|False|許可要求' '親の要求が自動のレビューでも、サブエージェントの許可要求を消さない'
+foreach ($kind in 'vscode', 'terminal') {
+    $script:State = @{}
+    Assert-Equal (Update-CodexState @((New-AskRecord 2 $kind)) $t0.AddSeconds(4) -HoldApproval) $true "${kind}: 確かめられないので、すぐに知らせる"
+}
+$script:State = @{}
+Assert-Equal (Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(4)) $true '連携がオフなら、すぐに知らせる'
+# 確かめられる見込みがあるときだけ、預かる
+$script:NextDaemonTry = [datetime]::MinValue
+$script:UseDaemon = $false
+Assert-Equal (Test-CodexHoldReady $t0) $false '連携がオフなら、預からない'
+$script:UseDaemon = $true
+Assert-Equal (Test-CodexHoldReady $t0) $true '連携がオンなら、預かる'
+$script:NextDaemonTry = $t0.AddSeconds(20)
+Assert-Equal (Test-CodexHoldReady $t0) $false 'つなぎ直すまで間があれば、預からない'
+$script:UseDaemon = $false
+$script:NextDaemonTry = [datetime]::MinValue
+# 配線。Update-Codex は境目より後ろにあるので、文を読み込んで、本物の記録のファイルで動かす
+$holdDir = Join-Path ([IO.Path]::GetTempPath()) ('andon-hold-' + [guid]::NewGuid().ToString('N'))
+try {
+    $null = New-Item -ItemType Directory -Path $holdDir
+    . ([scriptblock]::Create((Get-AndonFunctionText 'Update-Codex')))
+    $FallbackSec = 30
+    $script:CodexStateDir = $holdDir
+    foreach ($on in $true, $false) {
+        $script:UseDaemon = $on
+        $script:NextDaemonTry = [datetime]::MinValue
+        $script:CodexSignature = $null
+        $script:NextCodexCheck = [datetime]::MinValue
+        $script:State = @{}
+        $wall = Get-Date
+        $record = New-CodexRecord 't1' 'waiting' (Get-TestTicks $wall) -WaitingFor 'permission prompt'
+        [IO.File]::WriteAllText((Join-Path $holdDir 't1.json'), (ConvertTo-Json $record), (New-Object Text.UTF8Encoding($false)))
+        $r = Update-Codex -Now $wall
+        Assert-Equal "$($r.Alert)|$(Get-StatusLabel $script:State['codex:t1'])" $(if ($on) { 'False|実行中' } else { 'True|許可要求' }) "Update-Codex は、連携の設定に合わせて預かる（$on）"
+    }
+}
+finally {
+    Remove-Item -LiteralPath $holdDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item Function:\Update-Codex -ErrorAction SilentlyContinue
+    $script:CodexStateDir = $null
+}
+$holdCall = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Resolve-CodexHolds' }, $true))
+Assert-Equal $holdCall.Count 1 'Resolve-CodexHolds を呼ぶのは、timer の 1 か所'
+if ($holdCall.Count -eq 1) {
+    $try = $holdCall[0].Parent
+    while ($try -and $try -isnot [System.Management.Automation.Language.TryStatementAst]) { $try = $try.Parent }
+    Assert-True ($try.Extent.Text -notmatch 'Update-CodexDaemon|Update-Codex |claude') '預かりの片付けは、ほかの失敗に巻き込まれない'
+    $siblings = @($try.Parent.Statements)
+    $at = [array]::IndexOf($siblings, $try)
+    Assert-True ($at -gt 0 -and $siblings[$at - 1].Extent.Text -match 'Update-CodexDaemon') '預かりの片付けは、デーモンの答えを読んだすぐあとに行う'
+    Assert-True (@($siblings[0..($at - 1)] | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] }).Count -eq 0) '預かりの片付けの前に、途中で戻る処理を置かない'
+    Assert-True ($try.Extent.Text -match 'Invoke-Alert') '預かりの片付けで、知らせる'
+}
+$script:State = @{}
 # 本物のパイプで、最後までやり取りする。Windows PowerShell 5.1 の FileStream は、書いたものを溜めて送らないことがあり、
 # MemoryStream のテストでは気付けない。proxy の代わりに、決まった答えを返すスクリプトを動かす
 $pipeDir = Join-Path ([IO.Path]::GetTempPath()) ('andon-pipe-' + [guid]::NewGuid().ToString('N'))

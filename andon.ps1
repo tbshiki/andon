@@ -163,6 +163,8 @@ function New-StateEntry {
         Sdk = $null   # 拡張機能のパネルなど、ターミナルではなく SDK から動かしているか。$null は未判定
         StartedAt = $StartedAt
         HookSnapshot = $null; DaemonWait = $null; ResolvedApprovalAt = [long]0
+        # 知らせる前に預かっている、Codex の許可要求。Until まで待つ。Answered は、利用者を待っていないと分かったか（D-244）
+        ApprovalHold = $null
         # Codex のセッションの、最後に当てたイベントのターンと、エラーで止まったと分かった照会を始めた時刻（UTC の Ticks）、
         # エラーのあとも進んだので systemError を使わないターン（Invoke-CodexMessage。D-242）
         CodexTurn = ''; ErrorAskedAt = [long]0; ErrorSkipTurn = ''
@@ -2313,6 +2315,8 @@ function Request-CodexRefresh {
 
 function Restore-CodexHookStatus {
     param($Entry)
+    # 確かめる前に切れたか、読めなかった許可要求は、hook のとおりに出す（Resolve-CodexHolds）
+    if ($Entry.ApprovalHold -and -not $Entry.ApprovalHold.Answered) { $Entry.ApprovalHold.Until = [datetime]::MinValue }
     if (-not $Entry.HookSnapshot) { return }
     # 補完中に確認された要求を、切断や照会エラーで未確認に戻さない。
     if (-not $Entry.Unread) { $Entry.HookSnapshot.Unread = $false }
@@ -2328,6 +2332,36 @@ function Restore-CodexWait {
     $Entry.Since = $Entry.DaemonWait.Since
     $Entry.AlertAt = $Entry.DaemonWait.AlertAt
     $Entry.Unread = $Entry.DaemonWait.Unread
+}
+
+# 許可要求の hook が届いてから、デーモンの答えを待つ時間（秒）。過ぎたら、hook のとおりに知らせる（D-244）
+$script:CodexHoldSec = 5
+
+function Test-CodexHoldReady {
+    <# 共有デーモンに、すぐに確かめられる見込みがあるか。なければ、許可要求を預からずに知らせる #>
+    param([datetime]$Now)
+    return [bool]($script:UseDaemon -and ($script:DaemonConnection -or $Now -ge $script:NextDaemonTry))
+}
+
+function Resolve-CodexHolds {
+    <# 預かっている許可要求のうち、確かめられなかったもの（時間が過ぎた、切れた、読めない）を、hook のとおりに出す。
+       知らせるものがあれば $true。知らせないより、余分に知らせるほうを選ぶ #>
+    param([datetime]$Now)
+    $alert = $false
+    foreach ($entry in $script:State.Values) {
+        $hold = $entry.ApprovalHold
+        if (-not $hold -or $hold.Answered -or $Now -lt $hold.Until) { continue }
+        $entry.ApprovalHold = $null
+        $entry.HookSnapshot = $null
+        $entry.DaemonWait = $null
+        $entry.Status = 'waiting'
+        $entry.WaitingFor = 'permission prompt'
+        $entry.Since = $Now
+        $entry.AlertAt = $Now
+        $entry.Unread = $true
+        $alert = $true
+    }
+    return $alert
 }
 
 function Invoke-CodexMessage {
@@ -2360,6 +2394,8 @@ function Invoke-CodexMessage {
     $failed = -not $m.error -and $thread.id -ceq $tid -and $thread.status.type -ceq 'systemError'
     if ($failed -and $entry.ErrorSkipTurn -and $entry.ErrorSkipTurn -ceq $entry.CodexTurn) { $failed = $false }
     if (-not $failed -and ($m.error -or $thread.id -cne $tid -or $thread.status.type -ne 'active')) {
+        # ターンが終わっていれば、利用者を待っていない
+        if ($entry.ApprovalHold -and -not $m.error -and $thread.id -ceq $tid -and $thread.status.type -ceq 'idle') { $entry.ApprovalHold.Answered = $true }
         $r.Changed = $null -ne $entry.HookSnapshot
         Restore-CodexHookStatus $entry
         return $r
@@ -2383,6 +2419,7 @@ function Invoke-CodexMessage {
         # 利用上限などのエラーでターンが終わると、Codex は Stop の hook を動かさない。ターンは終わっているので、待ちと違って、
         # 切れても hook の状態（実行中）に戻さず、次の hook まで残す（D-242）
         $entry.HookSnapshot = $null
+        $entry.ApprovalHold = $null
         $entry.ErrorAskedAt = $req.SentAt.ToUniversalTime().Ticks
         $entry.Status = 'error'
         $entry.WaitingFor = ''
@@ -2392,6 +2429,27 @@ function Invoke-CodexMessage {
         $r.Changed = $true
         $r.Alert = $true
         return $r
+    }
+    # 預かっていた許可要求に、答えが出た。Codex は、自動のレビューに回す許可でも hook を動かすので、待っていなければ知らせない（D-244）
+    if ($entry.ApprovalHold) {
+        if ($reason -eq 'approval') {
+            # 下で、新しい待ちとして知らせる。切れたときは、hook の許可要求に戻す
+            $entry.ApprovalHold = $null
+            $entry.HookSnapshot = @{ Status = 'waiting'; WaitingFor = 'permission prompt'; Since = $Now; AlertAt = $Now; Unread = $true }
+            $entry.Status = 'busy'
+            $entry.WaitingFor = ''
+        }
+        else {
+            # あとから本当に待つことがあるので（ほかの hook が終わるのを待っているなど）、預かった記録は残す
+            $entry.ApprovalHold.Answered = $true
+            if (-not $reason -and -not $entry.AgentAsk) {
+                $r.Changed = $entry.Status -ne 'busy'
+                [void](Set-EntryStatus -Entry $entry -Status 'busy' -Now $Now)
+                $entry.WaitingFor = ''
+                $entry.HookSnapshot = $null
+                return $r
+            }
+        }
     }
     # サブエージェントの許可要求は、親のセッションの ID で届くが、デーモンの印はサブエージェントのスレッドに付く。親が待っていなくても
     # 解けたとは分からないので、hook の状態に戻すだけにする
@@ -2696,8 +2754,9 @@ function Update-CodexState {
        一覧にない Codex のセッションは消す。Claude のセッションには触れない。
        完了（Stop）は、前の状態によらず未確認にする（PostToolUse を使わないので、許可したあとのターンの終わりも、待ちから
        待機に見えるため）。中断（Interrupt）は既読にする（手元で止めたので）。VS Code の拡張機能のセッションは、
-       待機なら一覧に出さない（Sdk。D-112） #>
-    param([object[]]$Sessions, [datetime]$Now)
+       待機なら一覧に出さない（Sdk。D-112）。$HoldApproval なら、共有デーモンの許可要求は、知らせずに預かる。デーモンの答え
+       （Invoke-CodexMessage）か、時間切れ（Resolve-CodexHolds）で知らせる。サブエージェントのものは、確かめられないので預からない #>
+    param([object[]]$Sessions, [datetime]$Now, [switch]$HoldApproval)
     $alert = $false
     $alive = @{}
     foreach ($s in $Sessions) {
@@ -2717,8 +2776,17 @@ function Update-CodexState {
             $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
         # 解消済みの要求は再読しても表示に当てない。セッション自体は alive に残す。
         if ($sameHostApproval -and $s.At -le $entry.ResolvedApprovalAt) { continue }
+        $hold = $null
+        if ($HoldApproval -and $s.Status -eq 'waiting' -and $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon' -and -not $s.Agent) {
+            $hold = @{ Until = $Now.AddSeconds($script:CodexHoldSec); Answered = $false }
+            # 続けて届いても、待つ時間を延ばさない
+            if ($entry.ApprovalHold -and -not $entry.ApprovalHold.Answered) { $hold.Until = $entry.ApprovalHold.Until }
+        }
+        if ($entry -and $entry.CodexAt -ne $s.At) { $entry.ApprovalHold = $null }
         if (-not $entry) {
-            $entry = New-StateEntry -Key $s.Key -Status $s.Status -StartedAt $null -Now $Now
+            $status = if ($hold) { 'busy' } else { $s.Status }
+            $entry = New-StateEntry -Key $s.Key -Status $status -StartedAt $null -Now $Now
+            $entry.ApprovalHold = $hold
             $entry.Kind = 'codex'   # ウィンドウは、Codex のプロセスがターミナルの中にあるときだけ探す（Get-SessionWindowProcessId）
             $script:State[$s.Key] = $entry
             if ($entry.Unread) { $alert = $true }
@@ -2746,6 +2814,16 @@ function Update-CodexState {
             }
             else { [void](Set-EntryStatus -Entry $entry -Status 'busy' -Now $Now) }
         }
+        elseif ($hold -and $entry.CodexAt -ne $s.At) {
+            # もう待ちを出しているなら、確かめるまで消さない
+            if (-not $sameHostApproval -or $entry.Status -ne 'waiting') {
+                Restore-CodexHookStatus $entry
+                $entry.DaemonWait = $null
+                [void](Set-EntryStatus -Entry $entry -Status 'busy' -Now $Now)
+                $entry.WaitingFor = ''
+            }
+            $entry.ApprovalHold = $hold
+        }
         elseif ($entry.CodexAt -ne $s.At) {
             Restore-CodexHookStatus $entry
             $entry.DaemonWait = $null
@@ -2772,9 +2850,10 @@ function Update-CodexState {
         if ($s.At -gt $entry.ResolvedApprovalAt) { $entry.ResolvedApprovalAt = [long]0 }
         $entry.CodexAt = $s.At
         $entry.CodexTurn = $s.Turn
-        $entry.AgentAsk = $s.Agent
+        # 親の許可要求を預かっているあいだは、その前に出したサブエージェントの許可要求の印を残す
+        $entry.AgentAsk = $s.Agent -or ($entry.ApprovalHold -and $entry.AgentAsk)
         $entry.Cwd = $s.Cwd
-        if (-not $entry.HookSnapshot) { $entry.WaitingFor = $s.WaitingFor }
+        if (-not $entry.HookSnapshot -and -not $entry.ApprovalHold) { $entry.WaitingFor = $s.WaitingFor }
         $entry.Sdk = ($s.HostKind -eq 'vscode')
         # 同じセッション ID でも再開先のプロセスが違えば、所属を調べ直す。
         if ($entry.HostPid -ne $s.HostPid -or $entry.HostStart -ne $s.HostStart -or $entry.HostKind -ne $s.HostKind) {
@@ -3823,7 +3902,7 @@ function Update-Codex {
     # 読むあいだに消した記録があれば、署名は次の回に変わり、もう一度読む（害はない）
     $script:CodexSignature = $sig
     $script:NextCodexCheck = $Now.AddSeconds($FallbackSec)
-    $r.Alert = Update-CodexState -Sessions $sessions -Now $Now
+    $r.Alert = Update-CodexState -Sessions $sessions -Now $Now -HoldApproval:(Test-CodexHoldReady $Now)
     $r.Changed = $true
     return $r
 }
@@ -5386,6 +5465,14 @@ $timer.Add_Tick({
                 Disconnect-CodexDaemon
                 $script:NextDaemonTry = $now.AddSeconds(30)
             }
+            # 預かった許可要求のうち、デーモンに確かめられなかったもの。上で失敗しても、知らせ損ねない（D-244）
+            try {
+                if (Resolve-CodexHolds $now) {
+                    Update-ListView
+                    Invoke-Alert -Now $now
+                }
+            }
+            catch { }
             # Orca のリモートのセッション。失敗しても、ほかのセッションの表示は続ける
             try {
                 $remote = Update-OrcaRemote -Now $now
