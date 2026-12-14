@@ -3017,6 +3017,10 @@ finally {
 # ---------------------------------------------------------------------------
 Write-Host '== Codex の hook（andon-codex-hook.ps1）: イベントの当てはめ'
 $t0 = [datetime]'2026-01-01T00:00:00'
+Assert-Equal (Test-ClaudePollDue '' 'changed' $null $t0 $t0) $false 'Codex 単独では期限が来ても claude を起動しない'
+Assert-True (Test-ClaudePollDue 'claude.exe' 'a' 'a' $t0 $t0) 'Claude があれば定期取得する'
+Assert-True (Test-ClaudePollDue 'claude.exe' 'b' 'a' $t0 $t0.AddSeconds(1)) 'ファイルの変更で Claude を取得する'
+Assert-Equal (Test-ClaudePollDue 'claude.exe' 'a' 'a' $t0 $t0.AddSeconds(1)) $false '変化がなければ期限まで待つ'
 function New-HookPayload {
     param([string]$EventName, [string]$Session = 's1', [string]$Turn = 't1', [hashtable]$Extra = @{})
     $o = [ordered]@{ session_id = $Session; hook_event_name = $EventName; cwd = 'C:\work\c1'; turn_id = $Turn }

@@ -2,7 +2,7 @@
 
 <img src="assets/andon-192.png" alt="警戒・軽快・リラックスの猫を描いた三色の積層灯" width="96">
 
-Claude Code を複数動かしているときに、**入力を待っているセッションを一覧し、クリック 1 回でそのウィンドウへ移る**ための、Windows 向けの小さなウィンドウです。VS Code の統合ターミナルや拡張機能のパネルのほか、Windows Terminal や cmd、PowerShell のウィンドウで起動したセッションも一覧に出ます。設定すれば、Codex（OpenAI の Codex CLI）のセッションも一覧に出ます（下の「[Codex のセッション](#codex-のセッション)」）。
+Claude Code や Codex を動かしているときに、**入力を待っているセッションを一覧し、クリック 1 回でそのウィンドウへ移る**ための、Windows 向けの小さなウィンドウです。VS Code の統合ターミナルや拡張機能のパネルのほか、Windows Terminal や cmd、PowerShell のウィンドウで起動したセッションも一覧に出ます。設定すれば、Codex（OpenAI の Codex CLI）のセッションも一覧に出ます（下の「[Codex のセッション](#codex-のセッション)」）。
 
 全部のウィンドウを巡回して終わったものを目で探す代わりに、許可待ち・質問待ち・完了したセッションが色付きで上に並びます。名前は、工場で各工程の状態を並べて表示し、助けが必要な工程が点灯する表示盤「アンドン」から取りました。
 
@@ -45,7 +45,7 @@ Claude Code を複数動かしているときに、**入力を待っているセ
 
 - Windows 10 / 11
 - Windows PowerShell 5.1 または PowerShell 7
-- Claude Code（`claude agents --json` が対話セッションの `status` を返すバージョン。動作確認は 2.1.318）
+- Claude Code（Codex だけを使う場合は不要。`claude agents --json` が対話セッションの `status` を返すバージョン。動作確認は 2.1.318）
 - VS Code（なくても動きます。VS Code の中のセッションを開くときに使い、`code` コマンドを手がかりに `Code.exe` を探します。探すのは andon を起動したときだけなので、andon を起動したあとに VS Code をインストールしたときは、andon を起動し直してください）
 - Codex CLI（なくても動きます。Codex のセッションも一覧に出すときに使います。hooks が使えるバージョン。動作確認は 0.167.0）
 
@@ -53,7 +53,7 @@ Claude Code は、VS Code の統合ターミナル、Windows Terminal、cmd や 
 
 ### Codex のセッション
 
-Codex CLI（`codex`）を使っていれば、Codex のセッションも一覧に出せます。Codex がなくても andon は動きます。Claude Code は今までどおり必要です。
+Codex CLI（`codex`）を使っていれば、Codex のセッションも一覧に出せます。Codex がなくても andon は動きます。Claude Code がなくても起動できます。起動時に `claude` が見つからなければ、Claude Code の監視を省きます。
 
 1. トレイのアイコンを右クリックして、「Codex の状態を出す」を選びます。Codex の hooks の設定（`~/.codex/hooks.json`）に、andon の hook を足します。ほかの hook は変えません。書き換える前に、`hooks.json.andon-backup` に写しを作ります。
 2. ターミナルで `codex` を起動し、`/hooks` を開いて、andon の hook（`andon-codex-hook.ps1` を動かすもの）を信頼します。Codex は、信頼していない hook を動かしません。

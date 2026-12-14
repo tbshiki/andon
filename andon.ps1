@@ -433,6 +433,11 @@ function Get-ClaudeConfigDir {
     return Join-Path $env:USERPROFILE '.claude'
 }
 
+function Test-ClaudePollDue {
+    param([string]$ClaudeExe, [string]$Signature, $Previous, [datetime]$Now, [datetime]$NextPoll)
+    return [bool]$ClaudeExe -and ($Signature -ne $Previous -or $Now -ge $NextPoll)
+}
+
 function Get-SessionSignature {
     <# sessions/*.json の名前と更新時刻だけで作る署名。中身は読まない。*.key は対象にしない #>
     param([string]$Path)
@@ -2757,10 +2762,6 @@ catch { }
 
 $script:ClaudeExe = (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 $script:CodeCmd = Find-CodeCmd
-if (-not $script:ClaudeExe) {
-    [void][System.Windows.Forms.MessageBox]::Show('claude が PATH に見つかりません。', 'andon')
-    return
-}
 # VS Code（code.cmd）は、なくても起動する。クリックで VS Code を開けないだけ（ターミナルのウィンドウは前面に出せる）
 $script:CodeExe = Find-CodeExe -CodeCmd $script:CodeCmd
 $script:SessionsDir = Join-Path (Get-ClaudeConfigDir) 'sessions'
@@ -4821,12 +4822,13 @@ $timer.Add_Tick({
                 return
             }
 
-            $sig = Get-SessionSignature -Path $script:SessionsDir
-            if ($sig -ne $script:LastSignature -or $now -ge $script:NextPoll) {
+            $sig = if ($script:ClaudeExe) { Get-SessionSignature -Path $script:SessionsDir } else { '' }
+            if (Test-ClaudePollDue $script:ClaudeExe $sig $script:LastSignature $now $script:NextPoll) {
                 $script:LastSignature = $sig
                 Start-Poll
                 return
             }
+            if (-not $script:ClaudeExe) { $lblStatus.Text = 'Claude Code なし' }
             if ($now -ge $script:NextRender) {
                 Update-ListView   # 経過時間の表示だけ更新する
                 $script:NextRender = $now.AddSeconds(5)
