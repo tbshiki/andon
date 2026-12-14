@@ -4002,6 +4002,85 @@ Assert-Equal (Update-CodexState @($late) $t0.AddSeconds(8)) $false '解けた許
 Assert-Equal $entry.Status 'busy' '解けた許可要求で、実行中から戻さない'
 $script:State = @{}
 
+# 利用上限などのエラーでターンが終わると、Codex は Stop の hook を動かさない。共有デーモンの systemError で知る（D-242）
+function Send-TestThreadType {
+    param($Client, [datetime]$Now, [string]$Type)
+    Request-CodexRefresh $Client $Now
+    $request = ConvertFrom-Json (Read-Outbox $Client)[0].Text
+    return Invoke-CodexMessage $Client (New-ThreadResult $request.id 't1' $Type) $Now
+}
+function New-TurnRecord {
+    param([int]$Sec, [string]$Turn, [string]$Status = 'busy', [switch]$Done)
+    $record = New-CodexRecord 't1' $Status (Get-TestTicks $t0.AddSeconds($Sec)) -Done:$Done
+    $record.Turn = $Turn
+    return ConvertTo-CodexSession $record
+}
+$script:State = @{}
+$null = Update-CodexState @((New-TurnRecord 1 'a')) $t0.AddSeconds(3)
+$entry = $script:State['codex:t1']
+$r = Send-TestThreadType $client $t0.AddSeconds(4) 'systemError'
+Assert-Equal "$($r.Changed)|$($r.Alert)|$($entry.Status)|$($entry.Unread)|$($entry.Since -eq $t0.AddSeconds(4))" 'True|True|error|True|True' 'エラーで止まったことを通知する'
+Assert-Equal "$(Get-StatusLabel $entry)|$(Get-Rank $entry)|$(Get-AlertLevel @($entry))" 'エラー|0|waiting' 'エラーは待ちと同じ赤で、「エラー」と出す'
+$notice = Get-AlertNotice -Entries @($entry) -Now $t0.AddSeconds(4)
+Assert-Equal "$($notice.Title)|$($notice.Text)" 'Codex でエラーが起きました|エラー: t1' 'エラーの通知の題'
+Assert-Equal @(Get-CodexDaemonEntries).Count 0 '止まったセッションは、もうデーモンに尋ねない'
+$null = Clear-GroupUnread -Entries @($entry) -Group (Get-EntryGroup $entry)
+Assert-Equal $entry.Unread $true '「表示しない」から戻しても、エラーは待ちと同じく未確認のまま'
+$entry.Unread = $false
+Assert-Equal (Get-Rank $entry) 0 '確認したあとも、次のプロンプトまで赤のまま'
+Assert-Equal (Update-CodexState @((New-TurnRecord 1 'a')) $t0.AddSeconds(5)) $false '同じ記録を読み直しても通知しない'
+Assert-Equal "$($entry.Status)|$($entry.Unread)" 'error|False' '同じ記録を読み直しても、エラーと既読を保つ'
+Disconnect-CodexDaemon
+Assert-Equal $entry.Status 'error' '切れても、終わったターンを実行中に戻さない'
+Assert-Equal (Update-CodexState @((New-TurnRecord 2 'a')) $t0.AddSeconds(6)) $false 'エラーより前の hook が遅れて届いても通知しない'
+Assert-Equal "$($entry.Status)|$($entry.Unread)" 'error|False' 'エラーより前の hook で、エラーを消さない'
+# 上限のまま次のプロンプトを送り、すぐにまた止まる。モデル呼び出しの hook は、エラーのあとに届く
+$null = Update-CodexState @((New-TurnRecord 20 'b')) $t0.AddSeconds(22)
+Assert-Equal "$($entry.Status)|$($entry.Unread)" 'busy|False' '次のプロンプトで実行中に戻す'
+Assert-True (Send-TestThreadType $client $t0.AddSeconds(23) 'systemError').Alert '次のターンのエラーは、もう一度通知する'
+Assert-Equal (Update-CodexState @((New-TurnRecord 21 'b')) $t0.AddSeconds(24)) $false '次のターンの遅れた hook でも通知しない'
+Assert-Equal $entry.Status 'error' '次のターンの遅れた hook でも、エラーを消さない'
+# 進行中のターンへの割り込みを断ったときなどは、ターンが続いていても systemError になる。進んだと分かったら、そのターンでは使わない
+$null = Update-CodexState @((New-TurnRecord 30 'b')) $t0.AddSeconds(32)
+Assert-Equal $entry.Status 'busy' '同じターンが進んだら、エラーを取り消す'
+$r = Send-TestThreadType $client $t0.AddSeconds(33) 'systemError'
+Assert-Equal "$($r.Changed)|$($r.Alert)|$($entry.Status)" 'False|False|busy' '進んだターンの systemError は、繰り返し通知しない'
+$null = Update-CodexState @((New-TurnRecord 34 'b')) $t0.AddSeconds(36)
+Assert-Equal (Send-TestThreadType $client $t0.AddSeconds(37) 'systemError').Alert $false 'そのターンが続くあいだ、通知しない'
+Assert-Equal (Update-CodexState @((New-TurnRecord 38 'b' 'idle' -Done)) $t0.AddSeconds(40)) $true 'そのターンの完了は通知する'
+$null = Update-CodexState @((New-TurnRecord 50 'c')) $t0.AddSeconds(52)
+Assert-True (Send-TestThreadType $client $t0.AddSeconds(53) 'systemError').Alert 'その次のターンのエラーは通知する'
+Assert-Equal (Update-CodexState @((New-TurnRecord 51 'c' 'idle' -Done)) $t0.AddSeconds(54)) $true 'エラーのあとに完了が届いたら、完了にする'
+Assert-Equal (Get-StatusLabel $entry) '完了' '完了の hook は、起動した時刻によらず使う'
+# 待ちを補っているあいだに止まる
+$script:State = @{}
+$null = Update-CodexState @((New-TurnRecord 1 'a')) $t0.AddSeconds(3)
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(4)
+Assert-True (Send-TestThreadType $client $t0.AddSeconds(8) 'systemError').Alert '許可のあとのエラーを通知する'
+Disconnect-CodexDaemon
+Assert-Equal "$($entry.Status)|$($entry.HookSnapshot)|$($entry.DaemonWait)" 'error||' '補っていた待ちは残さない'
+$stale = New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(3)) -WaitingFor 'permission prompt'
+Assert-Equal (Update-CodexState @($stale) $t0.AddSeconds(9)) $false '解けた許可要求の hook が遅れて届いても通知しない'
+Assert-Equal $entry.Status 'error' '解けた許可要求の hook で、エラーを消さない'
+$moved = New-TurnRecord 5 'a'
+$moved.HostStart = 88
+$null = Update-CodexState @($moved) $t0.AddSeconds(10)
+Assert-Equal $entry.Status 'busy' '再開先のプロセスの hook なら、時刻によらず実行中にする'
+# 待機や読み込みなしは、エラーにしない
+foreach ($type in 'idle', 'notLoaded') {
+    $script:State = @{}
+    $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
+    $r = Send-TestThreadType $client $t0.AddSeconds(2) $type
+    Assert-Equal "$($r.Alert)|$($script:State['codex:t1'].Status)" 'False|busy' "${type}: 完了は hook に任せる"
+}
+# Claude Code と Orca の、知らない状態の error は、これまでどおり知らせない
+$script:State = @{}
+Assert-Equal (Update-SessionState -Sessions @((New-Session 1 'error')) -Now $t0) $false 'Claude の知らない状態は通知しない'
+Assert-Equal "$(Get-Rank $script:State['1'])|$(Get-StatusLabel $script:State['1'])" '3|error' 'Claude の知らない状態は、そのまま出す'
+Assert-Equal (ConvertTo-CodexSession (New-CodexRecord 't1' 'busy' 1)).Turn 't' '記録のターンの ID を読む'
+$script:State = @{}
+
 Write-Host '== Orca のリモートのセッション（D-141、D-143、D-145、D-147）'
 # 例の値は作りもの。ペアリング先の ID、区画、パス、名前に、実在のものを書かない
 $envA = '11111111-2222-3333-4444-555555555555'

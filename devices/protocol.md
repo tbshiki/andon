@@ -62,7 +62,7 @@ Each item of `rows`:
 | Field | Meaning |
 | --- | --- |
 | `key` | Identifies the session |
-| `rank` | 0: waiting, 1: done, 2: busy, 3: idle |
+| `rank` | 0: waiting or stopped on an error, 1: done, 2: busy, 3: idle |
 | `style` | Row color: the number 0 to 3 as in `rank`, or `"shell"` |
 | `label` | Text of the status |
 | `agent` | Text of the agent mark, such as `Claude` or `Codex` |

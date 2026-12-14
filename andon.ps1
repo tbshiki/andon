@@ -20,7 +20,7 @@
     （共有のデーモンや VS Code の拡張機能で動いていなければ）、Claude のセッションと同じく、そのウィンドウを探して前面に出す。
     VS Code の拡張機能のセッションは、待機なら出さない。
 
-    - waiting（許可待ち・質問待ち）を赤、busy から idle か shell に変わった未確認のもの（完了）を黄で上に並べる。
+    - waiting（許可待ち・質問待ち）と Codex のエラーを赤、busy から idle か shell に変わった未確認のもの（完了）を黄で上に並べる。
       busy（実行中）の行は薄い緑にする。shell は、確認したあとは、実行中より白っぽい緑で「シェル実行中」と出す（並びは実行中と同じ）。
     - shell のセッションで、裏のシェルの全部の下に TCP で待ち受けるプロセス（dev サーバー）があれば、確認したあとは「待機（サーバー）」として
       待機と同じに出す。トレイのメニューの「dev サーバーは待機として出す」で切り替え（既定はオン。HKCU に覚える）、行の右クリックの
@@ -30,7 +30,7 @@
     - VS Code の拡張機能のパネルなど、SDK から動かしているセッションは、待機中（確認済み）なら出さない。
       拡張機能は、パネルを閉じても claude を終了させず、待機中のまま残すため。
     - タスクバーには出さず、通知領域（タスクトレイ）のアイコンの色で状態を示す。
-      待ちがあれば赤、完了があれば黄、全部が実行中なら緑、それ以外（実行中と待機が混ざる、0 件など）は灰。
+      待ちかエラーがあれば赤、完了があれば黄、全部が実行中なら緑、それ以外（実行中と待機が混ざる、0 件など）は灰。
       × で閉じるとトレイに隠れる。終了はトレイの右クリックのメニューから行う。
     - トレイのメニューの「ログオン時に起動」で、スタートアップのショートカットを作ったり消したりする。
       インストールした andon だけで出す。チェックは、ショートカットがあり、タスク マネージャーで無効にしていないこと。
@@ -163,6 +163,9 @@ function New-StateEntry {
         Sdk = $null   # 拡張機能のパネルなど、ターミナルではなく SDK から動かしているか。$null は未判定
         StartedAt = $StartedAt
         HookSnapshot = $null; DaemonWait = $null; ResolvedApprovalAt = [long]0
+        # Codex のセッションの、最後に当てたイベントのターンと、エラーで止まったと分かった照会を始めた時刻（UTC の Ticks）、
+        # エラーのあとも進んだので systemError を使わないターン（Invoke-CodexMessage。D-242）
+        CodexTurn = ''; ErrorAskedAt = [long]0; ErrorSkipTurn = ''
         CodexAt = $null   # Codex のセッションの、最後に当てたイベントの時刻（Update-CodexState）
         # Codex のセッションの、Codex のプロセス（PID と起動時刻（UTC の Ticks））と、その種類（terminal、daemon、vscode）
         HostPid = 0; HostStart = [long]0; HostKind = ''
@@ -305,9 +308,15 @@ function Update-SessionState {
     return $alert
 }
 
+function Test-EntryError {
+    <# エラーで止まった Codex のセッションか（共有デーモンで分かる。D-102、D-242）。Claude Code と Orca が返す知らない状態の error とは分ける #>
+    param($Entry)
+    return $Entry.Kind -eq 'codex' -and $Entry.Status -eq 'error'
+}
+
 function Get-Rank {
     param($Entry)
-    if ($Entry.Status -eq 'waiting') { return 0 }
+    if ($Entry.Status -eq 'waiting' -or (Test-EntryError $Entry)) { return 0 }
     if (($Entry.Status -eq 'idle' -or $Entry.Status -eq 'shell') -and $Entry.Unread) { return 1 }
     # 確認したあとも裏のシェルが動いていれば、実行中と同じに並べ、トレイでも実行中と数える（D-169）。行の色は Get-RowStyle。
     # 待機として出すもの（dev サーバーなど。ShellIdle。D-171、D-172）は、待機と同じ
@@ -333,7 +342,10 @@ function Get-StatusLabel {
             return 'シェル実行中'
         }
         'busy' { return '実行中' }
-        default { return [string]$Entry.Status }
+        default {
+            if (Test-EntryError $Entry) { return 'エラー' }
+            return [string]$Entry.Status
+        }
     }
 }
 
@@ -365,7 +377,7 @@ function Test-SessionVisible {
 }
 
 function Get-AlertLevel {
-    <# トレイのアイコンの色を決める。待ちがあれば waiting、完了があれば done、全部が実行中なら busy、それ以外は none。
+    <# トレイのアイコンの色を決める。待ちかエラーがあれば waiting、完了があれば done、全部が実行中なら busy、それ以外は none。
        実行中と待機が混ざるとき、セッションが 0 件のときは none。$Entries には一覧に出すものだけを渡す
        （一覧に出さない拡張機能のパネルの待機は、緑を止めない） #>
     param([object[]]$Entries)
@@ -398,6 +410,7 @@ function Get-AlertNotice {
     $heading = "$tool が完了しました"
     if ((Get-Rank $hits[0]) -eq 0) { $heading = "$tool が待っています" }
     if ($hits[0].Kind -eq 'codex' -and $hits[0].WaitingFor -eq 'permission prompt' -and $hits[0].Status -eq 'waiting') { $heading = 'Codex が許可を求めました' }
+    if (Test-EntryError $hits[0]) { $heading = 'Codex でエラーが起きました' }
     return [pscustomobject]@{ Title = $heading; Text = $text; Key = $hits[0].Key }
 }
 
@@ -1274,11 +1287,11 @@ function Get-QuietKeys {
 
 function Clear-GroupUnread {
     <# 「表示しない」から戻したグループ（$Group）の、隠していたあいだに完了したセッションを既読にする（待機として出す。D-161 の 5）。
-       待ちは今の状態なので、そのまま（赤く出す）。既読にしたものがあれば $true #>
+       待ちとエラーは今の状態なので、そのまま（赤く出す）。既読にしたものがあれば $true #>
     param([object[]]$Entries, [string]$Group)
     $changed = $false
     foreach ($e in @($Entries)) {
-        if ($null -eq $e -or (Get-EntryGroup $e) -ne $Group -or $e.Status -eq 'waiting' -or -not $e.Unread) { continue }
+        if ($null -eq $e -or (Get-EntryGroup $e) -ne $Group -or (Get-Rank $e) -eq 0 -or -not $e.Unread) { continue }
         $e.Unread = $false
         $changed = $true
     }
@@ -2279,7 +2292,7 @@ function Add-CodexBytes {
 
 
 function Get-CodexDaemonEntries {
-    # hook で観測済みの共有デーモンの実行中・待ちだけを補う。完了は hook に任せる。
+    # hook で観測済みの共有デーモンの実行中・待ちだけを補う。完了は hook に任せる。エラーで止まったものは、次の hook まで尋ねない。
     foreach ($entry in $script:State.Values) {
         if ($entry.Kind -eq 'codex' -and $entry.HostKind -eq 'daemon' -and $entry.Status -in @('busy','waiting')) { $entry }
     }
@@ -2343,14 +2356,17 @@ function Invoke-CodexMessage {
     $entry = $script:State[$script:CodexKeyPrefix + $tid]
     if (-not $entry -or $entry.HostKind -ne 'daemon' -or $entry.CodexAt -ne $Client.Seen[$tid]) { return $r }
     $thread = $m.result.thread
-    if ($m.error -or $thread.id -cne $tid -or $thread.status.type -ne 'active') {
+    $failed = -not $m.error -and $thread.id -ceq $tid -and $thread.status.type -ceq 'systemError'
+    if ($failed -and $entry.ErrorSkipTurn -and $entry.ErrorSkipTurn -ceq $entry.CodexTurn) { $failed = $false }
+    if (-not $failed -and ($m.error -or $thread.id -cne $tid -or $thread.status.type -ne 'active')) {
         $r.Changed = $null -ne $entry.HookSnapshot
         Restore-CodexHookStatus $entry
         return $r
     }
     $flags = $thread.status.activeFlags
     $reason = ''
-    if ($flags -contains 'waitingOnApproval') { $reason = 'approval' }
+    if ($failed) { $reason = 'error' }
+    elseif ($flags -contains 'waitingOnApproval') { $reason = 'approval' }
     elseif ($flags -contains 'waitingOnUserInput') { $reason = 'input needed' }
     elseif ($null -eq $flags -or $flags.Count) { return $r }
     # 復元した表示が既に busy でも、待ちが解けたことを記録する。
@@ -2361,6 +2377,20 @@ function Invoke-CodexMessage {
             $entry.ResolvedApprovalAt = $req.SentAt.ToUniversalTime().Ticks
         }
         $entry.DaemonWait = $null
+    }
+    if ($failed) {
+        # 利用上限などのエラーでターンが終わると、Codex は Stop の hook を動かさない。ターンは終わっているので、待ちと違って、
+        # 切れても hook の状態（実行中）に戻さず、次の hook まで残す（D-242）
+        $entry.HookSnapshot = $null
+        $entry.ErrorAskedAt = $req.SentAt.ToUniversalTime().Ticks
+        $entry.Status = 'error'
+        $entry.WaitingFor = ''
+        $entry.Since = $Now
+        $entry.AlertAt = $Now
+        $entry.Unread = $true
+        $r.Changed = $true
+        $r.Alert = $true
+        return $r
     }
     $status = if ($reason) { 'waiting' } else { 'busy' }
     if ($entry.Status -eq $status -and $entry.WaitingFor -eq $reason) { return $r }
@@ -2559,6 +2589,7 @@ function ConvertTo-CodexSession {
         Key = $script:CodexKeyPrefix + $id; Status = $status; WaitingFor = [string](Get-JsonValue $State 'WaitingFor')
         Done = [bool](Get-JsonValue $State 'Done'); Interrupted = [bool](Get-JsonValue $State 'Interrupted')
         Cwd = [string](Get-JsonValue $State 'Cwd'); At = [long](Get-JsonValue $State 'At')
+        Turn = [string](Get-JsonValue $State 'Turn')
         HostPid = [int](Get-JsonValue $State 'HostPid'); HostStart = [long](Get-JsonValue $State 'HostStart')
         HostKind = [string](Get-JsonValue $State 'HostKind')
     }
@@ -2665,6 +2696,11 @@ function Update-CodexState {
         $sameHostApproval = $entry -and $s.At -gt $entry.CodexAt -and $s.Status -eq 'waiting' -and
             $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon' -and
             $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
+        # 待ちかエラーより前に起動した hook が、遅れて届いた（hook は、起動してから書くまでに 2 秒ほどかかる）
+        $askedAt = [long]0
+        if ($entry) { $askedAt = if (Test-EntryError $entry) { $entry.ErrorAskedAt } elseif ($entry.DaemonWait) { $entry.DaemonWait.AskedAt } else { [long]0 } }
+        $lateBusy = $entry -and $s.Status -eq 'busy' -and $s.At -gt $entry.CodexAt -and $s.At -le $askedAt -and
+            $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
         # 解消済みの要求は再読しても表示に当てない。セッション自体は alive に残す。
         if ($sameHostApproval -and $s.At -le $entry.ResolvedApprovalAt) { continue }
         if (-not $entry) {
@@ -2684,11 +2720,11 @@ function Update-CodexState {
             else { Restore-CodexWait $entry }
             $entry.DaemonWait = $null
         }
-        elseif ($entry.DaemonWait -and $s.Status -eq 'busy' -and $s.At -gt $entry.CodexAt -and $s.At -le $entry.DaemonWait.AskedAt -and
-            $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart) {
-            # 待ちより前に起動した hook が、遅れて届いた（hook は、起動してから書くまでに 2 秒ほどかかる）。待ちは続いているので、
-            # 消さない（消すと、次の照会で同じ待ちをもう一度通知し、既読も戻る）。切れたときに戻す先だけを、実行中にする
-            if ($entry.HookSnapshot) {
+        elseif ($lateBusy) {
+            # 待ちもエラーも続いているので、消さない（消すと、次の照会で同じものをもう一度通知し、既読も戻る）。待ちは、切れたときに
+            # 戻す先だけを、実行中にする
+            if (Test-EntryError $entry) { }
+            elseif ($entry.HookSnapshot) {
                 if ($entry.HookSnapshot.Status -ne 'busy') { $entry.HookSnapshot.Since = $Now }
                 $entry.HookSnapshot.Status = 'busy'
                 $entry.HookSnapshot.WaitingFor = ''
@@ -2699,6 +2735,9 @@ function Update-CodexState {
         elseif ($entry.CodexAt -ne $s.At) {
             Restore-CodexHookStatus $entry
             $entry.DaemonWait = $null
+            # デーモンは、ターンを止めないエラー（進行中のターンへの割り込みを断ったなど）でも systemError を返し、次のターンまで変えない。
+            # 同じターンが進んだら、止まっていなかったと分かるので、そのターンでは使わない（使うと、モデル呼び出しのたびに通知する）
+            if ((Test-EntryError $entry) -and $s.Status -eq 'busy' -and $s.Turn -ceq $entry.CodexTurn) { $entry.ErrorSkipTurn = $s.Turn }
             $changed = $false
             if ($s.Done -or $s.Status -eq 'waiting') {
                 # 許可要求は同じターンに続けて届く。新しい要求ごとに経過と通知をリセットする。
@@ -2718,6 +2757,7 @@ function Update-CodexState {
         # 解けた時刻より前の記録なら、残しておく（そのあとに、解けた許可要求の hook が届くことがある）
         if ($s.At -gt $entry.ResolvedApprovalAt) { $entry.ResolvedApprovalAt = [long]0 }
         $entry.CodexAt = $s.At
+        $entry.CodexTurn = $s.Turn
         $entry.Cwd = $s.Cwd
         if (-not $entry.HookSnapshot) { $entry.WaitingFor = $s.WaitingFor }
         $entry.Sdk = ($s.HostKind -eq 'vscode')
@@ -4009,7 +4049,7 @@ $miRepair = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携�
 $miDiagnostics = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を診断する')
 $miDiagnostics.Visible = $script:CodexHookLoaded
 [void]$trayMenu.Items.Add($miDiagnostics)
-$miDaemon = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の共有デーモンで待ちを補う')
+$miDaemon = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の共有デーモンで待ちとエラーを補う')
 $miDaemon.Visible = $script:CodexHookLoaded
 $miDaemon.Checked = $script:UseDaemon
 [void]$trayMenu.Items.Add($miDaemon)
@@ -5198,7 +5238,7 @@ $miLogon.Add_Click({
 $miDaemon.Add_Click({
         $enabled = -not $script:UseDaemon
         if ($enabled) {
-            $message = '実行中の Codex の共有デーモンから、許可待ち・質問待ちを取得します。' +
+            $message = '実行中の Codex の共有デーモンから、許可待ち・質問待ちと、エラーで止まったことを取得します。' +
                 '接続順によってはデーモンの再起動まで、Codex が OpenAI に伝えるアプリ名が andon になる場合があります。オンにしますか？'
             $answer = [System.Windows.Forms.MessageBox]::Show($message, 'andon', [System.Windows.Forms.MessageBoxButtons]::YesNo,
                 [System.Windows.Forms.MessageBoxIcon]::Information, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
