@@ -2101,6 +2101,41 @@ function ConvertTo-CodexSession {
     }
 }
 
+function Get-CodexDiagnostics {
+    # 記録や設定を変更せず、会話・コマンド・パスを表示しない。
+    param([string]$Path, [string]$Dir, [int]$Count)
+    $total = $script:AndonCodexHookEvents.Count
+    try {
+        $missing = @(Get-MissingCodexHooks (Read-AndonCodexHooksFile $Path))
+        $lines = @("hook の登録　$($total - $missing.Count) / $total")
+        if ($missing.Count) { $lines += '未登録　' + ($missing -join '、') }
+    }
+    catch { $lines = @('hooks.json を読み取れません') }
+    $errors = 0
+    $last = $null
+    if ([IO.Directory]::Exists($Dir)) {
+        try {
+            $files = [IO.Directory]::GetFiles($Dir, '*.json')
+            $lines += '記録フォルダ　あり'
+            foreach ($file in $files) {
+                try {
+                    $record = ConvertFrom-Json -InputObject (Read-AndonCodexText $file) -ErrorAction Stop
+                    if ($record.Status -ne 'ended' -and -not (ConvertTo-CodexSession $record)) { $errors++; continue }
+                    if ([long]$record.At -le 0) { $errors++; continue }
+                    $time = [datetime]::new([long]$record.At, [DateTimeKind]::Utc).ToLocalTime()
+                    if ($null -eq $last -or $time -gt $last) { $last = $time }
+                }
+                catch { $errors++ }
+            }
+        }
+        catch { $lines += '記録フォルダを読み取れません' }
+    }
+    else { $lines += '記録フォルダ　未作成またはアクセス不可' }
+    $when = if ($last) { $last.ToString('yyyy-MM-dd HH:mm:ss') } else { 'なし' }
+    $lines += "最新の記録　$when", "セッション数　$Count", "記録の読み取りエラー　$errors", 'hook の信頼状態は Codex の /hooks で確認してください。'
+    return ($lines -join "`n")
+}
+
 function Read-CodexSessions {
     <# 記録のフォルダから、Codex のセッションを読む。最後のイベントから $StaleHours 時間たったものと、Codex のプロセスが
        なくなったもの（$IsAlive が $false を返すもの）は、記録を消して除く（SessionEnd が来ないまま終わったときのため）。
@@ -3229,7 +3264,7 @@ function Set-CodexHooksEnabled {
     <# トレイのメニューの「Codex の状態を出す」。~/.codex/hooks.json に andon の hook を足す（$Enabled）か、消す（D-110）。
        足したら、hook を信頼することと、VS Code を起動し直すことを案内する。消したら、hook が書いた記録と、一覧の Codex の
        セッションも消す。hooks.json を読めないときなどは、例外 #>
-    param([bool]$Enabled)
+    param([bool]$Enabled, [switch]$MissingOnly)
     # 外すと、andon の hook の後ろにあるほかの hook（ほかのアプリのもの）が前に詰まり、Codex で信頼し直しになる（D-116）。
     # そのときは、外す前に確かめる
     $shifted = @()
@@ -3243,7 +3278,7 @@ function Set-CodexHooksEnabled {
             if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
         }
     }
-    Set-AndonCodexHooks -Enabled $Enabled -Path (Get-CodexHooksPath) -Command (Get-AndonCodexHookCommand -ScriptPath $script:CodexHookScript)
+    Set-AndonCodexHooks -Enabled $Enabled -Path (Get-CodexHooksPath) -Command (Get-AndonCodexHookCommand -ScriptPath $script:CodexHookScript) -MissingOnly:$MissingOnly
     if ($Enabled) {
         $text = "Codex の hooks（$(Get-CodexHooksPath)）に、andon の hook を足しました。`n`n" +
         "Codex のセッションを一覧に出すには、次のことを行ってください。`n" +
@@ -3450,6 +3485,11 @@ $miLogon = New-Object System.Windows.Forms.ToolStripMenuItem('ログオン時に
 # Codex の hooks に andon の hook を入れ外しする（D-110）。hook のスクリプトがなければ出さない。Codex を使っていなければ灰色
 $miCodex = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の状態を出す')
 [void]$trayMenu.Items.Add($miCodex)
+$miRepair = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を修復する')
+[void]$trayMenu.Items.Add($miRepair)
+$miDiagnostics = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を診断する')
+$miDiagnostics.Visible = $script:CodexHookLoaded
+[void]$trayMenu.Items.Add($miDiagnostics)
 # セッションのグループごとの扱い（D-156〜D-162）。「テーマ」と同じく、3 つから選ぶ。クリックでどれを選んだかを Tag で見分ける。
 # 「Orca のセッション」は、Orca が動いているときと、初めの値（表示するだけ）から変えたときだけ出す（メニューを開いたときに決める）
 function New-GroupModeMenu {
@@ -4490,13 +4530,22 @@ $trayMenu.Add_Opening({
         $miLogon.Visible = $available
         $miLogon.Checked = $checked
         # Codex の hooks は、hooks.json に andon の hook があるかを、そのまま設定として使う（手で消しても、次に開いたときに表す）
+        $miRepair.Visible = $false
         $miCodex.Visible = $script:CodexHookLoaded
         if ($script:CodexHookLoaded) {
             $codexUsed = $false
             $codexOn = $false
             try {
                 $codexUsed = Test-Path -LiteralPath (Get-AndonCodexHome) -PathType Container
-                if ($codexUsed) { $codexOn = Test-AndonCodexHooks (Read-AndonCodexHooksFile -Path (Get-CodexHooksPath)) }
+                if ($codexUsed) {
+                    $json = Read-AndonCodexHooksFile -Path (Get-CodexHooksPath)
+                    $codexOn = Test-AndonCodexHooks $json
+                    if ($codexOn) {
+                        $missing = @(Get-MissingCodexHooks $json)
+                        $miRepair.Visible = $missing.Count -gt 0
+                        $miRepair.Text = "Codex の連携を修復する（不足 $($missing.Count) 件）"
+                    }
+                }
             }
             catch { $codexUsed = $false }
             $miCodex.Enabled = $codexUsed
@@ -4621,6 +4670,15 @@ $miLogon.Add_Click({
             $script:NoticeUpdate = $false
             $tray.ShowBalloonTip(10000, $what, $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
         }
+    })
+$miDiagnostics.Add_Click({
+        $count = @($script:State.Keys | Where-Object { Test-CodexKey $_ }).Count
+        $report = Get-CodexDiagnostics -Path (Get-CodexHooksPath) -Dir $script:CodexStateDir -Count $count
+        [void][System.Windows.Forms.MessageBox]::Show($report, 'Codex の連携')
+    })
+$miRepair.Add_Click({
+        try { Set-CodexHooksEnabled -Enabled $true -MissingOnly }
+        catch { [void][System.Windows.Forms.MessageBox]::Show('Codex の連携を修復できませんでした。hooks.json を確認してください。', 'andon') }
     })
 $miCodex.Add_Click({
         $enable = -not $miCodex.Checked

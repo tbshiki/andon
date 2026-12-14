@@ -3172,6 +3172,14 @@ Assert-Equal "$(Get-HooksField $hj 'Stop' -Field type)|$(Get-HooksField $hj 'Sto
 Assert-Equal "$(Get-HooksField $hj 'SessionEnd' -Field timeout)|$(Get-HooksField $hj 'Stop' -Field timeout)" '3|30' 'SessionEnd の待ち時間は、上限の 3 秒'
 Assert-True (Test-AndonCodexHooks $added) '足したら andon の hook がある'
 $userHooks = '{"description":"mine","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 check.py","timeout":30}]}],"Stop":[{"hooks":[{"type":"command","command":"notify.cmd"}]}]}}'
+Assert-Equal @(Get-MissingCodexHooks $added).Count 0 '全イベントの登録を確認する'
+$hj.hooks.PSObject.Properties.Remove('PreModelRequest')
+$partial = ConvertTo-AndonCodexHooksText $hj
+Assert-Equal (@(Get-MissingCodexHooks $partial) -join ',') 'PreModelRequest' '旧設定の不足を特定する'
+$fixed = Add-AndonCodexHooks $partial $hookCmd -MissingOnly
+Assert-Equal @(Get-MissingCodexHooks $fixed).Count 0 '不足分を補う'
+Assert-Equal (Add-AndonCodexHooks $fixed $hookCmd -MissingOnly) $fixed '再修復で設定を変えない'
+Assert-Equal (Add-AndonCodexHooks '' $hookCmd -MissingOnly) '' '連携を外した後は修復で有効にしない'
 $added = Add-AndonCodexHooks -Json $userHooks -Command $hookCmd
 $hj = ConvertFrom-Json $added
 Assert-Equal $hj.description 'mine' 'ほかの項目を残す'
@@ -3214,6 +3222,10 @@ try {
     Set-AndonCodexHooks -Enabled $true -Path $hp -Command $hookCmd
     Assert-True (Test-AndonCodexHooks (Read-AndonCodexHooksFile -Path $hp)) 'hooks.json がなければ、作って足す'
     Assert-True (-not (Test-Path -LiteralPath "$hp.andon-backup")) 'もとの hooks.json がなければ、写しは作らない'
+    [IO.File]::WriteAllText($hp, $partial)
+    Set-AndonCodexHooks -Enabled $true -Path $hp -Command $hookCmd -MissingOnly
+    Assert-Equal @(Get-MissingCodexHooks (Read-AndonCodexHooksFile $hp)).Count 0 '修復で不足分をファイルに追加する'
+    Assert-Equal ([IO.File]::ReadAllText("$hp.andon-backup")) $partial '修復前の設定を保存する'
     [IO.File]::WriteAllText($hp, $userHooks)
     Set-AndonCodexHooks -Enabled $true -Path $hp -Command $hookCmd
     $backupText = ''
@@ -3547,6 +3559,9 @@ try {
     foreach ($m in @(@('f', 4), @('g', 6))) {
         [IO.File]::WriteAllText((Join-Path $readTmp "$($m[0]).json"), ('{{"SessionId":"{0}","Status":"ended","At":{1}}}' -f $m[0], $nowR.ToUniversalTime().AddMinutes(-$m[1]).Ticks))
     }
+    $report = Get-CodexDiagnostics (Join-Path $readTmp 'absent') $readTmp 3
+    Assert-True ($report.Contains('0 / 7') -and $report.Contains('エラー　1') -and $report.Contains('セッション数　3')) '未登録と壊れた記録を診断する'
+    Assert-True (Test-Path -LiteralPath (Join-Path $readTmp 'g.json')) '診断で終了の印を消さない'
     $read = Read-CodexSessions -Dir $readTmp -Now $nowR -IsAlive { param($HostPid, $HostStart) $HostPid -ne 7 }
     Assert-Equal "$(Test-Path (Join-Path $readTmp 'f.json'))|$(Test-Path (Join-Path $readTmp 'g.json'))" 'True|False' '終了の印は、5 分たったら消す'
     Assert-Equal (@($read | ForEach-Object { $_.Key } | Sort-Object) -join ',') 'codex:a,codex:e' '古いもの、Codex のプロセスが終わったもの、読めないもの、終了の印は除く'

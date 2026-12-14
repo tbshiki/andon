@@ -114,10 +114,15 @@ function Add-AndonCodexHooks {
        - andon の hook がもうあるイベントでは、その場で書き換える（パスが変わったときなど。消して足し直すと、後ろの hook が詰まる）。
          andon の hook が 2 つ以上あれば、最初の 1 つだけを残す。
        - andon が使わなくなったイベントに残っている andon の hook は消す #>
-    param([string]$Json, [string]$Command)
+    param([string]$Json, [string]$Command, [switch]$MissingOnly)
     $root = ConvertFrom-AndonCodexHooksJson $Json
-    Remove-AndonCodexHandlers $root -ExceptEvents $script:AndonCodexHookEvents
-    foreach ($ev in $script:AndonCodexHookEvents) {
+    $events = $script:AndonCodexHookEvents
+    if ($MissingOnly) {
+        $events = @(Get-MissingCodexHooks $Json)
+        if (-not $events.Count -or -not (Test-AndonCodexHooks $Json)) { return $Json }
+    }
+    else { Remove-AndonCodexHandlers $root -ExceptEvents $events }
+    foreach ($ev in $events) {
         # SessionEnd と Interrupt は、Codex の時間の上限が 3 秒（長い値を書いても、3 秒に縮められる）
         $timeout = 30
         if ($ev -eq 'SessionEnd' -or $ev -eq 'Interrupt') { $timeout = 3 }
@@ -182,6 +187,20 @@ function Remove-AndonCodexHooks {
     return ConvertTo-AndonCodexHooksText $root
 }
 
+function Get-MissingCodexHooks {
+    param([string]$Json)
+    $root = ConvertFrom-AndonCodexHooksJson $Json
+    foreach ($ev in $script:AndonCodexHookEvents) {
+        $found = $false
+        foreach ($group in @($root.hooks.$ev)) {
+            foreach ($handler in @($group.hooks)) {
+                if (Test-AndonCodexHandler $handler) { $found = $true; break }
+            }
+        }
+        if (-not $found) { $ev }
+    }
+}
+
 function Test-AndonCodexHooks {
     <# hooks.json の中身に、andon の hook があるか。読めなければ $false #>
     param([string]$Json)
@@ -206,11 +225,12 @@ function Read-AndonCodexHooksFile {
 function Set-AndonCodexHooks {
     <# hooks.json に andon の hook を足す（$Enabled）か、消す。書き換える前に、写し（hooks.json.andon-backup）を作る。
        hooks.json が JSON として読めなければ、触らずに例外にする。変えなくてよければ書かない。消して空になっても、ファイルは残す #>
-    param([bool]$Enabled, [string]$Path, [string]$Command)
+    param([bool]$Enabled, [string]$Path, [string]$Command, [switch]$MissingOnly)
     $old = Read-AndonCodexHooksFile -Path $Path
     if (-not $Enabled -and -not (Test-AndonCodexHooks $old)) { return }
-    if ($Enabled) { $new = Add-AndonCodexHooks -Json $old -Command $Command }
+    if ($Enabled) { $new = Add-AndonCodexHooks -Json $old -Command $Command -MissingOnly:$MissingOnly }
     else { $new = Remove-AndonCodexHooks -Json $old }
+    if ($new -ceq $old) { return }
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
