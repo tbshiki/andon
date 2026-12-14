@@ -1986,6 +1986,16 @@ function Get-HoverTipText {
     $first = Get-StatusLabel $Entry
     if ($Entry.Since) { $first = '{0} · {1}' -f $first, (Format-Elapsed ($Now - $Entry.Since)) }
     $lines = @($first, (Get-HorizontalName -Name $Entry.Name -Label (Get-AgentLabel $Entry)))
+    if ($Entry.Kind -eq 'codex' -and (Test-CodexKey ([string]$Entry.Key))) {
+        $source = switch ($Entry.HostKind) {
+            'terminal' { 'ターミナル' }
+            'vscode' { 'VS Code' }
+            'daemon' { '共有デーモン' }
+            default { '起動元不明' }
+        }
+        $id = $Entry.Key.Substring($script:CodexKeyPrefix.Length)
+        $lines += $source + ' · ' + $id.Substring([Math]::Max(0, $id.Length - 8))
+    }
     $folder = Get-EntryFolder $Entry
     if (-not [string]::IsNullOrWhiteSpace($folder)) { $lines += $folder }
     return ($lines -join "`n")
@@ -2234,6 +2244,18 @@ function Update-CodexState {
         $entry.HostPid = $s.HostPid
         $entry.HostStart = $s.HostStart
         $entry.HostKind = $s.HostKind
+    }
+    # 同じフォルダだけ番号を添える。読み込み順が変わっても同じ並びにする。
+    $numbers = @{}
+    $totals = @{}
+    foreach ($key in $alive.Keys) { $totals[$script:State[$key].Cwd]++ }
+    foreach ($key in ($alive.Keys | Sort-Object)) {
+        $row = $script:State[$key]
+        $row.Name = ''
+        if ($totals[$row.Cwd] -gt 1) {
+            $numbers[$row.Cwd]++
+            $row.Name = '{0} #{1}' -f (Get-CwdLeaf $row.Cwd), $numbers[$row.Cwd]
+        }
     }
     foreach ($k in @($script:State.Keys)) {
         if ((Test-CodexKey $k) -and -not $alive.ContainsKey($k)) { $script:State.Remove($k) }

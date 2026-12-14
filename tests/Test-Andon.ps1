@@ -3544,6 +3544,13 @@ $resume.HostKind = 'vscode'
 $null = Update-CodexState @($resume) $t0
 $null = Update-SessionGroups -State $script:State
 Assert-Equal $row.Group 'local' '再開先が VS Code ならローカルに切り替える'
+$peer = New-CodexSession 'other' 'busy' 1
+$peer.Cwd = $resume.Cwd
+$null = Update-CodexState @($resume, $peer) $t0
+Assert-Equal $row.Name 'resume #2' '同じフォルダの行を ID 順に区別する'
+Assert-True ((Get-HoverTipText $row $t0).Contains('VS Code · resume')) '起動元と ID を示す'
+$null = Update-CodexState @($resume) $t0
+Assert-Equal $row.Name '' '重複がなくなれば番号を外す'
 $script:State = @{}
 
 Assert-Equal (ConvertTo-CodexSession (New-CodexRecord 'x' 'strange' 1)) $null '知らない状態の記録は読まない'
