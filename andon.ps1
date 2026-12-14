@@ -2152,7 +2152,7 @@ function Get-CodexDiagnostics {
 }
 
 function Read-CodexSessions {
-    <# 記録のフォルダから、Codex のセッションを読む。最後のイベントから $StaleHours 時間たったものと、Codex のプロセスが
+    <# 記録のフォルダから、Codex のセッションを読む。専用のターミナルで生存を確認できず最後のイベントから $StaleHours 時間たったものと、Codex のプロセスが
        なくなったもの（$IsAlive が $false を返すもの）は、記録を消して除く（SessionEnd が来ないまま終わったときのため）。
        $IsAlive は、Codex のプロセスの PID と起動時刻（UTC の Ticks）を受け取る。読めない記録は、消さずに飛ばす。
        終了の印（hook が SessionEnd で書く ended。遅れて届いたイベントでセッションを戻さないためのもの。D-231）は、一覧に出さず、
@@ -2175,7 +2175,11 @@ function Read-CodexSessions {
                 if ([string](Get-JsonValue $record 'Status') -eq 'ended') { $dead = [long](Get-JsonValue $record 'At') -lt $endedLimit }
                 else {
                     $s = ConvertTo-CodexSession $record
-                    if ($s) { $dead = $s.At -lt $limit }
+                    # 共有プロセスは個々のセッションが終了しても残るため、期限を延長しない。
+                    if ($s) {
+                        $dedicated = $s.HostKind -eq 'terminal' -and $s.HostPid -gt 0 -and $s.HostStart -gt 0 -and $IsAlive
+                        $dead = $s.At -lt $limit -and -not $dedicated
+                    }
                 }
             }
             catch { $s = $null; $dead = $false }

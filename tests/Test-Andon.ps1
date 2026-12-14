@@ -3570,12 +3570,14 @@ try {
     foreach ($m in @(@('f', 4), @('g', 6))) {
         [IO.File]::WriteAllText((Join-Path $readTmp "$($m[0]).json"), ('{{"SessionId":"{0}","Status":"ended","At":{1}}}' -f $m[0], $nowR.ToUniversalTime().AddMinutes(-$m[1]).Ticks))
     }
+    $terminal = New-CodexRecord 'long' 'busy' $old -HostPid 8 -Kind 'terminal'
+    [IO.File]::WriteAllText((Join-Path $readTmp 'long.json'), (ConvertTo-Json $terminal))
     $report = Get-CodexDiagnostics (Join-Path $readTmp 'absent') $readTmp 3
     Assert-True ($report.Contains('0 / 7') -and $report.Contains('エラー　1') -and $report.Contains('セッション数　3')) '未登録と壊れた記録を診断する'
     Assert-True (Test-Path -LiteralPath (Join-Path $readTmp 'g.json')) '診断で終了の印を消さない'
     $read = Read-CodexSessions -Dir $readTmp -Now $nowR -IsAlive { param($HostPid, $HostStart) $HostPid -ne 7 }
     Assert-Equal "$(Test-Path (Join-Path $readTmp 'f.json'))|$(Test-Path (Join-Path $readTmp 'g.json'))" 'True|False' '終了の印は、5 分たったら消す'
-    Assert-Equal (@($read | ForEach-Object { $_.Key } | Sort-Object) -join ',') 'codex:a,codex:e' '古いもの、Codex のプロセスが終わったもの、読めないもの、終了の印は除く'
+    Assert-Equal (@($read | ForEach-Object { $_.Key } | Sort-Object) -join ',') 'codex:a,codex:e,codex:long' '生存中の専用ターミナルは残し、古い共有記録、Codex のプロセスが終わったもの、読めないもの、終了の印は除く'
     Assert-Equal "$(Test-Path (Join-Path $readTmp 'b.json'))|$(Test-Path (Join-Path $readTmp 'c.json'))|$(Test-Path (Join-Path $readTmp 'd.json'))" 'False|False|True' '古いものと終わったものの記録は消し、読めないものは残す'
     Assert-Equal (Read-CodexSessions -Dir (Join-Path $readTmp 'none') -Now $nowR -IsAlive $null).Count 0 'フォルダがなければ空'
 }
