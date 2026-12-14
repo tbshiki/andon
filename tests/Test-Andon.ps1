@@ -3270,7 +3270,7 @@ try {
     Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionStart') -StateDir $stateTmp -At 100 -GetProcesses $getProcs -SelfId 4
     $rec = Read-AndonCodexState -Path (Join-Path $stateTmp 's1.json')
     Assert-Equal "$($rec.Status)|$($rec.HostPid)|$($rec.HostKind)|$($lookups.Count)" 'idle|2|vscode|1' '最初のイベントで、Codex のプロセスを調べて記録を書く'
-    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit') -StateDir $stateTmp -At 200 -GetProcesses $getProcs -SelfId 4
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit') -StateDir $stateTmp -At 200 -GetProcesses $getProcs -SelfId 4 -IsAlive { $true }
     $rec = Read-AndonCodexState -Path (Join-Path $stateTmp 's1.json')
     Assert-Equal "$($rec.Status)|$($rec.HostPid)|$($lookups.Count)" 'busy|2|1' '2 回目からは、Codex のプロセスを調べない'
     $raw = [IO.File]::ReadAllText((Join-Path $stateTmp 's1.json'))
@@ -3283,6 +3283,18 @@ try {
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't2') -StateDir $stateTmp -At 500 -GetProcesses $getProcs -SelfId 4
     $rec = Read-AndonCodexState -Path (Join-Path $stateTmp 's1.json')
     Assert-Equal "$($rec.Status)|$($rec.At)|$($rec.HostPid)|$($lookups.Count)" 'busy|500|2|2' '終了のあとに同じ ID で再開したら、Codex のプロセスを調べ直して記録を書く'
+    $nowResume = [datetime]::new(1000, [DateTimeKind]::Utc).AddDays(2)
+    foreach ($first in 'SessionStart', 'UserPromptSubmit') {
+        $pathOld = Join-Path $stateTmp 'old.json'
+        $old = Merge-AndonCodexState $null (ConvertFrom-AndonCodexHookEvent (New-HookPayload 'UserPromptSubmit' 'old')) 10 $hostInfo
+        Write-AndonCodexState -Path $pathOld -State $old
+        Invoke-AndonCodexHook (New-HookPayload $first 'old') $stateTmp $nowResume.Ticks { $hostProcs } 24 -IsAlive { $false }
+        $resumed = Read-AndonCodexState $pathOld
+        Assert-Equal "$($resumed.HostPid)|$($resumed.HostKind)" '22|terminal' "終了記録がなくても $first で再開先を調べる"
+        $readBack = Read-CodexSessions $stateTmp $nowResume { param($id, $start) $id -eq 22 }
+        Assert-True ($readBack.Key -contains 'codex:old') '再開した記録を生存確認で削除しない'
+        Remove-Item -LiteralPath $pathOld
+    }
     $freshDir = Join-Path $stateTmp 'fresh'
     Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionEnd') -StateDir $freshDir -At 600 -GetProcesses $getProcs -SelfId 4
     Assert-Equal "$((Read-AndonCodexState -Path (Join-Path $freshDir 's1.json')).Status)|$($lookups.Count)" 'ended|2' '記録のフォルダも記録もまだなくても、Codex のプロセスを調べずに、終了の印を書く'
@@ -3465,7 +3477,7 @@ try {
     # 調べてもいないので 0 で書き、次のイベントで調べ直す
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Path = $racePath; Text = '{"SessionId":"s1","Status":"ended","At":1400}' })
     $aside = Start-Aside -Script $holdLock -Shared $shared
-    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't7') -StateDir $raceTmp -At 1500 -SelfId 4 -GetProcesses { $hostProcs }
+    Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't7') -StateDir $raceTmp -At 1500 -SelfId 4 -GetProcesses { $hostProcs } -IsAlive { $true }
     Stop-Aside $aside
     Assert-Equal "$($shared.Released)|$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'True|busy|1500|0' '待つあいだに前の終了が書かれても、再開したセッションを書き、前の Codex のプロセスを引き継がない'
     Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't7') -StateDir $raceTmp -At 1600 -SelfId 4 -GetProcesses { $hostProcs }
@@ -3496,6 +3508,28 @@ function New-CodexRecord {
     }
 }
 function New-CodexSession { return ConvertTo-CodexSession (New-CodexRecord @args) }
+
+$script:State = @{}
+$resume = New-CodexSession 'resume' 'busy' 1 -Kind 'terminal' -HostPid 123
+$null = Update-CodexState @($resume) $t0
+$row = $script:State['codex:resume']
+$row.Group = 'orca'
+$null = Update-CodexState @($resume) $t0
+Assert-Equal $row.Group 'orca' '同じホストならグループを維持する'
+$resume.HostPid = 456
+$null = Update-CodexState @($resume) $t0
+Assert-Equal $row.Group $null '再開で PID が変わったら再判定する'
+$row.Group = 'orca'
+$resume.HostStart = 2
+$null = Update-CodexState @($resume) $t0
+Assert-Equal $row.Group $null '同じ PID でも起動時刻が変わったら再判定する'
+$row.Group = 'orca'
+$resume.HostKind = 'vscode'
+$null = Update-CodexState @($resume) $t0
+$null = Update-SessionGroups -State $script:State
+Assert-Equal $row.Group 'local' '再開先が VS Code ならローカルに切り替える'
+$script:State = @{}
+
 Assert-Equal (ConvertTo-CodexSession (New-CodexRecord 'x' 'strange' 1)) $null '知らない状態の記録は読まない'
 Assert-Equal (ConvertTo-CodexSession $null) $null '記録がなければ読まない'
 

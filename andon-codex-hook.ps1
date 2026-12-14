@@ -307,6 +307,21 @@ function Merge-AndonCodexState {
     }
 }
 
+function Test-CodexHostAlive {
+    <# Codex のプロセスがまだ動いているか。起動時刻が違えば、PID が使い回されたものとして $false。起動時刻を読めなければ $true #>
+    param([int]$HostPid, [long]$HostStart)
+    $p = $null
+    try { $p = [Diagnostics.Process]::GetProcessById($HostPid) }
+    catch { return $false }
+    try {
+        if ($HostStart -le 0) { return $true }
+        $start = $p.StartTime.ToUniversalTime().Ticks
+        return [Math]::Abs($start - $HostStart) -lt [TimeSpan]::TicksPerSecond
+    }
+    catch { return $true }
+    finally { $p.Dispose() }
+}
+
 function Find-AndonCodexHost {
     <# $Processes（ProcessId、ParentProcessId、CreationDate、Name、CommandLine を持つもの。Win32_Process の一覧）から、
        $Id のプロセスの先祖のうち、最初の codex.exe を探す。親は、子より前に起動したものだけたどる（PID の使い回しのため）。
@@ -409,7 +424,8 @@ function Write-AndonCodexState {
 function Invoke-AndonCodexHook {
     <# hook の本体。$Payload を当て、$StateDir の記録を書く。$GetProcesses は、Codex のプロセスを探すときに
        プロセスの一覧を返す scriptblock（テストで差し替える）。$At はイベントの時刻（UTC の Ticks） #>
-    param($Payload, [string]$StateDir, [long]$At, [scriptblock]$GetProcesses, [int]$SelfId = $PID)
+    param($Payload, [string]$StateDir, [long]$At, [scriptblock]$GetProcesses, [int]$SelfId = $PID,
+        [scriptblock]$IsAlive = { param($id, $start) Test-CodexHostAlive $id $start })
     $e = ConvertFrom-AndonCodexHookEvent $Payload
     if (-not $e) { return }
     $path = Join-Path $StateDir ($e.SessionId + '.json')
@@ -417,10 +433,15 @@ function Invoke-AndonCodexHook {
     $known = $null
     if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
     # SessionEnd の hook は、Codex が 3 秒までしか待たない。終了の印に Codex のプロセスは要らないので、探さない
+    $staleHost = $false
     if ($e.Status -ne 'ended' -and -not $e.ModelRequest) {
         # Codex のプロセスを探すのは数百ミリ秒かかるので、ミューテックスを取る前に済ませる
         $known = Read-AndonCodexState -Path $path
-        if (-not ($known -and [int]$known.HostPid -gt 0)) {
+        $hasHost = $known -and [int]$known.HostPid -gt 0
+        if ($hasHost -and ($e.CreateOnly -or $e.Status -eq 'busy')) {
+            $staleHost = -not (& $IsAlive $known.HostPid $known.HostStart)
+        }
+        if (-not $hasHost -or $staleHost) {
             try { $hostInfo = Find-AndonCodexHost -Processes @(& $GetProcesses) -Id $SelfId } catch { $hostInfo = $null }
         }
     }
@@ -429,10 +450,13 @@ function Invoke-AndonCodexHook {
     $lock = Enter-AndonCodexLock -WaitMs 1500
     try {
         $current = Read-AndonCodexState -Path $path
+        # 異常終了後の再開。調査中に別の hook が書いた新しい記録は残す。
+        if ($staleHost -and $current -and $current.At -eq $known.At -and $current.At -le $At -and
+            $current.HostPid -eq $known.HostPid -and $current.HostStart -eq $known.HostStart) { $current = $null }
         # 取る前にあった記録が無くなっていたら、書かない（#8）。記録が消えるのは、Codex のプロセスが終わったか、最後のイベントから
         # 24 時間たったと、andon が見たときだけ。書くと、Codex のプロセスが分からない記録になり、andon がプロセスの終了で消せない。
         # 終了の印は、5 分たつと消えるので、無くなっていても書く
-        if ($known -and [string]$known.Status -ne 'ended' -and -not $current -and -not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+        if (-not $staleHost -and $known -and [string]$known.Status -ne 'ended' -and -not $current -and -not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
         $state = Merge-AndonCodexState -Current $current -Event $e -At $At -HostInfo $hostInfo
         if ($state) { Write-AndonCodexState -Path $path -State $state }
     }

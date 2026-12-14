@@ -1208,8 +1208,8 @@ function Get-SessionGroup {
 }
 
 function Update-SessionGroups {
-    <# まだ見分けていないセッション（Group が $null）のグループを決めて覚える（Get-SessionGroup）。セッションのあいだ、グループは
-       変わらないので、1 回だけ見分ける。プロセスの一覧（約 0.2 秒かかる）は、たどるものがあるときだけ 1 回取る。$Processes を渡せば
+    <# まだ見分けていないセッション（Group が $null）のグループを決めて覚える（Get-SessionGroup）。Codex は再開先が変わると
+       Update-CodexState が未判定に戻す。プロセスの一覧（約 0.2 秒かかる）は、たどるものがあるときだけ 1 回取る。$Processes を渡せば
        それを使う（テスト用）。取れなければ、たどるものは未判定のまま残し、次の回に取り直す（それまでは表示して通知する。D-160）。
        グループを決めたものがあれば $true #>
     param([hashtable]$State, [string]$CodeProcessName = 'Code', [object[]]$Processes = $null)
@@ -2147,21 +2147,6 @@ function Read-CodexSessions {
     return , $result
 }
 
-function Test-CodexHostAlive {
-    <# Codex のプロセスがまだ動いているか。起動時刻が違えば、PID が使い回されたものとして $false。起動時刻を読めなければ $true #>
-    param([int]$HostPid, [long]$HostStart)
-    $p = $null
-    try { $p = [Diagnostics.Process]::GetProcessById($HostPid) }
-    catch { return $false }
-    try {
-        if ($HostStart -le 0) { return $true }
-        $start = $p.StartTime.ToUniversalTime().Ticks
-        return [Math]::Abs($start - $HostStart) -lt [TimeSpan]::TicksPerSecond
-    }
-    catch { return $true }
-    finally { $p.Dispose() }
-}
-
 function Update-CodexState {
     <# Codex のセッションの一覧（ConvertTo-CodexSession の形）を取り込み、新しく待ち・完了になったものがあれば $true を返す。
        一覧にない Codex のセッションは消す。Claude のセッションには触れない。
@@ -2202,6 +2187,10 @@ function Update-CodexState {
         $entry.Cwd = $s.Cwd
         $entry.WaitingFor = $s.WaitingFor
         $entry.Sdk = ($s.HostKind -eq 'vscode')
+        # 同じセッション ID でも再開先のプロセスが違えば、所属を調べ直す。
+        if ($entry.HostPid -ne $s.HostPid -or $entry.HostStart -ne $s.HostStart -or $entry.HostKind -ne $s.HostKind) {
+            $entry.Group = $null
+        }
         $entry.HostPid = $s.HostPid
         $entry.HostStart = $s.HostStart
         $entry.HostKind = $s.HostKind
