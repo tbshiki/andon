@@ -2729,22 +2729,30 @@ function Update-CodexState {
         $entry.HostStart = $s.HostStart
         $entry.HostKind = $s.HostKind
     }
-    # 同じフォルダだけ番号を添える。読み込み順が変わっても同じ並びにする。
-    $numbers = @{}
-    $totals = @{}
-    foreach ($key in $alive.Keys) { $totals[$script:State[$key].Cwd]++ }
-    foreach ($key in ($alive.Keys | Sort-Object)) {
-        $row = $script:State[$key]
-        $row.Name = ''
-        if ($totals[$row.Cwd] -gt 1) {
-            $numbers[$row.Cwd]++
-            $row.Name = '{0} #{1}' -f (Get-CwdLeaf $row.Cwd), $numbers[$row.Cwd]
-        }
-    }
     foreach ($k in @($script:State.Keys)) {
         if ((Test-CodexKey $k) -and -not $alive.ContainsKey($k)) { $script:State.Remove($k) }
     }
     return $alert
+}
+
+function Update-CodexNames {
+    <# 一覧に出す Codex のセッションの名前を決める。$Entries は、一覧に出すものだけ（Test-SessionVisible で絞ったもの）。
+       同じフォルダに 2 つ以上あれば、ID 順の番号を添える（「app #2」）。1 つだけなら空のまま（フォルダの名前で出る）。
+       出していないもの（待機中の VS Code のセッションなど）は数えない（数えると、1 行しか見えないのに番号が付く）。
+       確認しただけで一覧から消えるものがあるので、一覧を描くときと、通知を出すときに、そのつど決め直す #>
+    param([object[]]$Entries)
+    $rows = @($Entries | Where-Object { $_ -and $_.Kind -eq 'codex' } | Sort-Object { [string]$_.Key })
+    $totals = @{}
+    $numbers = @{}
+    foreach ($row in $rows) { $totals[[string]$row.Cwd]++ }
+    foreach ($row in $rows) {
+        $row.Name = ''
+        $cwd = [string]$row.Cwd
+        if ($totals[$cwd] -gt 1) {
+            $numbers[$cwd]++
+            $row.Name = '{0} #{1}' -f (Get-CwdLeaf $cwd), $numbers[$cwd]
+        }
+    }
 }
 
 function Clear-CodexState {
@@ -3813,8 +3821,8 @@ function Invoke-Alert {
     param([datetime]$Now)
     if ($form.ContainsFocus) { return }
     try { [void](Update-SessionGroups -State $script:State -CodeProcessName $script:CodeProcessName) } catch { }
-    $hits = @($script:State.Values | Where-Object { $_.AlertAt -eq $Now -and (Get-Rank $_) -le 1 -and
-            (Test-SessionVisible $_ -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode) })
+    $visible = @($script:State.Values | Where-Object { Test-SessionVisible $_ -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode })
+    $hits = @($visible | Where-Object { $_.AlertAt -eq $Now -and (Get-Rank $_) -le 1 })
     if ($hits.Count -eq 0) { return }
     # ウィンドウは、点滅させるとき（andon を表示しているとき）だけ調べる
     if ($form.Visible) {
@@ -3822,6 +3830,7 @@ function Invoke-Alert {
         try { $windows = Get-AlertWindows -Hits $hits } catch { $windows = $null }
         Start-Flash -Hits $hits -Windows $windows
     }
+    Update-CodexNames -Entries $visible
     $quiet = Get-QuietKeys -Entries $hits -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode
     $notice = Get-AlertNotice -Entries $hits -Now $Now -Quiet $quiet
     if ($notice) {
@@ -4654,6 +4663,7 @@ function Update-ListView {
     $entries = @($script:State.Values | Where-Object { Test-SessionVisible $_ -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode } | Sort-Object `
             @{ Expression = { Get-Rank $_ } }, `
             @{ Expression = { if ($_.Since) { $_.Since } else { [datetime]::MinValue } } })
+    Update-CodexNames -Entries $entries
     $list = Get-ActiveList
     $selectedKey = $null
     if ($list.SelectedItems.Count -gt 0) { $selectedKey = $list.SelectedItems[0].Tag }

@@ -3546,11 +3546,32 @@ $null = Update-SessionGroups -State $script:State
 Assert-Equal $row.Group 'local' '再開先が VS Code ならローカルに切り替える'
 $peer = New-CodexSession 'other' 'busy' 1
 $peer.Cwd = $resume.Cwd
+function Get-TestVisible { return @($script:State.Values | Where-Object { Test-SessionVisible $_ }) }
 $null = Update-CodexState @($resume, $peer) $t0
-Assert-Equal $row.Name 'resume #2' '同じフォルダの行を ID 順に区別する'
+Update-CodexNames (Get-TestVisible)
+Assert-Equal "$($script:State['codex:other'].Name)|$($row.Name)" 'resume #1|resume #2' '同じフォルダの行を ID 順に区別する'
 Assert-True ((Get-HoverTipText $row $t0).Contains('VS Code · resume')) '起動元と ID を示す'
+$peer.Status = 'idle'
+$peer.HostKind = 'vscode'
+$peer.At = 2
+$null = Update-CodexState @($resume, $peer) $t0
+$script:State['codex:other'].Unread = $false
+Update-CodexNames (Get-TestVisible)
+Assert-Equal $row.Name '' '一覧に出さない待機中の VS Code のセッションは数えない'
+$peer.Status = 'busy'
+$peer.At = 3
+$null = Update-CodexState @($resume, $peer) $t0
+Update-CodexNames (Get-TestVisible)
+Assert-Equal $row.Name 'resume #2' '一覧に出るようになったら、また番号を付ける'
 $null = Update-CodexState @($resume) $t0
+Update-CodexNames (Get-TestVisible)
 Assert-Equal $row.Name '' '重複がなくなれば番号を外す'
+$claudeRow = New-StateEntry -Key '7' -Status 'busy' -StartedAt $null -Now $t0
+$claudeRow.Name = 'mine'
+$claudeRow.Cwd = $resume.Cwd
+Update-CodexNames @($claudeRow, $row)
+Assert-Equal "$($claudeRow.Name)|$($row.Name)" 'mine|' 'Claude Code のセッションは数えず、名前も変えない'
+Update-CodexNames @()
 $script:State = @{}
 
 Assert-Equal (ConvertTo-CodexSession (New-CodexRecord 'x' 'strange' 1)) $null '知らない状態の記録は読まない'
