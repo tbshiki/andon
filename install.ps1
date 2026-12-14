@@ -507,7 +507,7 @@ try {
     foreach ($required in @($launch.FilePath, $launch.PowerShell)) {
         if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { Write-Host "見つかりません: $required" -ForegroundColor Red; Exit-Install 1 }
     }
-    # なくても入れられる（後から入れればよい）。andon は、起動したときに見つからなければメッセージを出して終わる
+    # なくても入れられる。andon は、起動したときに見つからなければ、Claude Code の監視を省く（後から入れたら、andon を起動し直す）
     if (-not (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue)) {
         Write-Host 'claude が PATH に見つからないため Claude Code の監視を省きます。Codex 単独でも利用できます。' -ForegroundColor Yellow
     }
