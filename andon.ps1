@@ -2457,6 +2457,9 @@ function Start-CodexConnection {
         StartedAt = $Now; NextHeartbeat = $null   # Receive-CodexConnection が決める
     }
     try {
+        # .NET Framework の標準入力の FileStream は、書いたものを Flush するまで溜める。Flush は、proxy が読まないあいだ画面を止めるので、
+        # 溜めない FileStream（バッファが 1 バイト）で同じパイプに書き、WriteAsync だけで届くようにする（Send-CodexOutbox）
+        $conn.Input = New-Object IO.FileStream($proc.StandardInput.BaseStream.SafeFileHandle, [IO.FileAccess]::Write, 1, $false)
         $conn.ReadTask = $conn.Output.ReadAsync($conn.Buffer, 0, $conn.Buffer.Length)
         $hs = [Text.Encoding]::ASCII.GetBytes((Get-WebSocketHandshake -Key $conn.Client.Key))
         $conn.Input.Write($hs, 0, $hs.Length)

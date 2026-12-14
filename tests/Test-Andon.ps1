@@ -4078,6 +4078,39 @@ foreach ($type in 'idle', 'notLoaded') {
     $r = Send-TestThreadType $client $t0.AddSeconds(2) $type
     Assert-Equal "$($r.Alert)|$($script:State['codex:t1'].Status)" 'False|busy' "${type}: 完了は hook に任せる"
 }
+# 本物のパイプで、最後までやり取りする。Windows PowerShell 5.1 の FileStream は、書いたものを溜めて送らないことがあり、
+# MemoryStream のテストでは気付けない。proxy の代わりに、決まった答えを返すスクリプトを動かす
+$pipeDir = Join-Path ([IO.Path]::GetTempPath()) ('andon-pipe-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $pipeDir
+try {
+    $fake = @(
+        '$in = [Console]::OpenStandardInput(); $out = [Console]::OpenStandardOutput(); $b = New-Object byte[] 4096; $step = 0'
+        'while (($n = $in.Read($b, 0, $b.Length)) -gt 0) {'
+        '    $step++'
+        '    $text = @("HTTP/1.1 101 OK`r`n`r`n", ''{"id":1,"result":{}}'', ''{"id":2,"result":{"thread":{"id":"t1","status":{"type":"systemError"}}}}'')[$step - 1]'
+        '    $r = [Text.Encoding]::ASCII.GetBytes($text)'
+        '    if ($step -gt 1) { $out.Write([byte[]](0x81, $r.Length), 0, 2) }'
+        '    $out.Write($r, 0, $r.Length); $out.Flush()'
+        '}'
+    ) -join "`r`n"
+    [IO.File]::WriteAllText((Join-Path $pipeDir 'fake.ps1'), $fake, [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $pipeDir 'codex.cmd'),
+        "@powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0fake.ps1`"`r`n", [Text.Encoding]::ASCII)
+    $script:State = @{}
+    $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
+    $conn = Start-CodexConnection -CodexExe (Join-Path $pipeDir 'codex.cmd') -Version '9.9.9' -Now (Get-Date)
+    try {
+        $closed = $false
+        $until = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $until -and -not $closed -and $script:State['codex:t1'].Status -ne 'error') {
+            $closed = (Receive-CodexConnection -Connection $conn -Now (Get-Date) -TimeoutSec 25).Closed
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-Equal "$($conn.Client.Phase)|$($script:State['codex:t1'].Status)" 'Ready|error' '本物のパイプで、接続から状態の取得まで通る'
+    }
+    finally { Stop-CodexConnection -Connection $conn }
+}
+finally { Remove-Item -LiteralPath $pipeDir -Recurse -Force -ErrorAction SilentlyContinue }
 # Claude Code と Orca の、知らない状態の error は、これまでどおり知らせない
 $script:State = @{}
 Assert-Equal (Update-SessionState -Sessions @((New-Session 1 'error')) -Now $t0) $false 'Claude の知らない状態は通知しない'
