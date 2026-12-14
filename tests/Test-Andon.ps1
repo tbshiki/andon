@@ -3055,6 +3055,15 @@ Assert-Equal (Merge-AndonCodexState $wait $model 9 $null) $null '遅れて届い
 Assert-Equal (Merge-AndonCodexState $wait (New-HookEvent 'PreModelRequest' 'other') 11 $null) $null '別ターンの推論では解除しない'
 Assert-Equal (Merge-AndonCodexState $null $model 11 $null) $null '推論だけでセッションを作らない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'PreModelRequest' -Extra @{ agent_id = 'child' })) 'null' '子の推論は無視する'
+# サブエージェントの許可要求は、親のセッションの ID で届く。親の状態をデーモンに尋ねても分からないので、印を残す
+Assert-Equal "$($wait.Agent)" 'False' '親の許可要求には、サブエージェントの印を付けない'
+foreach ($name in 'agent_id', 'agent_type') {
+    $childAsk = Merge-AndonCodexState $null (ConvertFrom-AndonCodexHookEvent (New-HookPayload 'PermissionRequest' -Extra @{ $name = 'child-secret' })) 10 $hostInfo
+    Assert-Equal "$($childAsk.Status)|$($childAsk.Agent)|$((ConvertTo-CodexSession $childAsk).Agent)" 'waiting|True|True' "サブエージェントの許可要求に印を付ける（$name）"
+    Assert-True (-not (ConvertTo-Json $childAsk).Contains('child-secret')) "サブエージェントの ID や種類は書かない（$name）"
+}
+Assert-Equal (Merge-AndonCodexState $childAsk $model 11 $null).Agent $false '親が進んだら、印を外す'
+Assert-Equal (ConvertTo-CodexSession ([pscustomobject]@{ SessionId = 's1'; Status = 'waiting'; At = 1 })).Agent $false '印のない記録（前の版の hook が書いたもの）は、親のものとして扱う'
 $finished = Merge-AndonCodexState $wait (New-HookEvent 'Stop') 12 $null
 Assert-Equal (Merge-AndonCodexState $finished $model 13 $null) $null '推論イベントで完了を取り消さない'
 $st1 = Merge-AndonCodexState -Current $null -Event (New-HookEvent 'SessionStart') -At 10 -HostInfo $hostInfo
@@ -4071,6 +4080,39 @@ $moved = New-TurnRecord 5 'a'
 $moved.HostStart = 88
 $null = Update-CodexState @($moved) $t0.AddSeconds(10)
 Assert-Equal $entry.Status 'busy' '再開先のプロセスの hook なら、時刻によらず実行中にする'
+# サブエージェントの許可要求。「許可を待っている」の印は、デーモンではサブエージェントのスレッドに付くので、親の状態では解けたと分からない
+function New-AskRecord {
+    param([int]$Sec, [string]$Kind = 'daemon', [switch]$Agent)
+    $record = New-CodexRecord 't1' 'waiting' (Get-TestTicks $t0.AddSeconds($Sec)) -WaitingFor 'permission prompt' -Kind $Kind
+    $record.Turn = 'a'
+    $record | Add-Member -NotePropertyName Agent -NotePropertyValue ([bool]$Agent)
+    return ConvertTo-CodexSession $record
+}
+$script:State = @{}
+$null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
+$entry = $script:State['codex:t1']
+Assert-Equal (Update-CodexState @((New-AskRecord 2 -Agent)) $t0.AddSeconds(4)) $true 'サブエージェントの許可要求を知らせる'
+$r = Send-TestDaemonStatus $client $t0.AddSeconds(5)
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $entry)|$($entry.Unread)" 'False|許可要求|True' '親が待っていなくても、サブエージェントの許可要求を消さない'
+$r = Send-TestDaemonStatus $client $t0.AddSeconds(6) @('waitingOnUserInput')
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $entry)" 'True|質問待ち' 'サブエージェントの許可要求のあいだも、親の質問待ちを知らせる'
+$r = Send-TestDaemonStatus $client $t0.AddSeconds(7)
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $entry)" 'False|許可要求' '親の質問に答えたら、サブエージェントの許可要求に戻す'
+Assert-Equal "$(Update-CodexState @((New-TurnRecord 8 'a')) $t0.AddSeconds(9))|$(Get-StatusLabel $entry)" 'False|実行中' '親が進んだら、実行中に戻す'
+Assert-Equal "$((Send-TestDaemonStatus $client $t0.AddSeconds(10)).Changed)|$(Get-StatusLabel $entry)" 'False|実行中' '親が進んだあとは、ふだんどおりに扱う'
+# 親の許可待ちが出ているあいだと、解けたあとに届いたとき
+$script:State = @{}
+$null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(3)
+Assert-Equal (Update-CodexState @((New-AskRecord 2 -Agent)) $t0.AddSeconds(4)) $true '親の許可待ちとは別の要求なので、知らせる'
+$null = Send-TestApproval $client $t0.AddSeconds(5)
+$script:State = @{}
+$null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(3)
+$null = Send-TestDaemonStatus $client $t0.AddSeconds(6)
+Assert-Equal (Update-CodexState @((New-AskRecord 5 -Agent)) $t0.AddSeconds(7)) $true '親の許可待ちが解けても、サブエージェントの許可要求は解けたことにしない'
 # 待機や読み込みなしは、エラーにしない
 foreach ($type in 'idle', 'notLoaded') {
     $script:State = @{}

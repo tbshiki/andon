@@ -167,6 +167,7 @@ function New-StateEntry {
         # エラーのあとも進んだので systemError を使わないターン（Invoke-CodexMessage。D-242）
         CodexTurn = ''; ErrorAskedAt = [long]0; ErrorSkipTurn = ''
         CodexAt = $null   # Codex のセッションの、最後に当てたイベントの時刻（Update-CodexState）
+        AgentAsk = $false # Codex のセッションの、最後に当てたイベントが、サブエージェントの許可要求か（Invoke-CodexMessage）
         # Codex のセッションの、Codex のプロセス（PID と起動時刻（UTC の Ticks））と、その種類（terminal、daemon、vscode）
         HostPid = 0; HostStart = [long]0; HostKind = ''
         # Orca のリモート（ペアリング先）のセッションの、エージェントの種類（claude か codex）と、ペアリング先（EnvId、EnvName）と
@@ -2392,6 +2393,13 @@ function Invoke-CodexMessage {
         $r.Alert = $true
         return $r
     }
+    # サブエージェントの許可要求は、親のセッションの ID で届くが、デーモンの印はサブエージェントのスレッドに付く。親が待っていなくても
+    # 解けたとは分からないので、hook の状態に戻すだけにする
+    if (-not $reason -and $entry.AgentAsk) {
+        $r.Changed = $null -ne $entry.HookSnapshot
+        Restore-CodexHookStatus $entry
+        return $r
+    }
     $status = if ($reason) { 'waiting' } else { 'busy' }
     if ($entry.Status -eq $status -and $entry.WaitingFor -eq $reason) { return $r }
     if (-not $entry.HookSnapshot) {
@@ -2594,7 +2602,7 @@ function ConvertTo-CodexSession {
         Cwd = [string](Get-JsonValue $State 'Cwd'); At = [long](Get-JsonValue $State 'At')
         Turn = [string](Get-JsonValue $State 'Turn')
         HostPid = [int](Get-JsonValue $State 'HostPid'); HostStart = [long](Get-JsonValue $State 'HostStart')
-        HostKind = [string](Get-JsonValue $State 'HostKind')
+        HostKind = [string](Get-JsonValue $State 'HostKind'); Agent = [bool](Get-JsonValue $State 'Agent')
     }
 }
 
@@ -2697,7 +2705,7 @@ function Update-CodexState {
         $alive[$s.Key] = $true
         $entry = $script:State[$s.Key]
         $sameHostApproval = $entry -and $s.At -gt $entry.CodexAt -and $s.Status -eq 'waiting' -and
-            $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon' -and
+            $s.WaitingFor -eq 'permission prompt' -and -not $s.Agent -and $s.HostKind -eq 'daemon' -and
             $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
         # 待ちかエラーより前に起動した hook が、遅れて届いた（hook は、起動してから書くまでに 2 秒ほどかかる）。エラーでは、ターンが
         # 終わっているので、許可要求も古い
@@ -2764,6 +2772,7 @@ function Update-CodexState {
         if ($s.At -gt $entry.ResolvedApprovalAt) { $entry.ResolvedApprovalAt = [long]0 }
         $entry.CodexAt = $s.At
         $entry.CodexTurn = $s.Turn
+        $entry.AgentAsk = $s.Agent
         $entry.Cwd = $s.Cwd
         if (-not $entry.HookSnapshot) { $entry.WaitingFor = $s.WaitingFor }
         $entry.Sdk = ($s.HostKind -eq 'vscode')

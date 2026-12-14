@@ -246,6 +246,7 @@ function ConvertFrom-AndonCodexHookEvent {
     <# hook に渡された JSON を読んだもの（$Payload）から、記録に当てるイベントを決める。当てないものは $null。
        SessionStart は、記録がまだないときだけ待機で作る（最初のプロンプトの UserPromptSubmit とほぼ同時に起き、順が入れ替わるため）。
        Stop は完了。サブエージェントの Stop（agent_id か agent_type があるもの）は、親のセッションの ID で届くので当てない。
+       サブエージェントの PermissionRequest も親の ID で届くので、印（Agent）だけを付ける（ID や種類は書かない）。
        Interrupt は待機（既読）。SessionEnd は終了（記録を、終了の印に置き換える） #>
     param($Payload)
     if ($null -eq $Payload) { return $null }
@@ -254,7 +255,7 @@ function ConvertFrom-AndonCodexHookEvent {
     if ($session -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z') { return $null }
     $e = [pscustomobject]@{
         SessionId = $session; Status = ''; WaitingFor = ''; Done = $false; Interrupted = $false; CreateOnly = $false
-        Turn = [string]$Payload.turn_id; Cwd = [string]$Payload.cwd
+        Turn = [string]$Payload.turn_id; Cwd = [string]$Payload.cwd; Agent = $false
     }
     switch ([string]$Payload.hook_event_name) {
         'SessionStart' { $e.Status = 'idle'; $e.CreateOnly = $true }
@@ -265,7 +266,10 @@ function ConvertFrom-AndonCodexHookEvent {
             $e.Status = 'busy'
             $e | Add-Member -NotePropertyName ModelRequest -NotePropertyValue $true
         }
-        'PermissionRequest' { $e.Status = 'waiting'; $e.WaitingFor = 'permission prompt' }
+        'PermissionRequest' {
+            $e.Status = 'waiting'; $e.WaitingFor = 'permission prompt'
+            $e.Agent = [bool]([string]$Payload.agent_id -or [string]$Payload.agent_type)
+        }
         'Stop' {
             if ([string]$Payload.agent_id -or [string]$Payload.agent_type) { return $null }
             $e.Status = 'idle'; $e.Done = $true
@@ -323,7 +327,7 @@ function Merge-AndonCodexState {
     return [pscustomobject][ordered]@{
         SessionId = $Event.SessionId; Status = $Event.Status; WaitingFor = $Event.WaitingFor; Done = $Event.Done
         Interrupted = $Event.Interrupted; CreateOnly = $Event.CreateOnly; Turn = $turn; Cwd = $cwd; At = $At
-        HostPid = $hostPid; HostStart = $hostStart; HostKind = $hostKind
+        HostPid = $hostPid; HostStart = $hostStart; HostKind = $hostKind; Agent = [bool]$Event.Agent
     }
 }
 
