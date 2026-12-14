@@ -765,7 +765,7 @@ function Find-VSCodeTarget {
 }
 
 function Get-ListTopIndex {
-    <# 一覧を作り直したあと、一番上に見せる行の番号。作り直す前に一番上に見えていたセッション（$TopKey）を、一番上に保つ。
+    <# 一覧の中身を変えたあと、一番上に見せる行の番号。変える前に一番上に見えていたセッション（$TopKey）を、一番上に保つ。
        そのセッションが消えていれば、同じ行数の位置（$TopIndex。届かなければ最後の行）。
        先頭を見ていたときは先頭のままにする。上に増えた行（新しい待ちなど）が見えるように（D-235） #>
     param([string[]]$Keys, [string]$TopKey, [int]$TopIndex)
@@ -773,6 +773,44 @@ function Get-ListTopIndex {
     $i = [Array]::IndexOf($Keys, $TopKey)
     if ($i -ge 0) { return $i }
     return [Math]::Min($TopIndex, $Keys.Count - 1)
+}
+
+function Set-ListRows {
+    <# 一覧（ListView）の行を、$Rows（上から順の Key、Texts、Back、Fore、Bold）に合わせる。Back と Fore は、Empty なら一覧の色。
+       行を消して入れ直すと、スクロールバーのつまみが先頭へ動いて戻るのが見えるので、今ある行を使い、変わったところだけを書き換える。
+       数が違えば、末尾で足すか消す（D-237）。$SelectedKey の行があれば、その行を選んでおく #>
+    param($List, [object[]]$Rows, [string]$SelectedKey, $BoldFont)
+    $selected = -1
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $row = $Rows[$i]
+        $isNew = $i -ge $List.Items.Count
+        if ($isNew) { $item = New-Object System.Windows.Forms.ListViewItem(, [string[]]$row.Texts) }
+        else {
+            $item = $List.Items[$i]
+            for ($j = 0; $j -lt $row.Texts.Count; $j++) {
+                if ($item.SubItems[$j].Text -cne $row.Texts[$j]) { $item.SubItems[$j].Text = $row.Texts[$j] }
+            }
+        }
+        $item.Tag = $row.Key
+        $shown = $row.Back
+        if ($shown.IsEmpty) { $shown = $List.BackColor }
+        if ($item.BackColor.ToArgb() -ne $shown.ToArgb()) { $item.BackColor = $row.Back }
+        $shown = $row.Fore
+        if ($shown.IsEmpty) { $shown = $List.ForeColor }
+        if ($item.ForeColor.ToArgb() -ne $shown.ToArgb()) { $item.ForeColor = $row.Fore }
+        if ([object]::ReferenceEquals($item.Font, $BoldFont) -ne $row.Bold) {
+            if ($row.Bold) { $item.Font = $BoldFont } else { $item.Font = $null }   # $null なら一覧の字
+        }
+        if ($isNew) { [void]$List.Items.Add($item) }
+        if ($SelectedKey -and $row.Key -ceq $SelectedKey) { $selected = $i }
+    }
+    while ($List.Items.Count -gt $Rows.Count) { $List.Items.RemoveAt($List.Items.Count - 1) }
+    $current = -1
+    if ($List.SelectedIndices.Count -gt 0) { $current = $List.SelectedIndices[0] }
+    if ($current -ne $selected) {
+        $List.SelectedIndices.Clear()
+        if ($selected -ge 0) { $List.Items[$selected].Selected = $true; $List.Items[$selected].Focused = $true }
+    }
 }
 
 function Get-VSCodeRootName {
@@ -3907,7 +3945,7 @@ function Get-SelectedEntry {
 # マウスを乗せた行の中身を出す小さな窓（Get-HoverTipText、Initialize-HoverTipType）。縦の一覧と横の一覧の両方につないでいる。
 # 行の上でマウスを止めると、少し待って出す。行から外す、クリックする、ホイールを回す、ウィンドウを隠すと消す。
 # 乗せたままでも、しばらくすると消す（マウスを置いたまま、ほかのウィンドウで作業することがあるため。動かせば、また出る）。
-# 乗せている行は、行の番号ではなくセッションのキーで覚える（一覧は作り直すので、同じ番号が別の行を指すことがある）
+# 乗せている行は、行の番号ではなくセッションのキーで覚える（行は使い回すので、同じ番号が別のセッションを指すことがある）
 # ---------------------------------------------------------------------------
 $script:HoverTip = $null       # 窓。作れなければ $null のまま（何も出さずに続ける）
 $script:HoverKey = $null       # マウスを乗せている行のセッションのキー。行の上になければ $null
@@ -3968,7 +4006,7 @@ function Get-HoverKey {
 
 function Show-HoverTip {
     <# マウスを乗せている行（$script:HoverKey）の中身を、窓に出す。-Refresh なら、出している窓の文字だけを差し替える
-       （一覧を作り直したとき。経過や状態が変わる）。場所は、出したときのカーソルの場所から決める（Get-HoverTipLocation） #>
+       （一覧を書き換えたとき。経過や状態が変わる）。場所は、出したときのカーソルの場所から決める（Get-HoverTipLocation） #>
     param([switch]$Refresh)
     $w = $script:HoverTip
     if (-not $w) { return }
@@ -4025,7 +4063,7 @@ function Update-HoverRow {
     <# 一覧の上でマウスが動いたときに呼ぶ。$Point は、一覧の中の座標 #>
     param($List, [System.Drawing.Point]$Point)
     if (-not $script:HoverTip) { return }
-    # 一覧を作り直したときなどは、マウスが動いていなくても MouseMove が来る。動いていなければ、何もしない
+    # 一覧を書き換えたときなどは、マウスが動いていなくても MouseMove が来る。動いていなければ、何もしない
     if ($null -ne $script:HoverPoint -and $script:HoverPoint -eq $Point) { return }
     $script:HoverPoint = $Point
     $hit = $List.GetItemAt($Point.X, $Point.Y)
@@ -4041,7 +4079,7 @@ function Update-HoverRow {
 }
 
 function Sync-HoverTip {
-    <# 一覧を作り直したあとに呼ぶ。窓を出しているか、出すのを待っているときだけ見る。行の並びが変わって、カーソルの下が別の行に
+    <# 一覧を書き換えたあとに呼ぶ。窓を出しているか、出すのを待っているときだけ見る。行の並びが変わって、カーソルの下が別の行に
        なっていたら、その行に変える（行がなくなっていたら消す）。同じ行なら、文字だけ差し替える #>
     if (-not $script:HoverTip) { return }
     if (-not $script:HoverTip.Visible -and -not $hoverShowTimer.Enabled) { return }
@@ -4073,44 +4111,38 @@ function Update-ListView {
     $list = Get-ActiveList
     $selectedKey = $null
     if ($list.SelectedItems.Count -gt 0) { $selectedKey = $list.SelectedItems[0].Tag }
-    # 行を作り直すと、スクロール位置が先頭に戻る。一番上に見えていた行を覚えておき、あとで戻す
+    # 並びが変わっても、一番上に見えていたセッションを一番上に保つ。行を書き換える前に覚えておき、あとで合わせる
     $topKey = $null
     $topIndex = -1
     try { if ($list.TopItem) { $topKey = [string]$list.TopItem.Tag; $topIndex = $list.TopItem.Index } } catch { }
 
-    $list.BeginUpdate()
-    $list.Items.Clear()
-    foreach ($e in $entries) {
-        $elapsed = ''
-        if ($e.Since) { $elapsed = Format-Elapsed ($now - $e.Since) }
-        $item = New-Object System.Windows.Forms.ListViewItem((Get-StatusLabel $e))
-        [void]$item.SubItems.Add($elapsed)
-        # 縦の中の段は、名前がなければフォルダの名前にする（Show-VerticalItem が描く）。
-        # Claude Code か Codex かの印は、横では名前の前に付け、縦では中の段の右端に描く（5 つ目の SubItem。D-175、D-179）
-        $label = Get-AgentLabel $e
-        if ($script:Vertical) { $name = Get-VerticalName -Name $e.Name -Cwd $e.Cwd }
-        else { $name = Get-HorizontalName -Name $e.Name -Label $label }
-        [void]$item.SubItems.Add($name)
-        [void]$item.SubItems.Add((Get-EntryFolder $e))
-        if ($script:Vertical) { [void]$item.SubItems.Add($label) }
-        $item.Tag = $e.Key
-        # 行の色はテーマの色の組（Get-ThemePalette）から。実行中は見てほしい行ではないので、太字にしない
-        $style = Get-RowStyle -Palette $script:Palette -Entry $e
-        if ($style.Back) { $item.BackColor = ConvertTo-ThemeColor $style.Back }
-        if ($style.Fore) { $item.ForeColor = ConvertTo-ThemeColor $style.Fore }
-        if ($style.Bold) { $item.Font = $boldFont }
-        [void]$list.Items.Add($item)
-        if ($e.Key -eq $selectedKey) { $item.Selected = $true }
-    }
-    $list.EndUpdate()
+    $rows = @(foreach ($e in $entries) {
+            $elapsed = ''
+            if ($e.Since) { $elapsed = Format-Elapsed ($now - $e.Since) }
+            # 縦の中の段は、名前がなければフォルダの名前にする（Show-VerticalItem が描く）。
+            # Claude Code か Codex かの印は、横では名前の前に付け、縦では中の段の右端に描く（5 つ目の SubItem。D-175、D-179）
+            $label = Get-AgentLabel $e
+            if ($script:Vertical) { $name = Get-VerticalName -Name $e.Name -Cwd $e.Cwd }
+            else { $name = Get-HorizontalName -Name $e.Name -Label $label }
+            $texts = @((Get-StatusLabel $e), $elapsed, $name, (Get-EntryFolder $e))
+            if ($script:Vertical) { $texts += $label }
+            # 行の色はテーマの色の組（Get-ThemePalette）から。実行中は見てほしい行ではないので、太字にしない
+            $style = Get-RowStyle -Palette $script:Palette -Entry $e
+            $back = [System.Drawing.Color]::Empty
+            $fore = [System.Drawing.Color]::Empty
+            if ($style.Back) { $back = ConvertTo-ThemeColor $style.Back }
+            if ($style.Fore) { $fore = ConvertTo-ThemeColor $style.Fore }
+            [pscustomobject]@{ Key = $e.Key; Texts = $texts; Back = $back; Fore = $fore; Bold = [bool]$style.Bold }
+        })
+    Set-ListRows -List $list -Rows $rows -SelectedKey $selectedKey -BoldFont $boldFont
     if ($script:Vertical) { Update-VerticalColumn }
-    # スクロール位置を戻す。EndUpdate の前だと、ずれた位置になる。戻せなくても、一覧は出す
+    # スクロール位置を合わせる。動かすのは、並びが変わったときだけ。合わせられなくても、一覧は出す
     try {
         $top = Get-ListTopIndex -Keys @($entries | ForEach-Object { [string]$_.Key }) -TopKey $topKey -TopIndex $topIndex
-        if ($top -gt 0) { $list.TopItem = $list.Items[$top] }
+        if ($list.TopItem -and $list.TopItem.Index -ne $top) { $list.TopItem = $list.Items[$top] }
     }
     catch { }
-    # マウスを乗せた行の中身を出しているなら、作り直した一覧に合わせる。合わせられなくても、一覧は出す
+    # マウスを乗せた行の中身を出しているなら、書き換えた一覧に合わせる。合わせられなくても、一覧は出す
     try { Sync-HoverTip } catch { }
 
     $pending = @($entries | Where-Object { (Get-Rank $_) -le 1 }).Count

@@ -668,7 +668,43 @@ try {
 }
 finally { if (Test-Path -LiteralPath $bridgeDir) { Remove-Item -LiteralPath $bridgeDir -Recurse -Force } }
 
-Write-Host '== 一覧を作り直したあとのスクロール位置（Get-ListTopIndex）'
+Write-Host '== 一覧の行を書き換える（Set-ListRows）'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+function New-TestRow {
+    param([string]$Key, [string]$Text, $Back = [System.Drawing.Color]::Empty, $Fore = [System.Drawing.Color]::Empty, [bool]$Bold = $false)
+    return [pscustomobject]@{ Key = $Key; Texts = @($Text, "$Text-2"); Back = $Back; Fore = $Fore; Bold = $Bold }
+}
+function Get-ListText { param($List) return (@(foreach ($i in $List.Items) { "$($i.Tag)=$($i.SubItems[0].Text),$($i.SubItems[1].Text)" }) -join ' ') }
+$rowList = New-Object System.Windows.Forms.ListView
+$rowBold = New-Object System.Drawing.Font($rowList.Font, [System.Drawing.FontStyle]::Bold)
+try {
+    $rowList.View = [System.Windows.Forms.View]::Details
+    $rowList.MultiSelect = $false
+    [void]$rowList.Columns.Add('a', 100); [void]$rowList.Columns.Add('b', 100)
+    [void]$rowList.Handle   # ウィンドウを作り、Windows の一覧に行を渡す（画面には出さない）
+    $red = [System.Drawing.Color]::FromArgb(255, 200, 0, 0)
+    Set-ListRows -List $rowList -Rows @((New-TestRow 'a' '1' $red $red $true), (New-TestRow 'b' '2'), (New-TestRow 'c' '3')) -SelectedKey 'b' -BoldFont $rowBold
+    Assert-Equal (Get-ListText $rowList) 'a=1,1-2 b=2,2-2 c=3,3-2' '空の一覧に行を足す'
+    Assert-Equal "$($rowList.Items[0].BackColor.ToArgb() -eq $red.ToArgb())|$($rowList.Items[0].ForeColor.ToArgb() -eq $red.ToArgb())|$([object]::ReferenceEquals($rowList.Items[0].Font, $rowBold))" 'True|True|True' '行の色と太字'
+    Assert-Equal "$($rowList.Items[1].BackColor -eq $rowList.BackColor)|$($rowList.Items[1].Font.Bold)" 'True|False' '色を決めない行は、一覧の色と字'
+    Assert-Equal (@($rowList.SelectedItems | ForEach-Object { $_.Tag }) -join ',') 'b' 'キーの行を選ぶ'
+    $before = @($rowList.Items | ForEach-Object { $_ })
+    Set-ListRows -List $rowList -Rows @((New-TestRow 'n' '9'), (New-TestRow 'a' '1'), (New-TestRow 'b' '2x' $red $red $true), (New-TestRow 'c' '3')) -SelectedKey 'b' -BoldFont $rowBold
+    Assert-Equal (Get-ListText $rowList) 'n=9,9-2 a=1,1-2 b=2x,2x-2 c=3,3-2' '行が増え、並びが変わったら、書き換える'
+    Assert-Equal (@(0..2 | Where-Object { [object]::ReferenceEquals($before[$_], $rowList.Items[$_]) }).Count) 3 '今ある行は、消さずに使う（スクロールバーを動かさない）'
+    Assert-Equal "$($rowList.Items[0].BackColor -eq $rowList.BackColor)|$($rowList.Items[0].ForeColor -eq $rowList.ForeColor)|$($rowList.Items[0].Font.Bold)" 'True|True|False' '前の行の色と太字が残らない'
+    Assert-Equal "$($rowList.Items[2].BackColor.ToArgb() -eq $red.ToArgb())|$([object]::ReferenceEquals($rowList.Items[2].Font, $rowBold))" 'True|True' '今ある行にも、色と太字を付ける'
+    Assert-Equal (@($rowList.SelectedItems | ForEach-Object { $_.Tag }) -join ',') 'b' '並びが変わっても、同じセッションを選んだままにする'
+    $rowList.BackColor = [System.Drawing.Color]::FromArgb(255, 10, 20, 30)
+    Set-ListRows -List $rowList -Rows @((New-TestRow 'n' '9'), (New-TestRow 'c' '3')) -SelectedKey 'b' -BoldFont $rowBold
+    Assert-Equal (Get-ListText $rowList) 'n=9,9-2 c=3,3-2' '行が減ったら、末尾を消す'
+    Assert-Equal "$($rowList.Items[0].BackColor.ToArgb() -eq $rowList.BackColor.ToArgb())|$($rowList.SelectedItems.Count)" 'True|0' '一覧の色が変わったら従い、選んでいたセッションが消えたら選ばない'
+    Set-ListRows -List $rowList -Rows @() -SelectedKey '' -BoldFont $rowBold
+    Assert-Equal $rowList.Items.Count 0 '行がなければ空にする'
+}
+finally { $rowList.Dispose(); $rowBold.Dispose() }
+
+Write-Host '== 一覧を書き換えたあとのスクロール位置（Get-ListTopIndex）'
 Assert-Equal (Get-ListTopIndex -Keys @('a', 'b', 'c', 'd') -TopKey 'c' -TopIndex 2) 2 '並びが同じなら、同じ位置'
 Assert-Equal (Get-ListTopIndex -Keys @('x', 'a', 'b', 'c') -TopKey 'c' -TopIndex 2) 3 '上に行が増えても、一番上に見えていたセッションを一番上に保つ'
 Assert-Equal (Get-ListTopIndex -Keys @('c', 'd') -TopKey 'c' -TopIndex 2) 0 '上の行が減っても、一番上に見えていたセッションを一番上に保つ'
@@ -1725,7 +1761,7 @@ Assert-True ($andonText -match '\$lvV\.Add_ItemActivate\(') '縦の一覧も、�
 Assert-True ($andonText -match '\$lvV\.ContextMenuStrip = \$menu') '縦の一覧も、右クリックのメニューを出す'
 Assert-True ($andonText -match 'if \(\$script:Vertical\) \{ \$name = Get-VerticalName ') '縦の一覧の中の段は、Get-VerticalName で作る（名前がなければフォルダの名前）'
 Assert-True ($andonText -match '\$label = Get-AgentLabel \$e\s+if \(\$script:Vertical\) \{ \$name = Get-VerticalName -Name \$e\.Name -Cwd \$e\.Cwd \}\s+else \{ \$name = Get-HorizontalName -Name \$e\.Name -Label \$label \}') '横の一覧の「セッション」は、Get-HorizontalName で印を名前の前に付ける'
-Assert-True ($andonText -match 'if \(\$script:Vertical\) \{ \[void\]\$item\.SubItems\.Add\(\$label\) \}') '縦の一覧は、印を 5 つ目の SubItem に入れる（横の一覧には足さない）'
+Assert-True ($andonText -match '\$texts = @\(\(Get-StatusLabel \$e\), \$elapsed, \$name, \(Get-EntryFolder \$e\)\)\s+if \(\$script:Vertical\) \{ \$texts \+= \$label \}') '縦の一覧は、印を 5 つ目の SubItem に入れる（横の一覧には足さない）'
 $verticalItemAst = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-VerticalItem' }, $true)
 $verticalItemText = ''
 if ($verticalItemAst) { $verticalItemText = $verticalItemAst.Extent.Text }
@@ -2019,7 +2055,7 @@ $startSwitch = Get-AndonFunctionText 'Start-OrcaTabSwitch'
 Assert-True ($startSwitch.Contains("@('terminal', 'list', '--environment', `$Environment, '--json')") -and $startSwitch.Contains('Test-OrcaId $Environment) -or -not (Test-OrcaId $PaneKey)')) 'リモートのタブの一覧は、形を確かめたペアリング先の ID で取る'
 $updateSwitch = Get-AndonFunctionText 'Update-OrcaTabSwitch'
 Assert-True ($updateSwitch.Contains('Select-OrcaTerminalByPane -Terminals $terminals -PaneKey $s.PaneKey') -and $updateSwitch.Contains("'--terminal', `$handle, '--environment', `$s.Environment, '--json'")) 'リモートのタブは区画で選び、そのペアリング先に向けて切り替える'
-Assert-True ((Get-AndonFunctionText 'Update-ListView').Contains('SubItems.Add((Get-EntryFolder $e))')) '一覧の「フォルダ」は Get-EntryFolder（リモートは、ペアリング先の名前を前に付ける）'
+Assert-True ((Get-AndonFunctionText 'Update-ListView').Contains('(Get-EntryFolder $e))')) '一覧の「フォルダ」は Get-EntryFolder（リモートは、ペアリング先の名前を前に付ける）'
 Assert-True ((Get-AndonFunctionText 'Get-AlertWindows') -match '(?s)if \(Test-OrcaKey .{0,300}OrcaPath = \[string\]\$app.Path') 'リモートのセッションの点滅は、この PC の Orca のウィンドウで見分ける'
 Assert-True ($andonText -match '(?s)\$remote = Update-OrcaRemote -Now \$now.{0,400}catch \{ try \{ Stop-OrcaRemotePoll \} catch \{ \} \}') 'リモートを読む処理が失敗しても、ほかのセッションの表示は続ける'
 Assert-True ($andonText -match '(?s)\$form.Add_FormClosed\(\{.{0,300}Stop-OrcaRemotePoll') '終了するときに、リモートを読んでいる CLI を止める'
@@ -2658,10 +2694,11 @@ try {
     Remove-Item -LiteralPath (Join-Path $sessions '100.0123abcd.json'), (Join-Path $tmp '201.json') -Force
     # 画面の部分（ドットソースの境界より後ろ）で、claude agents --json の結果を取り込むときに sessions フォルダを渡しているか
     $stateCalls = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-SessionState' }, $true))
-    # 一覧を作り直したら、スクロール位置を戻す。EndUpdate の前に戻すと、ずれた位置になる
+    # 一覧の中身は、行を消さずに書き換える（消すと、スクロールバーのつまみが動いて見える）。スクロール位置は、書き換える前に覚え、あとで合わせる
     $listText = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Update-ListView' }, $true).Extent.Text
-    $order = @('$list.TopItem.Tag', '$list.Items.Clear()', '$list.EndUpdate()', 'Update-VerticalColumn', 'Get-ListTopIndex', '$list.TopItem = ', 'Sync-HoverTip') | ForEach-Object { $listText.IndexOf($_) }
-    Assert-True (($order -notcontains -1) -and (($order -join ',') -eq (($order | Sort-Object) -join ','))) 'スクロール位置は、一覧を作り直す前に覚え、作り直し終えてから戻す'
+    $order = @('$list.TopItem.Tag', 'Set-ListRows', 'Update-VerticalColumn', 'Get-ListTopIndex', '$list.TopItem = ', 'Sync-HoverTip') | ForEach-Object { $listText.IndexOf($_) }
+    Assert-True (($order -notcontains -1) -and (($order -join ',') -eq (($order | Sort-Object) -join ','))) 'スクロール位置は、一覧を書き換える前に覚え、書き換え終えてから合わせる'
+    Assert-Equal ([regex]::Matches($listText, 'Items\.Clear|BeginUpdate|EndUpdate').Count) 0 '一覧を書き換えるとき、行を全部は消さない'
     # クリックで開くのに失敗しても、例外の画面を出さない。Open-Session は、失敗を通知する Invoke-OpenSession からだけ呼ぶ
     function Get-CallerNames {
         <# $Match に合うものを含む関数の名前（重なりは 1 つにする）。関数の外なら「（関数の外）」 #>
