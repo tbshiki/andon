@@ -250,6 +250,8 @@ function Find-AndonClaudeHandlers {
     $hooks = Get-AndonJsonMember $root 'hooks'
     if (-not $hooks -or $hooks.Value.Type -cne 'object') { return }
     foreach ($ev in @($hooks.Value.Members)) {
+        # andon が使うイベントの中だけを見る（ほかのイベントの hook には、名前を含んでいても触らない）
+        if ($script:AndonClaudeHookEvents -cnotcontains $ev.Key) { continue }
         if ($ev.Value.Type -cne 'array') { continue }
         $groups = @($ev.Value.Items)
         for ($g = 0; $g -lt $groups.Count; $g++) {
@@ -260,7 +262,17 @@ function Find-AndonClaudeHandlers {
             for ($h = 0; $h -lt $handlers.Count; $h++) {
                 if ($handlers[$h].Type -cne 'object') { continue }
                 $text = $Json.Substring($handlers[$h].Start, $handlers[$h].End - $handlers[$h].Start)
-                if ($text.IndexOf($script:AndonClaudeHookName, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+                # 動かすもの（command か、args の要素）に名前があるものだけ。説明などに名前を含むだけの hook は数えない
+                $isAndon = $false
+                foreach ($hm in @($handlers[$h].Members)) {
+                    $values = @()
+                    if ($hm.Key -ceq 'command' -and $hm.Value.Type -ceq 'string') { $values = @($hm.Value) }
+                    elseif ($hm.Key -ceq 'args' -and $hm.Value.Type -ceq 'array') { $values = @($hm.Value.Items | Where-Object { $_.Type -ceq 'string' }) }
+                    foreach ($v in $values) {
+                        if ($Json.Substring($v.Start, $v.End - $v.Start).IndexOf($script:AndonClaudeHookName, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $isAndon = $true }
+                    }
+                }
+                if (-not $isAndon) { continue }
                 [pscustomobject]@{
                     Event = $ev.Key; Hooks = $hooks.Value; Member = $ev; Groups = $ev.Value; GroupIndex = $g
                     Handlers = $hp.Value; HandlerIndex = $h; Text = $text
@@ -346,10 +358,19 @@ function Add-AndonClaudeHooks {
 }
 
 function Read-AndonClaudeSettingsFile {
-    <# settings.json の中身。なければ空 #>
+    <# settings.json の中身（先頭の BOM は除く）。なければ空。UTF-8 として読めないバイトがあれば例外
+       （読めないバイトを別の文字に置き換えて書き戻さないため） #>
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
-    return [IO.File]::ReadAllText($Path, (New-Object System.Text.UTF8Encoding($false)))
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $skip = 0
+    if (Test-AndonUtf8Bom $bytes) { $skip = 3 }
+    return (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes, $skip, $bytes.Length - $skip)
+}
+
+function Test-AndonUtf8Bom {
+    param([byte[]]$Bytes)
+    return $null -ne $Bytes -and $Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF
 }
 
 function Set-AndonClaudeHooks {
@@ -367,11 +388,16 @@ function Set-AndonClaudeHooks {
         $new = Remove-AndonClaudeHooks -Json $old
     }
     if ($new -ceq $old) { return }
-    $utf8 = New-Object System.Text.UTF8Encoding($false)
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $exists = Test-Path -LiteralPath $Path -PathType Leaf
-    if ($exists) { [IO.File]::WriteAllText("$Path.andon-backup", $old, $utf8) }
+    # BOM があれば、あるまま書く。写しは、バイトのまま作る
+    $bom = $false
+    if ($exists) {
+        $bom = Test-AndonUtf8Bom ([IO.File]::ReadAllBytes($Path))
+        [IO.File]::Copy($Path, "$Path.andon-backup", $true)
+    }
+    $utf8 = New-Object System.Text.UTF8Encoding($bom)
     $tmp = '{0}.{1}.andon-tmp' -f $Path, [guid]::NewGuid().ToString('N')
     try {
         [IO.File]::WriteAllText($tmp, $new, $utf8)

@@ -5051,6 +5051,53 @@ Assert-True ($andonText.Contains('-SessionsDir $script:SessionsDir -Compactions 
 Assert-True ($andonText.Contains('$miCompact.Add_Click({') -and $andonText.Contains('$miCompact.Visible = $script:ClaudeHookLoaded')) 'トレイのメニューに項目があり、hook のスクリプトを読めたときだけ出す'
 
 # ---------------------------------------------------------------------------
+Write-Host '== レビューで直した分（2026-12-21）'
+$rvTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-review-' + [guid]::NewGuid().ToString('N'))
+try {
+    New-Item -ItemType Directory -Path $rvTmp -Force | Out-Null
+    $rvPath = Join-Path $rvTmp 'settings.json'
+    $rvBytes = [byte[]](@(0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes($chUser))
+    [IO.File]::WriteAllBytes($rvPath, $rvBytes)
+    Set-AndonClaudeHooks -Enabled $true -Path $rvPath -ScriptPath $chScript -PowerShellPath $chPs
+    $rvAfter = [IO.File]::ReadAllBytes($rvPath)
+    $rvBackup = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$rvPath.andon-backup")) -ceq [Convert]::ToBase64String($rvBytes)
+    Assert-Equal "$(Test-AndonUtf8Bom $rvAfter)|$($rvAfter[3])|$rvBackup|$(Test-AndonClaudeHooks (Read-AndonClaudeSettingsFile -Path $rvPath) -ScriptPath $chScript)" 'True|123|True|True' 'BOM 付きの settings.json は、BOM を 1 つ付けたまま書く。写しは、バイトのまま'
+    Set-AndonClaudeHooks -Enabled $false -Path $rvPath
+    Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($rvPath)) -ceq [Convert]::ToBase64String($rvBytes)) 'BOM 付きの settings.json も、外すと 1 バイトも変わらない'
+    $rvBad = [byte[]]([Text.Encoding]::UTF8.GetBytes('{"a":"') + @(0xFF) + [Text.Encoding]::UTF8.GetBytes('"}'))
+    [IO.File]::WriteAllBytes($rvPath, $rvBad)
+    Assert-Throws { Set-AndonClaudeHooks -Enabled $true -Path $rvPath -ScriptPath $chScript -PowerShellPath $chPs } 'UTF-8 として読めないバイトのある settings.json には足さない（例外）'
+    Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($rvPath)) -ceq [Convert]::ToBase64String($rvBad)) 'UTF-8 として読めないバイトのある settings.json は、書き換えない'
+}
+finally { Remove-Item -LiteralPath $rvTmp -Recurse -Force -ErrorAction SilentlyContinue }
+$rvOther = '{"hooks":{"Stop":[{"hooks":[{"command":"echo see andon-claude-hook.ps1 docs"}]}],"PreCompact":[{"hooks":[{"command":"x","description":"not andon-claude-hook.ps1"}]}]}}'
+Assert-Equal "$(Test-AndonClaudeHooksAny $rvOther)|$((Remove-AndonClaudeHooks $rvOther) -ceq $rvOther)" 'False|True' 'ほかのイベントの hook と、説明に名前を含むだけの hook は、andon の hook とみなさず、外さない'
+$rvOtherAdded = Add-AndonClaudeHooks -Json $rvOther -ScriptPath $chScript -PowerShellPath $chPs
+Assert-Equal "$(@(Find-AndonClaudeHandlers $rvOtherAdded).Count)|$((Remove-AndonClaudeHooks $rvOtherAdded) -ceq $rvOther)" '2|True' '名前を含むほかの hook があっても、足して外すと元のとおりに戻る'
+
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 1 'busy' -Pre 0.5)
+Assert-Equal (Step-Compact 4 'idle' -Pre 0.5 -Post 3) 'False|idle|False|null' '短い圧縮が終わる'
+Assert-Equal (Step-Compact 6 'busy' -Pre 0.5 -Post 3) 'False|busy|False|6' '圧縮のすぐあとに送ったプロンプトの実行中に、終わった圧縮の記録を当てない'
+Assert-Equal (Step-Compact 8 'idle' -Pre 0.5 -Post 3) 'True|idle|True|8' '圧縮のすぐあとの短いターンの完了は知らせる'
+
+$script:State = @{}
+[void](Update-OrcaRemoteState -Sessions @((New-RemoteSession 'r:1' 'waiting' 1)) -EnvId $envA -EnvName 'Work Laptop' -Now $c0)
+$rvKey = "orca:${envA}:r:1"
+Set-EntrySeen -Entry $script:State[$rvKey]
+[void](Update-OrcaRemoteState -Sessions @((New-RemoteSession 'r:1' 'waiting' 1)) -EnvId $envA -EnvName 'Work Laptop' -Now $c0.AddSeconds(10))
+Assert-Equal (Test-EntrySeen $script:State[$rvKey]) $true 'リモートの同じ待ちは、取り直しても確認済みのまま'
+[void](Update-OrcaRemoteState -Sessions @((New-RemoteSession 'r:1' 'waiting' 2)) -EnvId $envA -EnvName 'Work Laptop' -Now $c0.AddSeconds(20))
+Assert-Equal "$(Test-EntrySeen $script:State[$rvKey])|$(Test-EntryPending $script:State[$rvKey])" 'False|True' 'リモートの待ちの時刻が変わったら（答えて、同じ待ちにもう一度なった）、確認済みを持ち越さない'
+$script:State = @{}
+
+$rvIgnored = New-GroupEntry 'g9' 'orca' 'idle' $true
+$rvIgnored | Add-Member -NotePropertyName Ignored -NotePropertyValue $true
+Assert-Equal "$(Clear-GroupUnread -Entries @($rvIgnored) -Group 'orca')|$($rvIgnored.Unread)" 'False|True' '「表示しない」から戻しても、無視した行の完了は既読にしない'
+Assert-True ((Get-AndonFunctionText 'Set-AllRead') -match 'Test-EntryAsking \$e\) -and \(Get-EntryMode -Entry \$e -LocalMode \$script:LocalMode -OrcaMode \$script:OrcaMode\) -le 0\) \{ continue \}') '「すべて既読」は、「表示しない」で隠している待ちを確認済みにしない'
+Assert-True ((Get-AndonFunctionText 'Set-ClaudeCompactHookEnabled').Contains('圧縮のきっかけ')) '確かめる画面に、きっかけも書くと示す'
+# ---------------------------------------------------------------------------
 $passed = $script:Count - $script:Failures
 Write-Host ''
 Write-Host "$passed / $($script:Count) passed"

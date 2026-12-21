@@ -193,8 +193,8 @@ function New-StateEntry {
         # 確認した待ち・エラー（Seen。そのときの状態の印（Get-EntryMark）を覚え、状態が変わったら効かなくなる。空は、していない。D-253）
         Ignored = $false; Seen = ''
         # 最後に、実行中でないと分かった時刻（IdleSeenAt）と、待機か shell から実行中になる前の控え（BusyFrom。Update-SessionState）。
-        # その実行中が会話の圧縮だけだったと分かったら、控えに戻す（D-258）
-        IdleSeenAt = $null; BusyFrom = $null
+        # その実行中が会話の圧縮だけだったと分かったら、控えに戻す（D-258）。CompactUsed は、終わったと分かった圧縮の前の時刻（同じ記録を、次の実行中に当てない）
+        IdleSeenAt = $null; BusyFrom = $null; CompactUsed = [long]0
     }
     if ($entry.Unread) { $entry.AlertAt = $Now }
     return $entry
@@ -231,7 +231,7 @@ function Test-CompactionStart {
     param($Record, $From)
     if (-not $Record -or -not $From -or $null -eq $From.IdleSeenAt) { return $false }
     $pre = [long]$Record.Pre
-    if ($pre -le 0) { return $false }
+    if ($pre -le 0 -or $pre -le [long]$From.Used) { return $false }
     return $pre -ge $From.IdleSeenAt.ToUniversalTime().AddSeconds(-5).Ticks -and $pre -le $From.BusySeenAt.ToUniversalTime().AddSeconds(2).Ticks
 }
 
@@ -356,7 +356,7 @@ function Update-SessionState {
                 if (-not $entry.BusyFrom -and ($entry.Status -ceq 'idle' -or $entry.Status -ceq 'shell')) {
                     $entry.BusyFrom = [pscustomobject]@{
                         Status = $entry.Status; Since = $entry.Since; Unread = $entry.Unread; AlertAt = $entry.AlertAt
-                        IdleSeenAt = $entry.IdleSeenAt; BusySeenAt = $Now
+                        IdleSeenAt = $entry.IdleSeenAt; BusySeenAt = $Now; Used = $entry.CompactUsed
                     }
                 }
                 # 圧縮の途中なら、前の状態のまま見せる。記録が、実行中と分かったあとに届いたときは、ここで前の状態に戻す。
@@ -366,8 +366,8 @@ function Update-SessionState {
                     $status = $entry.Status
                 }
             }
-            elseif ($entry.BusyFrom) {
-                if ($raw -ceq 'idle' -or $raw -ceq 'shell') {
+            else {
+                if ($entry.BusyFrom -and ($raw -ceq 'idle' -or $raw -ceq 'shell')) {
                     if (Test-CompactionDone $record $entry.BusyFrom $Now) {
                         if ($entry.Status -ceq 'busy') { Restore-EntryBusyFrom $entry }
                     }
@@ -375,6 +375,8 @@ function Update-SessionState {
                     elseif ($entry.Status -cne 'busy') { $entry.Status = 'busy' }
                 }
                 $entry.BusyFrom = $null
+                # 終わった圧縮の記録は、使い済みにする（圧縮のすぐあとに送ったプロンプトの実行中に、同じ記録を当てない）
+                if ($record -and [long]$record.Post -ge [long]$record.Pre) { $entry.CompactUsed = [long]$record.Pre }
             }
         }
         if (-not $entry) {
@@ -1479,11 +1481,11 @@ function Get-QuietKeys {
 
 function Clear-GroupUnread {
     <# 「表示しない」から戻したグループ（$Group）の、隠していたあいだに完了したセッションを既読にする（待機として出す。D-161 の 5）。
-       待ちとエラーは今の状態なので、そのまま（赤く出す）。既読にしたものがあれば $true #>
+       待ちとエラーは今の状態なので、そのまま（赤く出す）。無視した行も、そのまま（戻したときに完了として出す）。既読にしたものがあれば $true #>
     param([object[]]$Entries, [string]$Group)
     $changed = $false
     foreach ($e in @($Entries)) {
-        if ($null -eq $e -or (Get-EntryGroup $e) -ne $Group -or (Test-EntryAsking $e) -or -not $e.Unread) { continue }
+        if ($null -eq $e -or (Get-EntryGroup $e) -ne $Group -or (Test-EntryAsking $e) -or (Test-EntryIgnored $e) -or -not $e.Unread) { continue }
         $e.Unread = $false
         $changed = $true
     }
@@ -3264,6 +3266,10 @@ function Update-OrcaRemoteState {
             $entry.AlertAt = $Now
             $alert = $true
         }
+        elseif ($entry.Status -eq 'waiting' -and $s.Status -eq 'waiting' -and $entry.CodexAt -ne $s.At) {
+            # 取りに行く間隔が長いあいだに、答えて、同じ待ちにもう一度なった。前の待ちの確認済みを、次の待ちに持ち越さない
+            $entry.Seen = ''
+        }
         elseif (Set-EntryStatus -Entry $entry -Status $s.Status -Now $Now) {
             # 完了でない idle（中断した done など）に変わったときは、知らせない
             if ($s.Status -eq 'idle' -and -not $s.Done) { $entry.Unread = $false; $entry.AlertAt = $null }
@@ -4184,7 +4190,7 @@ function Set-ClaudeCompactHookEnabled {
     if ($Enabled) {
         $ask = "Claude Code の設定（$path）に、andon の hook を 2 つ足します（会話の圧縮の前に動く PreCompact と、後に動く PostCompact）。`n`n" +
         "・待機しているセッションが、会話の圧縮のあいだだけ実行中になっても、「完了」として知らせなくなります。`n" +
-        "・hook は、セッションの ID と、圧縮の前と後の時刻だけを、$($script:ClaudeStateDir) に書きます。会話の中身は書きません。`n" +
+        "・hook は、セッションの ID と、圧縮の前と後の時刻、圧縮のきっかけ（手動か自動か）だけを、$($script:ClaudeStateDir) に書きます。会話の中身は書きません。`n" +
         "・ほかの設定は変えません。書き換える前の写しを、settings.json.andon-backup に残します。`n" +
         "・圧縮のたびに、PowerShell が 2 回動きます（1 回 1 秒ほど）。`n`n" +
         '足しますか？'
@@ -5182,7 +5188,12 @@ function Switch-AndonWindow {
 
 function Set-AllRead {
     # 無視した行は、そのまま（戻したときに、無視していたあいだの完了が分かる）。待ち・エラーは、確認済みにする
-    foreach ($e in $script:State.Values) { if (-not (Test-EntryIgnored $e)) { Set-EntrySeen -Entry $e } }
+    # 「表示しない」で隠している待ち・エラーも、そのまま（見えていないものを確認済みにしない。戻したときに赤く出す）
+    foreach ($e in $script:State.Values) {
+        if (Test-EntryIgnored $e) { continue }
+        if ((Test-EntryAsking $e) -and (Get-EntryMode -Entry $e -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode) -le 0) { continue }
+        Set-EntrySeen -Entry $e
+    }
     Update-ListView
 }
 
