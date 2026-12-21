@@ -236,13 +236,13 @@ function Test-CompactionStart {
 }
 
 function Test-CompactionHold {
-    <# 実行中のセッションを、圧縮の途中として、前の状態のまま見せるか。圧縮の後の記録がまだなければ、圧縮の前から 10 分まで。
+    <# 実行中のセッションを、圧縮の途中として、前の状態のまま見せるか。圧縮の後の記録がまだなければ、圧縮の前から 2 分まで（見た圧縮は 35 秒ほど。後の記録が届かないまま利用者のターンが続いているときに、待機のまま見せ続けない）。
        後の記録があれば、そこから 5 秒まで（それより長く実行中なら、利用者のターンが続いている） #>
     param($Record, $From, [datetime]$Now)
     if (-not (Test-CompactionStart $Record $From)) { return $false }
     $ticks = $Now.ToUniversalTime().Ticks
     if ([long]$Record.Post -ge [long]$Record.Pre) { return $ticks -le [long]$Record.Post + 5 * [TimeSpan]::TicksPerSecond }
-    return $ticks -le [long]$Record.Pre + 600 * [TimeSpan]::TicksPerSecond
+    return $ticks -le [long]$Record.Pre + 120 * [TimeSpan]::TicksPerSecond
 }
 
 function Test-CompactionDone {
@@ -359,15 +359,18 @@ function Update-SessionState {
                         IdleSeenAt = $entry.IdleSeenAt; BusySeenAt = $Now
                     }
                 }
-                # 圧縮の途中なら、前の状態のまま見せる。記録が、実行中と分かったあとに届いたときは、ここで前の状態に戻す
+                # 圧縮の途中なら、前の状態のまま見せる。記録が、実行中と分かったあとに届いたときは、ここで前の状態に戻す。
+                # 前の状態のまま見せているあいだに既読にしたものを、未読に戻さないよう、戻すのは実行中にしていたときだけ
                 if ($entry.BusyFrom -and (Test-CompactionHold $record $entry.BusyFrom $Now)) {
-                    Restore-EntryBusyFrom $entry
+                    if ($entry.Status -ceq 'busy') { Restore-EntryBusyFrom $entry }
                     $status = $entry.Status
                 }
             }
             elseif ($entry.BusyFrom) {
                 if ($raw -ceq 'idle' -or $raw -ceq 'shell') {
-                    if (Test-CompactionDone $record $entry.BusyFrom $Now) { Restore-EntryBusyFrom $entry }
+                    if (Test-CompactionDone $record $entry.BusyFrom $Now) {
+                        if ($entry.Status -ceq 'busy') { Restore-EntryBusyFrom $entry }
+                    }
                     # 前の状態のまま見せていたが、圧縮だけだったと言い切れない。実行中だったことにして、下で完了として知らせる
                     elseif ($entry.Status -cne 'busy') { $entry.Status = 'busy' }
                 }

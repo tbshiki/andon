@@ -4815,7 +4815,8 @@ Assert-True (-not [regex]::IsMatch($chAddedCrlf, "(?<!`r)`n") -and (Remove-Andon
 $chEmpty = Add-AndonClaudeHooks -Json '' -ScriptPath $chScript -PowerShellPath $chPs
 Assert-Equal "$(Test-AndonClaudeHooks $chEmpty -ScriptPath $chScript)|$(@((ConvertFrom-Json $chEmpty).hooks.PreCompact).Count)" 'True|1' '空の設定には、hooks だけの設定を作る'
 $chLine = Add-AndonClaudeHooks -Json '{"a":1}' -ScriptPath $chScript -PowerShellPath $chPs
-Assert-Equal "$((ConvertFrom-Json $chLine).a)|$(Test-AndonClaudeHooks $chLine)|$((ConvertFrom-Json (Remove-AndonClaudeHooks $chLine)).a)" '1|True|1' 'hooks のない 1 行の設定にも足せて、外せる'
+Assert-Equal "$((ConvertFrom-Json $chLine).a)|$(Test-AndonClaudeHooks $chLine)" '1|True' 'hooks のない 1 行の設定にも足せる'
+Assert-Equal (Remove-AndonClaudeHooks $chLine) "{`"a`":1,`n  `"hooks`": {}}" 'hooks のなかった設定から外すと、andon が作った空の hooks だけが残る（ほかの文字は変わらない）'
 # andon の hook が、ほかの hook と同じ組にあるとき、組の先頭にあるとき
 $chShared = '{"hooks":{"PreCompact":[{"hooks":[{"command":"a"},{"command":"x andon-claude-hook.ps1"},{"command":"b"}]}]}}'
 Assert-Equal (Remove-AndonClaudeHooks $chShared) '{"hooks":{"PreCompact":[{"hooks":[{"command":"a"},{"command":"b"}]}]}}' '同じ組にほかの hook があれば、andon の hook だけを外す'
@@ -4965,6 +4966,15 @@ $script:State = @{}
 [void](Step-Compact 0 'idle')
 [void](Step-Compact 50 'idle' -Pre 9)
 Assert-Equal (Step-Compact 60 'busy' -Pre 9) 'False|busy|False|60' '最後に待機と分かった時より 5 秒より前の圧縮の記録は、後の記録がなくても当てない'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 10 'busy')
+[void](Step-Compact 20 'idle')
+[void](Step-Compact 30 'busy' -Pre 29)
+Set-EntrySeen -Entry $script:State['1']
+Assert-Equal (Step-Compact 40 'busy' -Pre 29) 'False|idle|False|20' '圧縮のあいだに既読にした完了を、次の取り直しで未読に戻さない'
+Assert-Equal (Step-Compact 62 'idle' -Pre 29 -Post 61) 'False|idle|False|20' '圧縮のあいだに既読にした完了は、圧縮が終わっても既読のまま'
+
 # 迷ったら知らせる
 $script:State = @{}
 [void](Step-Compact 0 'idle')
@@ -4999,8 +5009,9 @@ Assert-Equal (Step-Compact 130 'idle' -Pre 90 -Post 129) 'True|idle|True|130' '�
 $script:State = @{}
 [void](Step-Compact 0 'idle')
 [void](Step-Compact 10 'busy' -Pre 9)
-Assert-Equal (Step-Compact 609 'busy' -Pre 9) 'False|idle|False|null' '圧縮の後の記録がなくても、10 分までは待機のまま'
-Assert-Equal (Step-Compact 610 'busy' -Pre 9) 'False|busy|False|610' '10 分たっても実行中なら、実行中にする'
+Assert-Equal (Step-Compact 129 'busy' -Pre 9) 'False|idle|False|null' '圧縮の後の記録がなくても、2 分までは待機のまま'
+Assert-Equal (Step-Compact 130 'busy' -Pre 9) 'False|busy|False|130' '2 分たっても実行中なら、実行中にする'
+Assert-Equal (Step-Compact 160 'idle' -Pre 9) 'True|idle|True|160' 'そのあとの完了は知らせる'
 $script:State = @{}
 [void](Step-Compact 0 'idle')
 [void](Step-Compact 50 'idle' -Pre 9 -Post 41)
