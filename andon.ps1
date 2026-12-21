@@ -334,11 +334,15 @@ function Test-EntryAsking {
 function Get-EntryMark {
     <# 今の状態の印（状態、待っている理由、その状態になった時刻）。「無視する」と確認済みは、この印を覚え、印が変わったら
        効かなくなる（次に状態が変わるまで。D-252）。答えて同じ待ちにもう一度なったときも、時刻が違うので効かない。
-       Codex の共有デーモンにつなぎ直して同じ待ちを戻したときは、時刻も戻るので、効いたまま #>
+       Codex の共有デーモンにつなぎ直して同じ待ちを戻したときは、時刻も戻るので、効いたまま。
+       Codex の同じ許可要求は、hook からは permission prompt、共有デーモンからは approval と届くので、同じ理由として扱う
+       （デーモンが確かめたときや、切れて hook の表示に戻ったときに、無視を終わらせない） #>
     param($Entry)
     $since = ''
     if ($Entry.Since) { $since = [string]([datetime]$Entry.Since).Ticks }
-    return '{0}|{1}|{2}' -f $Entry.Status, $Entry.WaitingFor, $since
+    $reason = [string]$Entry.WaitingFor
+    if ($reason -eq 'approval') { $reason = 'permission prompt' }
+    return '{0}|{1}|{2}' -f $Entry.Status, $reason, $since
 }
 
 function Test-EntryIgnored {

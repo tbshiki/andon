@@ -3997,6 +3997,32 @@ foreach ($daemonFirst in $true, $false) {
     Assert-True (Update-CodexState @($permission) $t0.AddSeconds(8)) '接続したままでも後着分を一度だけまとめる'
 }
 
+# 無視と確認済みは、同じ要求のあいだは続き（デーモンの確かめ、読み直し、切断と再接続）、次の要求で終わる（D-252、D-255）
+foreach ($mute in 'ignored', 'seen') {
+    foreach ($daemonFirst in $true, $false) {
+        $script:State = @{}
+        $null = Update-CodexState @($cli) $t0
+        $entry = $script:State['codex:t1']
+        $permission = New-CodexSession 't1' 'waiting' 2 -WaitingFor 'permission prompt'
+        if ($daemonFirst) { $null = Send-TestApproval $client $t0 } else { $null = Update-CodexState @($permission) $t0 }
+        if ($mute -eq 'ignored') { [void](Set-EntryIgnored -Entry $entry -On $true) } else { Set-EntrySeen -Entry $entry }
+        $muted = { if ($mute -eq 'ignored') { Test-EntryIgnored $entry } else { Test-EntrySeen $entry } }
+        $name = "${mute}（デーモンが先: $daemonFirst）"
+        Assert-True (& $muted) "${name}: 待ちを無視・確認済みにできる"
+        if ($daemonFirst) { $late = Update-CodexState @($permission) $t0.AddSeconds(1) } else { $late = (Send-TestApproval $client $t0.AddSeconds(1)).Alert }
+        Assert-Equal "$late|$(& $muted)" 'False|True' "${name}: 同じ要求がもう一方から届いても、続く"
+        Assert-Equal "$((Send-TestApproval $client $t0.AddSeconds(2)).Alert)|$(Update-CodexState @($permission) $t0.AddSeconds(2))|$(& $muted)" 'False|False|True' "${name}: 同じ要求を読み直しても、続く"
+        Disconnect-CodexDaemon
+        Assert-Equal "$(& $muted)|$(Test-EntryPending $entry)" 'True|False' "${name}: 切断で hook の表示に戻っても、続く"
+        $null = Send-TestApproval $client $t0.AddSeconds(3)
+        Assert-True (& $muted) "${name}: つなぎ直しても、続く"
+        $permission.At = 3
+        $next = Update-CodexState @($permission) $t0.AddSeconds(4)
+        Assert-Equal "$next|$(& $muted)|$(Test-EntryPending $entry)|$(Get-Rank $entry)" 'True|False|True|0' "${name}: 同じターンの次の要求は、知らせて、赤に戻す"
+    }
+}
+Disconnect-CodexDaemon
+
 $script:State = @{}
 
 # hook より先に通知し、hook が届く前に切断した場合。再接続は別のクライアントを使う。
