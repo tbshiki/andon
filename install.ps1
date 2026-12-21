@@ -50,8 +50,10 @@ function Get-AndonPayload {
        - README.txt: zip を開いた人が読む、入れ方の説明
        - andon-codex-hook.ps1: Codex の hooks から呼ばれ、Codex のセッションの状態を書く。名前を変えない
          （利用者の ~/.codex/hooks.json に、インストール先のこのファイルのパスが書かれ、Codex はそれを信頼している）
-       - andon-device-bridge.ps1: 外部デバイスへの表示のブリッジ。andon が、トレイのメニューで選ばれているあいだ動かす #>
-    return @('andon.ps1', 'install.ps1', 'install.cmd', 'README.txt', 'andon.ico', 'LICENSE', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1')
+       - andon-device-bridge.ps1: 外部デバイスへの表示のブリッジ。andon が、トレイのメニューで選ばれているあいだ動かす
+       - andon-claude-hook.ps1: Claude Code の hooks から呼ばれ、会話の圧縮の前と後の時刻を書く。名前を変えない
+         （利用者の Claude Code の settings.json に、インストール先のこのファイルのパスが書かれる） #>
+    return @('andon.ps1', 'install.ps1', 'install.cmd', 'README.txt', 'andon.ico', 'LICENSE', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1', 'andon-claude-hook.ps1')
 }
 
 function New-AndonPackage {
@@ -70,6 +72,33 @@ function New-AndonPackage {
     # zip の直下に置く。エクスプローラーの「すべて展開」は、zip の名前のフォルダを作ってそこに展開する
     Compress-Archive -LiteralPath $files -DestinationPath $zip
     return $zip
+}
+
+function Remove-AndonClaudeData {
+    <# アンインストールのとき、Claude Code の settings.json から andon の hook を外す（ほかの設定は 1 文字も変えない）。
+       settings.json を扱う関数は andon-claude-hook.ps1（$HookScript）にある。$SettingsPath を渡さなければ、
+       Claude Code の設定のフォルダの settings.json。出すメッセージを返す。hook が書いた記録は、Remove-AndonCodexData が
+       フォルダごと消す #>
+    param([string]$HookScript, [string]$SettingsPath = '')
+    $lines = @()
+    if (-not (Test-Path -LiteralPath $HookScript -PathType Leaf)) { return $lines }
+    $shown = $SettingsPath
+    if (-not $shown) { $shown = '~\.claude\settings.json' }
+    try {
+        . $HookScript
+        if (-not $SettingsPath) { $SettingsPath = Join-Path (Get-AndonClaudeHome) 'settings.json' }
+        $shown = $SettingsPath
+        $current = Read-AndonClaudeSettingsFile -Path $SettingsPath
+        # 名前がどこにもなければ、JSON として読めなくても、することはない
+        if ($current.IndexOf('andon-claude-hook.ps1', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Set-AndonClaudeHooks -Enabled $false -Path $SettingsPath
+            if ((Read-AndonClaudeSettingsFile -Path $SettingsPath) -cne $current) { $lines += "andon の hook を消しました: $SettingsPath" }
+        }
+    }
+    catch {
+        $lines += "注意: Claude Code の設定から andon の hook を消せませんでした。$shown から、andon-claude-hook.ps1 を動かす hook を手で消してください: $($_.Exception.Message)"
+    }
+    return $lines
 }
 
 function Remove-AndonCodexData {
@@ -454,7 +483,10 @@ try {
             if (Remove-AndonShortcut -Path $lnk) { Write-Host "消しました: $lnk" }
         }
         foreach ($key in @(Remove-AndonRegistry)) { Write-Host "消しました: $key" }
-        # Codex の hooks.json から andon の hook を消し、hook が書いた記録を消す。インストール先を消す前に行う
+        # Claude Code の settings.json と Codex の hooks.json から andon の hook を消し、hook が書いた記録を消す。インストール先を消す前に行う
+        foreach ($line in @(Remove-AndonClaudeData -HookScript (Join-Path $PSScriptRoot 'andon-claude-hook.ps1'))) {
+            if ($line.StartsWith('注意:')) { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
+        }
         foreach ($line in @(Remove-AndonCodexData -HookScript (Join-Path $PSScriptRoot 'andon-codex-hook.ps1') -DataDir (Join-Path $env:LOCALAPPDATA 'andon'))) {
             if ($line.StartsWith('注意:')) { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
         }

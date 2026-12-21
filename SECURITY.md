@@ -21,6 +21,8 @@
 報告の範囲を判断する参考にしてください。andon が行うのは次のことだけです。
 
 - `claude agents --json` を実行し、セッションの一覧を読む
+- トレイのメニューの「Claude の圧縮を「完了」にしない」を選んだときだけ、Claude Code の設定（`~/.claude/settings.json`。`CLAUDE_CONFIG_DIR` があればその下）に、andon の hook（`PreCompact` と `PostCompact` で `andon-claude-hook.ps1` を動かすもの）を足す、または消す。足す前に、何を書くかを示して確かめる。JSON として読んで書き直すことをせず、文字のまま、andon の hook のところだけを差し込み、外すので、ほかの設定は変わらない。書き換える前に、`settings.json.andon-backup` に写しを作る（`settings.json` と同じ中身なので、同じように扱う）。JSON として読めなければ触らない。メニューを開いたときは、チェックを決めるために `settings.json` を読む。読んだ中身のうち使うのは、`hooks` の中に andon の hook があるかだけ
+- `andon-claude-hook.ps1` は、Claude Code が、会話の圧縮の前と後に hook として動かす。Claude Code から渡る JSON のうち、セッションの ID、hook の種類、きっかけ（`manual` か `auto`）だけを使い、セッションの ID、圧縮の前と後の時刻、きっかけを `%LOCALAPPDATA%\andon\claude\<セッションの ID>.json` に書く（会話の中身、会話の記録の場所、作業フォルダ、圧縮の指示は書かない）。何も出力せず、終了コードはいつも 0（圧縮を止めない）。andon は、そのフォルダのファイル名と更新時刻を見て、取り直しのときに中身を読み、書かれてから 24 時間たった記録を消す
 - トレイのメニューの「Codex の状態を出す」か「Codex の連携を修復する」を選んだときだけ、Codex の hooks の設定（`~/.codex/hooks.json`。`CODEX_HOME` があればその下）に、andon の hook（`andon-codex-hook.ps1` を `async: true` で動かすもの）を足す、または消す。ほかの hook は変えない。書き換える前に、`hooks.json.andon-backup` に写しを作る。JSON として読めなければ触らない。Codex の `config.toml` には触らない。メニューを開いたときは、チェックを決めるために `hooks.json` を読む
 - `andon-codex-hook.ps1` は、Codex が hook として動かす。Codex から渡る JSON のうち、セッションの ID、状態、作業フォルダ、ターンの ID と、サブエージェントの許可要求かどうかだけを使い、`%LOCALAPPDATA%\andon\codex\<セッションの ID>.json` に書く（プロンプト、コマンド、返事の中身は書かない）。最初のイベント、前回特定できなかったとき、再開で以前のプロセスが終了していたときに、プロセスの一覧（`Win32_Process` の PID、親の PID、起動時刻、名前、起動引数）を読み、自分の親をたどって Codex のプロセスを探す。何も出力しない。Codex が信頼するのは、このスクリプトを動かすコマンドなので、スクリプトの中身は andon のアップデートで変わる
 - 「Codex の共有デーモンで待ちとエラーを補う」を明示的にオンにした場合だけ、実行中のローカル共有デーモンに `codex app-server proxy` で接続する。hook で把握した対象の ID を渡して `thread/read`（`includeTurns: false`）で状態を確認する。会話履歴を要求せず、応答は保存しない。接続順によってはデーモンの再起動まで、Codex が OpenAI に伝えるアプリ名が andon になることがある
@@ -54,10 +56,10 @@ andon が自分でネットワークに通信するのは、上の GitHub だけ
 
 `install.ps1` が行うのは次のことだけです。ネットワークには通信しません。管理者の権限を求めません。
 
-- 同じフォルダにある `andon.ps1`・`install.ps1`・`install.cmd`・`README.txt`・`andon.ico`・`LICENSE`・`andon-codex-hook.ps1`・`andon-device-bridge.ps1` を `%LOCALAPPDATA%\Programs\andon` に置き、ダウンロードした印（Mark of the Web）を外す
+- 同じフォルダにある `andon.ps1`・`install.ps1`・`install.cmd`・`README.txt`・`andon.ico`・`LICENSE`・`andon-codex-hook.ps1`・`andon-device-bridge.ps1`・`andon-claude-hook.ps1` を `%LOCALAPPDATA%\Programs\andon` に置き、ダウンロードした印（Mark of the Web）を外す
 - スタートメニューに、andon を起動するショートカットを作る。スタートアップのショートカットは、アップデートのときにあれば書き直す（新しくインストールするときは作らない）
 - Windows の「インストールされているアプリ」に andon を登録する（`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\tbshiki.andon`）。登録するアンインストールのコマンドは、cmd.exe を通さず、Windows PowerShell 5.1 を絶対パスで起動して `install.ps1 -Uninstall -PauseOnError` を実行する
 - 動いている andon を終了する。合図を受けられない古いバージョンは、`andon.ps1` を `-File` で動かしている PowerShell のプロセスを止める
-- `-Uninstall` を付けたときは、Codex の `hooks.json` から andon の hook を消し（ほかの hook は残す）、`%LOCALAPPDATA%\andon` を消す。あわせて、これらと、andon と Windows が作ったレジストリのキーと値（`AppUserModelId\tbshiki.andon`、`Notifications\Settings\tbshiki.andon`、`Uninstall\tbshiki.andon`、`StartupApproved\StartupFolder` の `andon.lnk`、設定の `Software\tbshiki\andon`。`Software\tbshiki` は、ほかに何もなければ消す）を消す
+- `-Uninstall` を付けたときは、Claude Code の `settings.json` と Codex の `hooks.json` から andon の hook を消し（ほかの設定と hook は残す）、`%LOCALAPPDATA%\andon` を消す。あわせて、これらと、andon と Windows が作ったレジストリのキーと値（`AppUserModelId\tbshiki.andon`、`Notifications\Settings\tbshiki.andon`、`Uninstall\tbshiki.andon`、`StartupApproved\StartupFolder` の `andon.lnk`、設定の `Software\tbshiki\andon`。`Software\tbshiki` は、ほかに何もなければ消す）を消す
 
 `install.cmd` は、同じフォルダの `install.ps1` を、Windows PowerShell 5.1 を絶対パスで起動して実行するだけです。失敗したときだけ、閉じる前にキーを待ちます。
