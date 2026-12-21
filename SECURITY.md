@@ -35,6 +35,7 @@
 - トレイのメニューの「Orca のリモートを出す」でペアリング先（ペアリングした Orca サーバー）を選んだときだけ、この PC で Orca のウィンドウが出ているあいだ、Orca の CLI を `orca worktree ps --environment <ペアリング先の ID> --limit 500 --json` で定期的に動かす（実行中か待ちのセッションがあれば 10 秒ごと、なければ 60 秒ごと。15 秒で終わらなければ止める）。CLI は、Orca がペアリングのときに覚えた繋ぎ先を使って、この PC からペアリング先のマシンへ通信する。andon は、繋ぎ先も、ペアリングの鍵も読まない。CLI の出力にはプロンプトや返事の文字も入るが、使うのは、状態、エージェントの種類、区画の ID、プロジェクトと workspace の名前、パス、状態が変わった時刻だけで、ほかは捨て、保存しない。ID は、英数字と `_` `.` `:` `-` だけのものに限って使う。andon は Orca を起動しない
 - 同じメニューを開いたときと、リモートを読み始めるときに、`orca environment list --json` でペアリング先の一覧を読み、ID と名前だけを使う（Orca が保存しているペアリング先を読むコマンドで、ペアリング先へは通信しない見込み）。リモートのセッションの行や通知をクリックしたときは、`orca terminal list --environment <ID> --json` と `orca terminal switch --terminal <handle> --environment <ID> --json` で、この PC の Orca をそのタブに切り替える
 - 点滅を止めるため、前面のウィンドウを調べ、VS Code のウィンドウなら題名を読む
+- 待ちや完了を知らせているセッションがあるあいだ、利用者がそのウィンドウを見たかを決めるため、同じく前面のウィンドウを調べ、最後にキーかマウスを操作してからの時間を Windows の API（`GetLastInputInfo`）で読む。分かるのは時刻だけで、何を操作したかは読まない。保存しない。知らせたあとに操作があったときは、そのセッションのウィンドウを 1 回だけ調べる（上の、コンソールのウィンドウと Orca のプロセスの調べ方と同じ）
 - 通知の送り元を `andon` と表示させるため、`HKCU\Software\Classes\AppUserModelId\tbshiki.andon` に表示名を書く
 - ウィンドウの位置と大きさ、「常に手前」、テーマ、縦表示、外部デバイスに表示するか、ターミナルのセッションと Orca のセッションの扱い、選んだ Orca のペアリング先の ID を、`HKCU\Software\tbshiki\andon` に書き、起動したときに読む（数値と、ペアリング先の ID の並びだけ。読めない値は使わない）。バージョン 0.3.2 の「Orca のセッションも通知する」の値は、引き継ぐために読む（書かない）
 - テーマを「Windows に合わせる」にしているときは、Windows のアプリ モード（`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` の `AppsUseLightTheme`）を読む（書かない）

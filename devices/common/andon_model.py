@@ -41,6 +41,9 @@ def row_colors(style):
         return (30, 64, 38), (235, 235, 235), False
     if style == "shell":  # シェル実行中
         return (64, 93, 71), (235, 235, 235), False
+    if style == "seen":  # 確認した待ち・エラー（まだ答えていない）
+        return (68, 32, 32), (235, 235, 235), False
+    # 無視した待ち・エラー（"ignored"）は、待機と同じ色
     return (25, 25, 25), (140, 140, 140), False  # 待機
 
 
