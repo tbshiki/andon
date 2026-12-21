@@ -63,7 +63,7 @@ Each item of `rows`:
 | --- | --- |
 | `key` | Identifies the session |
 | `rank` | 0: waiting or stopped on an error, 1: done, 2: busy, 3: idle. A session that the user ignored, and a waiting session that the user has looked at, are 3 |
-| `style` | Row color: the number 0 to 3, `"shell"`, `"seen"` (waiting, looked at but not answered) or `"ignored"` (waiting, ignored by the user). It is the same as `rank` except for these three |
+| `style` | Row color: the number 0 to 3, `"shell"`, `"seen"` (waiting, looked at but not answered) or `"ignored"` (ignored by the user, in any status). It is the same as `rank` except for these three |
 | `label` | Text of the status |
 | `agent` | Text of the agent mark, such as `Claude` or `Codex` |
 | `name` | Name of the session |

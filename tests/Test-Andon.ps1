@@ -1720,38 +1720,54 @@ $idleRow = New-StateEntry -Key '8' -Status 'idle' -StartedAt $null -Now $tm
 
 $ig = New-MuteEntry
 Assert-Equal "$(Get-Rank $ig)|$(Get-StatusLabel $ig)|$(Test-EntryPending $ig)|$(Test-EntryIgnored $ig)|$(Test-EntrySeen $ig)" '0|許可待ち|True|False|False' '何もしていない待ちは、赤で、件数に数える'
-Assert-Equal (Set-EntryIgnored -Entry $ig -On $true) $true '待ちの行は、無視にできる'
+Set-EntryIgnored -Entry $ig -On $true
 Assert-Equal "$(Get-Rank $ig)|$(Get-StatusLabel $ig)|$(Test-EntryPending $ig)" '4|無視（許可待ち）|False' '無視した行は、一番下に「無視（許可待ち）」と出し、件数に数えない（D-252）'
 Assert-Equal (Get-Rank $ig) ((Get-Rank $idleRow) + 1) '無視した行は、待機より下に並ぶ'
 Assert-Equal "$(Get-AlertLevel @($ig))|$(Get-AlertLevel @($ig, $busyRow))|$(Get-AlertLevel @($ig, $busyRow, $idleRow))" 'none|busy|none' '無視した行は、アイコンの色に数えない（全部が実行中のときの緑も止めない）'
 Assert-Equal $ig.Unread $true '無視にしても、既読かは変えない'
-Assert-Equal (Set-EntryIgnored -Entry $ig -On $false) $true 'もう一度選ぶと戻せる'
+Set-EntryIgnored -Entry $ig -On $false
 Assert-Equal "$(Get-Rank $ig)|$(Get-StatusLabel $ig)|$(Get-AlertLevel @($ig))" '0|許可待ち|waiting' '無視を戻すと、赤に戻る'
-[void](Set-EntryIgnored -Entry $ig -On $true)
+Set-EntryIgnored -Entry $ig -On $true
 $ig.WaitingFor = 'input needed'
-Assert-Equal "$(Get-Rank $ig)|$(Get-StatusLabel $ig)" '0|質問待ち' '待っている理由が変わったら、無視は終わる'
-[void](Set-EntryIgnored -Entry $ig -On $true)
+Assert-Equal "$(Get-Rank $ig)|$(Get-StatusLabel $ig)" '4|無視（質問待ち）' '待っている理由が変わっても、無視は続く（D-256）'
 [void](Set-EntryStatus -Entry $ig -Status 'busy' -Now $tm.AddSeconds(2))
-Assert-Equal "$(Get-Rank $ig)|$(Get-StatusLabel $ig)|$(Get-AlertLevel @($ig))" '2|実行中|busy' '答えて実行中になったら、無視は終わる'
+Assert-Equal "$(Get-Rank $ig)|$(Get-StatusLabel $ig)|$(Get-AlertLevel @($ig))|$(Test-EntryPending $ig)" '4|無視（実行中）|none|False' '答えて実行中になっても、無視は続く（緑にも数えない）'
 $again = Set-EntryStatus -Entry $ig -Status 'waiting' -Now $tm.AddSeconds(3)
-Assert-Equal "$again|$(Get-Rank $ig)|$(Get-StatusLabel $ig)|$(Test-EntryPending $ig)" 'True|0|質問待ち|True' '同じ待ちにもう一度なったら、また知らせる（無視は次に状態が変わるまで。D-252）'
+Assert-Equal "$again|$(Get-Rank $ig)|$(Get-StatusLabel $ig)|$(Test-EntryPending $ig)|$(Get-AlertLevel @($ig))" 'True|4|無視（質問待ち）|False|none' '次の待ちも、無視のまま（色と件数に出さない）'
+Assert-Equal (Get-AlertNotice -Entries @($ig) -Now $tm.AddSeconds(3)) $null '無視したセッションの待ちは、通知に載せない'
+$kept = Get-PendingFlashKeys -FlashKeys @{ '1' = (New-FlashMark 'p') } -State @{ '1' = $ig } -ForegroundTitle $null
+Assert-Equal $kept.Count 0 '無視したセッションの待ちは、点滅のきっかけにしない'
+[void](Set-EntryStatus -Entry $ig -Status 'busy' -Now $tm.AddSeconds(4))
+$doneAlert = Set-EntryStatus -Entry $ig -Status 'idle' -Now $tm.AddSeconds(5)
+Assert-Equal "$doneAlert|$(Get-StatusLabel $ig)|$($ig.Unread)|$(Get-AlertLevel @($ig))" 'True|無視（完了）|True|none' '無視したセッションの完了も、色に出さない（既読にはしない）'
+Assert-Equal (Get-AlertNotice -Entries @($ig) -Now $tm.AddSeconds(5)) $null '無視したセッションの完了は、通知に載せない'
+Set-EntryIgnored -Entry $ig -On $false
+Assert-Equal "$(Get-Rank $ig)|$(Get-StatusLabel $ig)|$(Test-EntryPending $ig)" '1|完了|True' '無視を戻すと、無視していたあいだの完了が出る'
 foreach ($other in @($busyRow, $idleRow, (New-MuteEntry -Key '7' -Status 'idle' -WaitingFor ''))) {
     $before = "$(Get-Rank $other)|$(Get-StatusLabel $other)"
-    Assert-Equal "$(Set-EntryIgnored -Entry $other -On $true)|$(Get-Rank $other)|$(Get-StatusLabel $other)" "False|$before" "待ちでもエラーでもない行（$(Get-StatusLabel $other)）は、無視にできない（D-254）"
+    $label = Get-StatusLabel $other
+    Set-EntryIgnored -Entry $other -On $true
+    Assert-Equal "$(Get-Rank $other)|$(Get-StatusLabel $other)|$(Get-AlertLevel @($other))" "4|無視（$label）|none" "待ちでない行（$label）も、無視にできる（D-256）"
+    Set-EntryIgnored -Entry $other -On $false
+    Assert-Equal "$(Get-Rank $other)|$(Get-StatusLabel $other)" $before "無視を戻すと、元の「$label」に戻る"
 }
 $igErr = New-StateEntry -Key 'codex:e' -Status 'busy' -StartedAt $null -Now $tm
 $igErr.Kind = 'codex'; $igErr.Status = 'error'; $igErr.Since = $tm
-[void](Set-EntryIgnored -Entry $igErr -On $true)
+Set-EntryIgnored -Entry $igErr -On $true
 Assert-Equal "$(Get-Rank $igErr)|$(Get-StatusLabel $igErr)" '4|無視（エラー）' 'エラーで止まった Codex の行も、無視にできる'
 Assert-Equal (Test-EntryIgnored ([pscustomobject]@{ Status = 'waiting'; Unread = $true })) $false '無視の印を持たない行は、無視ではない'
-
+Assert-Equal (New-StateEntry -Key '1' -Status 'waiting' -StartedAt $null -Now $tm).Ignored $false '新しいセッションは、無視ではない（PID を使い回した新しいセッションに引き継がない）'
+Assert-Equal "$(Test-SessionVisible ([pscustomobject]@{ Status = 'idle'; Unread = $false; Sdk = $true; Ignored = $true }))|$(Test-SessionVisible ([pscustomobject]@{ Status = 'busy'; Unread = $false; Sdk = $true; Ignored = $true }))" 'False|True' '拡張機能のパネルのセッションは、無視にしていても、待機なら一覧に出さない'
+$igGroup = New-MuteEntry -Key '5'; $igGroup.Group = 'orca'; Set-EntryIgnored -Entry $igGroup -On $true
+[void](Clear-GroupUnread -Entries @($igGroup) -Group 'orca')
+Assert-Equal $igGroup.Unread $true '「表示しない」から戻しても、無視した待ちは未確認のまま'
 $sn = New-MuteEntry
 Set-EntrySeen -Entry $sn
 Assert-Equal "$(Get-Rank $sn)|$(Get-StatusLabel $sn)|$(Test-EntryPending $sn)|$($sn.Unread)" '0|許可待ち（確認済み）|False|False' '確認した待ちは、並びはそのまま「許可待ち（確認済み）」と出し、件数に数えない（D-253）'
 Assert-Equal "$(Get-AlertLevel @($sn))|$(Get-AlertLevel @($sn, $busyRow))" 'none|busy' '確認した待ちは、アイコンの色に数えない'
-[void](Set-EntryIgnored -Entry $sn -On $true)
+Set-EntryIgnored -Entry $sn -On $true
 Assert-Equal "$(Get-StatusLabel $sn)|$(Test-EntrySeen $sn)" '無視（許可待ち）|False' '確認した待ちを無視にしたら、無視として出す'
-[void](Set-EntryIgnored -Entry $sn -On $false)
+Set-EntryIgnored -Entry $sn -On $false
 Assert-Equal (Get-StatusLabel $sn) '許可待ち（確認済み）' '無視を戻したら、確認済みに戻る'
 [void](Set-EntryStatus -Entry $sn -Status 'busy' -Now $tm.AddSeconds(2))
 [void](Set-EntryStatus -Entry $sn -Status 'waiting' -Now $tm.AddSeconds(3))
@@ -1761,7 +1777,7 @@ Assert-Equal "$(Get-StatusLabel $snDone)|$(Test-EntryPending $snDone)" '完了|T
 Set-EntrySeen -Entry $snDone
 Assert-Equal "$(Get-StatusLabel $snDone)|$(Get-Rank $snDone)|$($snDone.Seen)" '待機|3|' '完了を確認したら、待機に戻す（確認済みの印は付けない）'
 
-$igRow = New-MuteEntry -Key '11'; [void](Set-EntryIgnored -Entry $igRow -On $true)
+$igRow = New-MuteEntry -Key '11'; Set-EntryIgnored -Entry $igRow -On $true
 $snRow = New-MuteEntry -Key '12'; Set-EntrySeen -Entry $snRow
 $rawRow = New-MuteEntry -Key '13'
 foreach ($p in @($light, $dark)) {
@@ -1796,7 +1812,7 @@ $wB = New-MuteEntry -Key '22' -Status 'idle' -WaitingFor ''  # 同じ VS Code �
 $wC = New-MuteEntry -Key '23' -Status 'idle' -WaitingFor ''  # 別の VS Code の p2 の完了
 $wD = New-MuteEntry -Key '24'                                # VS Code の外のターミナルの待ち
 $wE = New-MuteEntry -Key '25'; Set-EntrySeen -Entry $wE      # もう確認した待ち
-$wF = New-MuteEntry -Key '26'; [void](Set-EntryIgnored -Entry $wF -On $true)   # 無視した待ち
+$wF = New-MuteEntry -Key '26'; Set-EntryIgnored -Entry $wF -On $true   # 無視した待ち
 $seenState = @{ '21' = $wA; '22' = $wB; '23' = $wC; '24' = $wD; '25' = $wE; '26' = $wF; '27' = $busyRow }
 $seenMarks = @{ '21' = (New-FlashMark 'p1'); '22' = (New-FlashMark 'p1'); '23' = (New-FlashMark 'p2'); '24' = (New-FlashMark $null 4004)
     '25' = (New-FlashMark 'p1'); '26' = (New-FlashMark 'p1'); '27' = (New-FlashMark 'p1'); '99' = (New-FlashMark 'p1') }
@@ -1825,6 +1841,8 @@ Assert-True ($unreadWrites -contains 'Set-EntrySeen') 'Set-EntrySeen が既読�
 $seenCalls = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Set-EntrySeen' }, $true)).Count
 $watchCalls = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-SeenByForeground' }, $true)).Count
 Assert-Equal "$seenCalls|$watchCalls" '7|1' 'Set-EntrySeen は、開く 4 か所・既読にする・すべて既読・ウィンドウの見張りが使い、見張りは timer の 1 か所から呼ぶ'
+$ignoreEnabled = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$miIgnore.Enabled' }, $true) | ForEach-Object { $_.Right.Extent.Text })
+Assert-Equal ($ignoreEnabled -join ';') '$null -ne $e' '「無視する」は、どの状態の行でも選べる（D-256）'
 $pendingRankChecks = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Where-Object' -and $n.Extent.Text -match '^Where-Object \{ \(Get-Rank \$_\) -le 1 \}$' }, $true)).Count
 Assert-Equal $pendingRankChecks 0 '「待ち N 件」は、並び順でなく Test-EntryPending で数える（無視と確認済みを数えない）'
 
@@ -3997,7 +4015,7 @@ foreach ($daemonFirst in $true, $false) {
     Assert-True (Update-CodexState @($permission) $t0.AddSeconds(8)) '接続したままでも後着分を一度だけまとめる'
 }
 
-# 無視と確認済みは、同じ要求のあいだは続き（デーモンの確かめ、読み直し、切断と再接続）、次の要求で終わる（D-252、D-255）
+# 無視と確認済みは、同じ要求のあいだは続く（デーモンの確かめ、読み直し、切断と再接続）。次の要求で、確認済みは終わり、無視は続く（D-253、D-256）
 foreach ($mute in 'ignored', 'seen') {
     foreach ($daemonFirst in $true, $false) {
         $script:State = @{}
@@ -4005,7 +4023,7 @@ foreach ($mute in 'ignored', 'seen') {
         $entry = $script:State['codex:t1']
         $permission = New-CodexSession 't1' 'waiting' 2 -WaitingFor 'permission prompt'
         if ($daemonFirst) { $null = Send-TestApproval $client $t0 } else { $null = Update-CodexState @($permission) $t0 }
-        if ($mute -eq 'ignored') { [void](Set-EntryIgnored -Entry $entry -On $true) } else { Set-EntrySeen -Entry $entry }
+        if ($mute -eq 'ignored') { Set-EntryIgnored -Entry $entry -On $true } else { Set-EntrySeen -Entry $entry }
         $muted = { if ($mute -eq 'ignored') { Test-EntryIgnored $entry } else { Test-EntrySeen $entry } }
         $name = "${mute}（デーモンが先: $daemonFirst）"
         Assert-True (& $muted) "${name}: 待ちを無視・確認済みにできる"
@@ -4018,7 +4036,7 @@ foreach ($mute in 'ignored', 'seen') {
         Assert-True (& $muted) "${name}: つなぎ直しても、続く"
         $permission.At = 3
         $next = Update-CodexState @($permission) $t0.AddSeconds(4)
-        Assert-Equal "$next|$(& $muted)|$(Test-EntryPending $entry)|$(Get-Rank $entry)" 'True|False|True|0' "${name}: 同じターンの次の要求は、知らせて、赤に戻す"
+        $expected = if ($mute -eq 'ignored') { 'True|False|4' } else { 'False|True|0' }
     }
 }
 Disconnect-CodexDaemon
