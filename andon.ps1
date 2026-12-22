@@ -75,7 +75,7 @@
     - トレイのメニューの「Claude と Codex のリミットを出す」（既定はオフ。同じ場所に覚える）で、5 時間や週の使用率を、ウィンドウの下端に
       1 行ずつ出す。ウィンドウを出しているあいだ、5 分ごとに、claude（get_usage）と codex（app-server の account/rateLimits/read）を短く
       起動して、標準入力から聞く。プロンプトは送らず、ログイン情報は読まない。残りが 30% を切った枠は黄、10% を切った枠は赤にする。
-      5 時間と週の枠には、リセットまでの残り時間を添える。マウスを乗せると、リセットの時刻を出す。起動した claude は、一覧から除く（andon が決めたセッションの ID で見分ける）。
+      5 時間と週の枠には、リセットまでの残り時間を添える（幅が足りなければ、使用率の下に置く）。マウスを乗せると、リセットの時刻を出す。起動した claude は、一覧から除く（andon が決めたセッションの ID で見分ける）。
       取れなければ、最後の値に時刻を添えて、間をあけて聞き直す。
     - 行をクリックすると、そのセッションを開く。VS Code の外のターミナル（Windows Terminal、cmd や PowerShell のウィンドウ）で
       動いていれば、そのウィンドウを前面に出す（最小化していれば元に戻す）。どのウィンドウかは、セッションのプロセスから親へたどり、
@@ -3932,13 +3932,14 @@ function Format-LimitRest {
 
 function Get-LimitSegments {
     <# 下端の 1 行に、名前（Claude、Codex）の右へ並べる文（Text）と、色の段階（Level）と、リセットまでの残り時間（Rest）。
-       残り時間は、長さで決まる枠（5h、7d など）だけに出す。モデル別の枠は、週の枠と同じころにリセットされるので出さない。
+       残り時間は、長さで決まる枠（5h、7d など。Timed）だけに出す。モデル別の枠は、週の枠と同じころにリセットされるので出さない。
        取れなくなったら、最後の値に、いつの値かを添える #>
     param($State, [datetime]$Now)
     $segments = @(foreach ($w in $State.Windows) {
             $rest = ''
-            if ($w.Label -cmatch '^\d+[mhd]\z' -and $w.ResetsAt -and $w.ResetsAt -gt $Now) { $rest = "あと $(Format-LimitRest ($w.ResetsAt - $Now) -Short)" }
-            [pscustomobject]@{ Text = "$($w.Label) $([Math]::Round($w.Used))%"; Level = (Get-LimitLevel $w.Used); Rest = $rest }
+            $timed = $w.Label -cmatch '^\d+[mhd]\z'
+            if ($timed -and $w.ResetsAt -and $w.ResetsAt -gt $Now) { $rest = "あと $(Format-LimitRest ($w.ResetsAt - $Now) -Short)" }
+            [pscustomobject]@{ Text = "$($w.Label) $([Math]::Round($w.Used))%"; Level = (Get-LimitLevel $w.Used); Rest = $rest; Timed = $timed }
         })
     $text = ''
     if ($segments.Count -eq 0) {
@@ -3947,8 +3948,33 @@ function Get-LimitSegments {
         elseif ($State.At) { $text = 'リミットなし' }
     }
     elseif ($State.Failures -gt 0) { $text = "（$(Format-LimitTime $State.At $Now) 時点）" }
-    if ($text) { $segments += [pscustomobject]@{ Text = $text; Level = 0; Rest = '' } }
+    if ($text) { $segments += [pscustomobject]@{ Text = $text; Level = 0; Rest = ''; Timed = $false } }
     return , $segments
+}
+
+function Select-LimitLayout {
+    <# 下端の行の並べ方を選ぶ。Lines は、1 つの行（Claude、Codex）に使う段の数。ShowRest は、残り時間を出すか。
+       全部の行が 1 段に入るなら、残り時間を使用率の右に置く。入らなければ、2 段にして、使用率の下に置く。
+       2 段でも残り時間のある枠が入らない幅では、残り時間を省いて 1 段にする。段の数は、Claude と Codex で揃える。
+       $Rows の Items は、枠ごとの、使用率の幅（Room）、残り時間の幅（RestRoom）、残り時間の文（Rest）。$Left は、枠を並べ始める場所 #>
+    param([object[]]$Rows, [int]$Left, [int]$Gap, [int]$Width)
+    $one = 0
+    $two = 0
+    $hasRest = $false
+    foreach ($row in $Rows) {
+        $x1 = $Left
+        $x2 = $Left
+        foreach ($item in $row.Items) {
+            $x1 += $item.Room + $item.RestRoom + $Gap
+            $x2 += [Math]::Max($item.Room, $item.RestRoom) + $Gap
+            if ($item.RestRoom -gt 0) { $two = [Math]::Max($two, $x2 - $Gap) }
+            if ($item.Rest) { $hasRest = $true }
+        }
+        $one = [Math]::Max($one, $x1 - $Gap)
+    }
+    if ($hasRest -and $one -le $Width) { return [pscustomobject]@{ Lines = 1; ShowRest = $true } }
+    if ($hasRest -and $two -le $Width) { return [pscustomobject]@{ Lines = 2; ShowRest = $true } }
+    return [pscustomobject]@{ Lines = 1; ShowRest = $false }
 }
 
 function Get-LimitTipText {
@@ -4963,8 +4989,10 @@ $btnUpdate.AutoEllipsis = $true
 $btnUpdate.Visible = $false
 
 # リミットの行（D-259、D-260）。下端に、Claude と Codex を 1 行ずつ出す（アップデートのボタンの上）。選んでいなければ、場所を取らない。
-# 枠ごとに色を変えるので、自分で描く（Show-LimitRows）
+# 枠ごとに色を変えるので、自分で描く（Show-LimitRows）。並べ方と高さは、描く前に決めておく（Update-LimitLayout）
 $script:LimitStates = @()
+$script:LimitLayout = $null
+$script:LimitTextFlags = [System.Windows.Forms.TextFormatFlags]'SingleLine, NoPrefix, VerticalCenter'
 $script:LimitPadding = [int](3 * $scale)
 $script:LimitLine = $script:VerticalLine + [int](2 * $scale)
 $limitPanel = New-Object System.Windows.Forms.Panel
@@ -5312,6 +5340,11 @@ $lvV.Add_ClientSizeChanged({
 # ウィンドウの幅を縮めるときは、一覧が縮む前に列を縮める（フォームは、子の大きさを変える前に Layout を出す）。
 # 一覧が先に縮むと、合わせ直すまでの間、列の方が広くて横のスクロールバーが一瞬出る。縦のスクロールバーの有無は、今のままと見なす
 $form.Add_Layout({
+        # 幅が変わったら、リミットの行の並べ方と高さも、子を並べる前に決める（並べている途中で高さを変えると、行が下にはみ出す）
+        $width = $form.ClientSize.Width
+        if ($script:LimitStates.Count -gt 0 -and (-not $script:LimitLayout -or $script:LimitLayout.Width -ne $width)) {
+            try { Update-LimitLayout -Width $width } catch { }
+        }
         if (-not $lvV.Visible -or -not $lvV.IsHandleCreated) { return }
         $target = $form.ClientSize.Width - ($lvV.Width - $lvV.ClientSize.Width)
         if ($target -gt 0 -and $target -lt $lvV.Columns[0].Width) { $lvV.Columns[0].Width = $target }
@@ -5509,74 +5542,102 @@ function Get-LimitKeyAt {
     <# $limitPanel の中の座標 $Point にある行のキー（$script:LimitKeyPrefix と、claude か codex）。行の上でなければ $null #>
     param([System.Drawing.Point]$Point)
     if (-not $limitPanel.Visible -or -not $limitPanel.ClientRectangle.Contains($Point)) { return $null }
-    $index = [int][Math]::Floor(($Point.Y - $script:LimitPadding) / $script:LimitLine)
+    $lines = 1
+    if ($script:LimitLayout) { $lines = $script:LimitLayout.Lines }
+    $index = [int][Math]::Floor(($Point.Y - $script:LimitPadding) / ($script:LimitLine * $lines))
     if ($index -lt 0 -or $index -ge $script:LimitStates.Count) { return $null }
     return $script:LimitKeyPrefix + $script:LimitStates[$index].Agent
 }
 
+function Update-LimitLayout {
+    <# リミットの行に出す文と、並べ方（Select-LimitLayout）を決め、行の高さを合わせて、描き直す。$Width は、行の幅（ウィンドウの中の幅）。
+       取れた値、時刻、幅のどれかが変わったら呼ぶ。最小化しているあいだは幅が 0 になるので、前のままにする。
+       並べ方は、残り時間が一番長いとき（00h 00m）と、使用率が 2 桁のときの幅で選ぶ。実際の幅で選ぶと、
+       「10m」が「9m」になるたびに 1 段と 2 段が入れ替わり、一覧の高さが動くため #>
+    param([int]$Width)
+    if ($script:LimitStates.Count -eq 0 -or $Width -le 0) { return }
+    $unbounded = New-Object System.Drawing.Size([int]::MaxValue, [int]::MaxValue)
+    $measure = { param([string]$Text) [System.Windows.Forms.TextRenderer]::MeasureText($Text, $limitPanel.Font, $unbounded, $script:LimitTextFlags).Width }
+    $gap = [int](6 * $scale)
+    $restRoom = & $measure 'あと 00h 00m'
+    $nameWidth = 0
+    foreach ($state in $script:LimitStates) { $nameWidth = [Math]::Max($nameWidth, (& $measure $state.Label)) }
+    $now = Get-Date
+    $rows = @(foreach ($state in $script:LimitStates) {
+            $items = @(foreach ($segment in (Get-LimitSegments -State $state -Now $now)) {
+                    $item = [pscustomobject]@{
+                        Text = $segment.Text; Level = $segment.Level; Rest = $segment.Rest; Width = (& $measure $segment.Text); RestWidth = 0
+                        Room = (& $measure ($segment.Text -replace ' \d%\z', ' 00%')); RestRoom = 0
+                    }
+                    if ($segment.Rest) { $item.RestWidth = & $measure $segment.Rest }
+                    if ($segment.Timed) { $item.RestRoom = $restRoom }
+                    $item
+                })
+            [pscustomobject]@{ State = $state; Items = $items }
+        })
+    $left = $gap + $nameWidth + $gap
+    $choice = Select-LimitLayout -Rows $rows -Left $left -Gap $gap -Width $Width
+    $script:LimitLayout = [pscustomobject]@{
+        Width = $Width; Lines = $choice.Lines; ShowRest = $choice.ShowRest; Rows = $rows; Gap = $gap; NameWidth = $nameWidth; Left = $left
+    }
+    $height = $script:LimitLine * $choice.Lines * $rows.Count + 2 * $script:LimitPadding
+    if ($limitPanel.Height -ne $height) { $limitPanel.Height = $height }
+    $limitPanel.Invalidate()
+}
+
 function Show-LimitRows {
-    <# リミットの行を描く。左に名前、右へ枠（使用率と、灰色でリセットまでの残り時間）を並べる。残りの少ない枠は、待ち・完了の行と
-       同じ色（赤・黄）を使用率の地に敷く。1 行に入りきらなければ、残り時間を省き、使用率を先に出す。それでも
-       入りきらない枠からは、「…」だけを出す。途中で切ると、13% が 1 に見えるため（マウスを乗せれば全部出る）。
-       取れなくなったら、最後の値を灰色にする #>
+    <# リミットの行を、Update-LimitLayout が決めた並べ方で描く。左に名前、右へ枠（使用率と、灰色でリセットまでの残り時間）を並べる。
+       2 段のときは、残り時間を使用率の下に置き、枠の左端を Claude と Codex で揃える。
+       残りの少ない枠は、待ち・完了の行と同じ色（赤・黄）を使用率の地に敷く。入りきらない枠からは、「…」だけを出す。
+       途中で切ると、13% が 1 に見えるため（マウスを乗せれば全部出る）。取れなくなったら、最後の値を灰色にする #>
     param([System.Drawing.Graphics]$Graphics)
     $p = $script:Palette
-    $flags = [System.Windows.Forms.TextFormatFlags]'SingleLine, NoPrefix, VerticalCenter'
-    $unbounded = New-Object System.Drawing.Size([int]::MaxValue, [int]::MaxValue)
+    $flags = $script:LimitTextFlags
+    $line = $script:LimitLine
     $pen = New-Object System.Drawing.Pen((ConvertTo-ThemeColor $p.RowLine))
     try { $Graphics.DrawLine($pen, 0, 0, $limitPanel.Width, 0) } finally { $pen.Dispose() }
+    $layout = $script:LimitLayout
+    if (-not $layout) { return }
     $sub = ConvertTo-ThemeColor $p.SubText
-    $gap = [int](6 * $scale)
-    $nameWidth = 0
-    foreach ($state in $script:LimitStates) {
-        $nameWidth = [Math]::Max($nameWidth, [System.Windows.Forms.TextRenderer]::MeasureText($Graphics, $state.Label, $limitPanel.Font, $unbounded, $flags).Width)
-    }
-    $now = Get-Date
     $top = $script:LimitPadding
-    foreach ($state in $script:LimitStates) {
-        $x = $gap
-        [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $state.Label, $limitPanel.Font,
-            (New-Object System.Drawing.Rectangle($x, $top, $nameWidth, $script:LimitLine)), $sub, $flags)
-        $x += $nameWidth + $gap
-        $items = @(foreach ($segment in (Get-LimitSegments -State $state -Now $now)) {
-                $restWidth = 0
-                if ($segment.Rest) { $restWidth = [System.Windows.Forms.TextRenderer]::MeasureText($Graphics, $segment.Rest, $limitPanel.Font, $unbounded, $flags).Width }
-                [pscustomobject]@{
-                    Segment = $segment; RestWidth = $restWidth
-                    Width = [System.Windows.Forms.TextRenderer]::MeasureText($Graphics, $segment.Text, $limitPanel.Font, $unbounded, $flags).Width
-                }
-            })
-        $total = $x - $gap
-        foreach ($item in $items) { $total += $gap + $item.Width + $item.RestWidth }
-        $showRest = $total -le $limitPanel.ClientSize.Width
-        foreach ($item in $items) {
-            $segment = $item.Segment
+    foreach ($row in $layout.Rows) {
+        [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $row.State.Label, $limitPanel.Font,
+            (New-Object System.Drawing.Rectangle($layout.Gap, $top, $layout.NameWidth, $line)), $sub, $flags)
+        $x = $layout.Left
+        foreach ($item in $row.Items) {
+            # 残り時間の場所。1 段なら使用率の右、2 段なら使用率の下
+            $restX = $x + $item.Width
+            $restY = $top
             $width = $item.Width
+            if ($layout.Lines -eq 2) {
+                $restX = $x
+                $restY = $top + $line
+                $width = [Math]::Max($item.Width, $item.RestRoom)
+            }
+            elseif ($layout.ShowRest) { $width += $item.RestWidth }
             $room = $limitPanel.ClientSize.Width - $x
             if ($width -gt $room) {
                 [System.Windows.Forms.TextRenderer]::DrawText($Graphics, '…', $limitPanel.Font,
-                    (New-Object System.Drawing.Rectangle($x, $top, [Math]::Max(0, $room), $script:LimitLine)), $sub, $flags)
+                    (New-Object System.Drawing.Rectangle($x, $top, [Math]::Max(0, $room), $line)), $sub, $flags)
                 break
             }
-            $rect = New-Object System.Drawing.Rectangle($x, $top, $width, $script:LimitLine)
+            $rect = New-Object System.Drawing.Rectangle($x, $top, $item.Width, $line)
             $fore = $limitPanel.ForeColor
-            if ($state.Failures -gt 0) { $fore = $sub }
-            if ($segment.Level -gt 0) {
-                $style = $p.Rows[2 - $segment.Level]   # 赤は待ち（0）、黄は完了（1）の行の色
+            if ($row.State.Failures -gt 0) { $fore = $sub }
+            if ($item.Level -gt 0) {
+                $style = $p.Rows[2 - $item.Level]   # 赤は待ち（0）、黄は完了（1）の行の色
                 $brush = New-Object System.Drawing.SolidBrush((ConvertTo-ThemeColor $style.Back))
                 try { $Graphics.FillRectangle($brush, $rect) } finally { $brush.Dispose() }
                 if ($style.Fore) { $fore = ConvertTo-ThemeColor $style.Fore }
             }
-            [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $segment.Text, $limitPanel.Font, $rect, $fore, $flags)
-            $x += $width
-            if ($showRest -and $segment.Rest) {
-                [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $segment.Rest, $limitPanel.Font,
-                    (New-Object System.Drawing.Rectangle($x, $top, $item.RestWidth, $script:LimitLine)), $sub, $flags)
-                $x += $item.RestWidth
+            [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $item.Text, $limitPanel.Font, $rect, $fore, $flags)
+            if ($layout.ShowRest -and $item.Rest) {
+                [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $item.Rest, $limitPanel.Font,
+                    (New-Object System.Drawing.Rectangle($restX, $restY, $item.RestWidth, $line)), $sub, $flags)
             }
-            $x += $gap
+            $x += $width + $layout.Gap
         }
-        $top += $script:LimitLine
+        $top += $line * $layout.Lines
     }
 }
 
@@ -5599,16 +5660,16 @@ function Set-LimitsShown {
         $codex = Find-CodexCommand
         if ($codex) { $script:LimitStates += New-LimitState -Agent 'codex' -Label 'Codex' -Exe $codex }
     }
-    $limitPanel.Height = $script:LimitLine * $script:LimitStates.Count + 2 * $script:LimitPadding
+    $script:LimitLayout = $null
+    Update-LimitLayout -Width $form.ClientSize.Width
     $limitPanel.Visible = $script:LimitStates.Count -gt 0
-    $limitPanel.Invalidate()
 }
 
 $limitPanel.Add_Paint({
         param($source, $e)
         try { Show-LimitRows -Graphics $e.Graphics } catch { }   # 描けなくても、andon は動き続ける
     })
-$limitPanel.Add_SizeChanged({ $limitPanel.Invalidate() })   # 幅が変わると、省略する場所が変わる
+$limitPanel.Add_SizeChanged({ $limitPanel.Invalidate() })   # 並べ方は $form の Layout で決める。ここでは描き直すだけ
 $limitPanel.Add_MouseMove({
         param($source, $mouse)
         try { Update-HoverRow -List $limitPanel -Point $mouse.Location } catch { }   # 窓を出せなくても、行は見える
@@ -5659,7 +5720,7 @@ function Update-ListView {
     }
     catch { }
     # リミットの行の、リセットまでの残り時間も進める
-    if ($limitPanel.Visible) { $limitPanel.Invalidate() }
+    try { Update-LimitLayout -Width $form.ClientSize.Width } catch { }
     # マウスを乗せた行の中身を出しているなら、書き換えた一覧に合わせる。合わせられなくても、一覧は出す
     try { Sync-HoverTip } catch { }
 
@@ -6371,7 +6432,7 @@ $timer.Add_Tick({
                         param($State)
                         Start-LimitPoll -Agent $State.Agent -Exe $State.Exe -Now (Get-Date) -Version $script:AndonVersion
                     }
-                    if ($changed) { $limitPanel.Invalidate() }
+                    if ($changed) { Update-LimitLayout -Width $form.ClientSize.Width }
                 }
                 catch { }
             }
