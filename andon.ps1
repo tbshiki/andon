@@ -3626,11 +3626,12 @@ $script:LimitKeyPrefix = '#limit:' # マウスを乗せた行のキー（Get-Hov
 $script:LimitSessionIds = @()      # リミットを聞くために起動した claude のセッションの ID（新しいものから 4 つ）。一覧から除く
 
 function New-LimitState {
-    <# リミットを聞く相手（claude か codex）ごとの様子。Windows は最後に取れた枠、At は取れた時刻、Failures は続けて取れなかった回数、
+    <# リミットを聞く相手（claude か codex）ごとの様子。Windows は最後に取れた枠、At は取れた時刻（いつの値か分からなければ $null）、
+       Stale は claude が前に取った値で答えたか（Read-LimitAnswer）、Failures は続けて取れなかった回数、
        Next はそれより前には聞かない時刻、Poll は聞いている途中のプロセス #>
     param([string]$Agent, [string]$Label, [string]$Exe)
     return [pscustomobject]@{
-        Agent = $Agent; Label = $Label; Exe = $Exe; Windows = @(); At = $null; Failures = 0; Next = [datetime]::MinValue; Poll = $null
+        Agent = $Agent; Label = $Label; Exe = $Exe; Windows = @(); At = $null; Stale = $false; Failures = 0; Next = [datetime]::MinValue; Poll = $null
     }
 }
 
@@ -3664,7 +3665,7 @@ function New-LimitWindow {
 
 function ConvertFrom-ClaudeLimits {
     <# claude の get_usage の答えの rate_limits を、枠の配列にする。limits（枠の並び）を使い、知らない種類の枠も、名前を付けて残す。
-       limits は、同じ版の claude でも、入らないことがある（2.1.354 で見た動き）。そのときは、five_hour、seven_day、model_scoped から作る #>
+       claude が前に取った値で答えたときは、limits が入らない（Read-LimitAnswer）。そのときは、five_hour、seven_day、model_scoped から作る #>
     param($RateLimits)
     $windows = @()
     foreach ($l in @(Get-JsonValue $RateLimits 'limits')) {
@@ -3722,12 +3723,15 @@ function ConvertFrom-CodexLimits {
 }
 
 function Read-LimitAnswer {
-    <# 標準出力の 1 行を見る。聞いたことの答えでなければ $null。答えなら、取れたか（Ok）と枠（Windows）。
+    <# 標準出力の 1 行を見る。聞いたことの答えでなければ $null。答えなら、取れたか（Ok）と枠（Windows）と、古い値か（Stale）。
+       claude は、サーバーが「回数が多すぎる」（429）と断ると、そのことを知らせずに、前に取っておいた値で答える（何十分も前の値のことがある）。
+       そのときの答えには limits がない（2.1.354 で見た動き）ので、limits がなければ古い値とみなす。
        ほかの値（契約の種類、アカウントの ID など）は使わない #>
     param([string]$Agent, [string]$Line)
     if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
     try { $o = ConvertFrom-Json -InputObject $Line -ErrorAction Stop } catch { return $null }
-    $failed = [pscustomobject]@{ Ok = $false; Windows = @() }
+    $failed = [pscustomobject]@{ Ok = $false; Windows = @(); Stale = $false }
+    $stale = $false
     if ($Agent -eq 'claude') {
         if ((Get-JsonValue $o 'type') -cne 'control_response') { return $null }
         $response = Get-JsonValue $o 'response'
@@ -3735,8 +3739,11 @@ function Read-LimitAnswer {
         if ((Get-JsonValue $response 'subtype') -cne 'success') { return $failed }
         $body = Get-JsonValue $response 'response'
         # API キーで使っているときなど、枠がない
-        if ((Get-JsonValue $body 'rate_limits_available') -eq $false) { return [pscustomobject]@{ Ok = $true; Windows = @() } }
-        $windows = ConvertFrom-ClaudeLimits (Get-JsonValue $body 'rate_limits')
+        if ((Get-JsonValue $body 'rate_limits_available') -eq $false) { return [pscustomobject]@{ Ok = $true; Windows = @(); Stale = $false } }
+        $limits = Get-JsonValue $body 'rate_limits'
+        $windows = ConvertFrom-ClaudeLimits $limits
+        # 空の並び（[]）は、新しい答えとみなす。Get-JsonValue は空の配列を $null にするので、ここでは項目を直接見る
+        if ($null -ne $limits) { $list = $limits.PSObject.Properties['limits']; $stale = -not $list -or $null -eq $list.Value }
     }
     else {
         if ([string](Get-JsonValue $o 'id') -cne '2') { return $null }
@@ -3746,7 +3753,7 @@ function Read-LimitAnswer {
     }
     # 枠はあるのに 1 つも読めないのは、形が変わったとき
     if ($windows.Count -eq 0) { return $failed }
-    return [pscustomobject]@{ Ok = $true; Windows = $windows }
+    return [pscustomobject]@{ Ok = $true; Windows = $windows; Stale = $stale }
 }
 
 function Get-LimitRequest {
@@ -3802,25 +3809,25 @@ function Start-LimitPoll {
 
 function Receive-LimitPoll {
     <# 届いた行を見る。待たない（timer から呼ぶ）。Phase は、running（まだ）、answered（取れた）、failed（答えが取れないと言ったか、
-       答える前に終わった）、timeout（$TimeoutSec 秒たった） #>
+       答える前に終わった）、timeout（$TimeoutSec 秒たった）。Stale は、取れたが古い値か #>
     param($Poll, [datetime]$Now, [int]$TimeoutSec = $script:LimitTimeoutSec)
     $lines = 0
     while ($Poll.ReadTask.IsCompleted -and $lines -lt 50) {
         $lines++
         $line = $null
         try { $line = $Poll.ReadTask.Result } catch { $line = $null }
-        if ($null -eq $line) { return [pscustomobject]@{ Phase = 'failed'; Windows = @() } }
+        if ($null -eq $line) { return [pscustomobject]@{ Phase = 'failed'; Windows = @(); Stale = $false } }
         $answer = Read-LimitAnswer -Agent $Poll.Agent -Line $line
         if ($answer) {
             $phase = 'failed'
             if ($answer.Ok) { $phase = 'answered' }
-            return [pscustomobject]@{ Phase = $phase; Windows = $answer.Windows }
+            return [pscustomobject]@{ Phase = $phase; Windows = $answer.Windows; Stale = $answer.Stale }
         }
         $Poll.ReadTask = $Poll.Process.StandardOutput.ReadLineAsync()
     }
     $phase = 'running'
     if (($Now - $Poll.StartedAt).TotalSeconds -gt $TimeoutSec) { $phase = 'timeout' }
-    return [pscustomobject]@{ Phase = $phase; Windows = @() }
+    return [pscustomobject]@{ Phase = $phase; Windows = @(); Stale = $false }
 }
 
 function Close-LimitPoll {
@@ -3839,10 +3846,27 @@ function Stop-LimitPoll {
     try { $Poll.Process.Dispose() } catch { }
 }
 
+function Test-LimitWindowsKnown {
+    <# $Windows の枠が、どれも $Known の中に、同じ使用率と同じリセットの時刻であるか #>
+    param([object[]]$Windows, [object[]]$Known)
+    foreach ($w in $Windows) {
+        $same = @($Known | Where-Object {
+                $_.Label -ceq $w.Label -and [Math]::Round($_.Used) -eq [Math]::Round($w.Used) -and
+                ($null -eq $_.ResetsAt) -eq ($null -eq $w.ResetsAt) -and
+                ($null -eq $w.ResetsAt -or [Math]::Abs(($_.ResetsAt - $w.ResetsAt).TotalSeconds) -lt 60)
+            })
+        if ($same.Count -eq 0) { return $false }
+    }
+    return $true
+}
+
 function Set-LimitResult {
     <# 聞いた結果を覚え、次に聞く時刻を決める。取れたら 5 分後（それより前に枠がリセットされるなら、その 10 秒後）。
-       取れなければ、前の値を残し、続けて取れないほど間をあける（5、10、20、30 分） #>
-    param($State, [object[]]$Windows = @(), [switch]$Failed, [datetime]$Now)
+       取れなければ、前の値を残し、続けて取れないほど間をあける（5、10、20、30 分）。
+       古い値（-Stale）なら、いつ取れた値かを残す。claude は、andon が最後に取れた値か、それより新しい値（ほかの claude が取ったもの）を
+       返すので、覚えている値と違えば入れ替え、いつの値かは分からないことにする。聞き直すのは 5 分後
+       （claude は、断られてから 5 分は、聞いてもサーバーに問い合わせない） #>
+    param($State, [object[]]$Windows = @(), [switch]$Failed, [switch]$Stale, [datetime]$Now)
     if ($Failed) {
         $State.Failures++
         $wait = [Math]::Min($script:LimitRetryMaxSec, $script:LimitIntervalSec * [Math]::Pow(2, [Math]::Min(10, $State.Failures - 1)))
@@ -3850,8 +3874,15 @@ function Set-LimitResult {
         return
     }
     $State.Failures = 0
-    $State.Windows = @($Windows)
-    $State.At = $Now
+    $State.Stale = [bool]$Stale
+    if (-not $Stale) {
+        $State.Windows = @($Windows)
+        $State.At = $Now
+    }
+    elseif (-not (Test-LimitWindowsKnown -Windows $Windows -Known $State.Windows)) {
+        $State.Windows = @($Windows)
+        $State.At = $null
+    }
     $next = $Now.AddSeconds($script:LimitIntervalSec)
     foreach ($w in $State.Windows) {
         if ($null -eq $w.ResetsAt -or $w.ResetsAt -le $Now) { continue }
@@ -3880,7 +3911,7 @@ function Update-LimitState {
         if ($r.Phase -eq 'running') { return $false }
         if ($r.Phase -eq 'timeout') { $State.Poll = $null; Stop-LimitPoll -Poll $poll }
         else { Close-LimitPoll -Poll $poll -Now $Now }
-        Set-LimitResult -State $State -Windows $r.Windows -Failed:($r.Phase -ne 'answered') -Now $Now
+        Set-LimitResult -State $State -Windows $r.Windows -Failed:($r.Phase -ne 'answered') -Stale:$r.Stale -Now $Now
         return $true
     }
     if (-not $Wanted -or $Now -lt $State.Next) { return $false }
@@ -3933,7 +3964,8 @@ function Format-LimitRest {
 function Get-LimitSegments {
     <# 下端の 1 行に、名前（Claude、Codex）の右へ並べる文（Text）と、色の段階（Level）と、リセットまでの残り時間（Rest）。
        残り時間は、長さで決まる枠（5h、7d など。Timed）だけに出す。モデル別の枠は、週の枠と同じころにリセットされるので出さない。
-       取れなくなったら、最後の値に、いつの値かを添える #>
+       取れなくなったときと、古い値のときは、いつの値かを添える。モデル別の枠があれば、その枠の Rest に入れる（2 段のときに、
+       使用率の下の空いた場所に出すため）。なければ、枠の後ろに並べる #>
     param($State, [datetime]$Now)
     $segments = @(foreach ($w in $State.Windows) {
             $rest = ''
@@ -3947,7 +3979,14 @@ function Get-LimitSegments {
         if ($State.Failures -gt 0) { $text = '取得できません' }
         elseif ($State.At) { $text = 'リミットなし' }
     }
-    elseif ($State.Failures -gt 0) { $text = "（$(Format-LimitTime $State.At $Now) 時点）" }
+    elseif ($State.Failures -gt 0 -or $State.Stale) {
+        $text = '（前の値）'
+        if ($State.At) { $text = "（$(Format-LimitTime $State.At $Now) 時点）" }
+        if (-not $segments[-1].Timed) {
+            $segments[-1].Rest = $text
+            $text = ''
+        }
+    }
     if ($text) { $segments += [pscustomobject]@{ Text = $text; Level = 0; Rest = ''; Timed = $false } }
     return , $segments
 }
@@ -3956,7 +3995,7 @@ function Select-LimitLayout {
     <# 下端の行の並べ方を選ぶ。Lines は、1 つの行（Claude、Codex）に使う段の数。ShowRest は、残り時間を出すか。
        全部の行が 1 段に入るなら、残り時間を使用率の右に置く。入らなければ、2 段にして、使用率の下に置く。
        2 段でも残り時間のある枠が入らない幅では、残り時間を省いて 1 段にする。段の数は、Claude と Codex で揃える。
-       $Rows の Items は、枠ごとの、使用率の幅（Room）、残り時間の幅（RestRoom）、残り時間の文（Rest）。$Left は、枠を並べ始める場所 #>
+       $Rows の Items は、枠ごとの、使用率の幅（Room）、残り時間の幅（RestRoom）、残り時間の文（Rest）、5h や 7d の枠か（Timed）。$Left は、枠を並べ始める場所 #>
     param([object[]]$Rows, [int]$Left, [int]$Gap, [int]$Width)
     $one = 0
     $two = 0
@@ -3967,7 +4006,7 @@ function Select-LimitLayout {
         foreach ($item in $row.Items) {
             $x1 += $item.Room + $item.RestRoom + $Gap
             $x2 += [Math]::Max($item.Room, $item.RestRoom) + $Gap
-            if ($item.RestRoom -gt 0) { $two = [Math]::Max($two, $x2 - $Gap) }
+            if ($item.Timed) { $two = [Math]::Max($two, $x2 - $Gap) }
             if ($item.Rest) { $hasRest = $true }
         }
         $one = [Math]::Max($one, $x1 - $Gap)
@@ -3996,6 +4035,7 @@ function Get-LimitTipText {
         $lines += "$(Format-LimitTime $State.At $Now) に取得"
     }
     if ($State.Failures -gt 0) { $lines += "取得できませんでした。$(Format-LimitTime $State.Next $Now) にもう一度試します" }
+    elseif ($State.Stale) { $lines += "いまの値は取れず、Claude Code が前に取った値を出しています。$(Format-LimitTime $State.Next $Now) にもう一度試します" }
     elseif (-not $State.At) { $lines += '取得中です' }
     return ($lines -join "`n")
 }
@@ -5566,10 +5606,11 @@ function Update-LimitLayout {
     $rows = @(foreach ($state in $script:LimitStates) {
             $items = @(foreach ($segment in (Get-LimitSegments -State $state -Now $now)) {
                     $item = [pscustomobject]@{
-                        Text = $segment.Text; Level = $segment.Level; Rest = $segment.Rest; Width = (& $measure $segment.Text); RestWidth = 0
+                        Text = $segment.Text; Level = $segment.Level; Rest = $segment.Rest; Timed = $segment.Timed; Width = (& $measure $segment.Text); RestWidth = 0
                         Room = (& $measure ($segment.Text -replace ' \d%\z', ' 00%')); RestRoom = 0
                     }
                     if ($segment.Rest) { $item.RestWidth = & $measure $segment.Rest }
+                    $item.RestRoom = $item.RestWidth
                     if ($segment.Timed) { $item.RestRoom = $restRoom }
                     $item
                 })
@@ -5589,7 +5630,7 @@ function Show-LimitRows {
     <# リミットの行を、Update-LimitLayout が決めた並べ方で描く。左に名前、右へ枠（使用率と、灰色でリセットまでの残り時間）を並べる。
        2 段のときは、残り時間を使用率の下に置き、枠の左端を Claude と Codex で揃える。
        残りの少ない枠は、待ち・完了の行と同じ色（赤・黄）を使用率の地に敷く。入りきらない枠からは、「…」だけを出す。
-       途中で切ると、13% が 1 に見えるため（マウスを乗せれば全部出る）。取れなくなったら、最後の値を灰色にする #>
+       途中で切ると、13% が 1 に見えるため（マウスを乗せれば全部出る）。取れなくなったときと、古い値のときは、灰色にする #>
     param([System.Drawing.Graphics]$Graphics)
     $p = $script:Palette
     $flags = $script:LimitTextFlags
@@ -5616,14 +5657,14 @@ function Show-LimitRows {
             }
             elseif ($layout.ShowRest) { $width += $item.RestWidth }
             $room = $limitPanel.ClientSize.Width - $x
-            if ($width -gt $room) {
+            if ($item.Width -gt $room) {
                 [System.Windows.Forms.TextRenderer]::DrawText($Graphics, '…', $limitPanel.Font,
                     (New-Object System.Drawing.Rectangle($x, $top, [Math]::Max(0, $room), $line)), $sub, $flags)
                 break
             }
             $rect = New-Object System.Drawing.Rectangle($x, $top, $item.Width, $line)
             $fore = $limitPanel.ForeColor
-            if ($row.State.Failures -gt 0) { $fore = $sub }
+            if ($row.State.Failures -gt 0 -or $row.State.Stale) { $fore = $sub }
             if ($item.Level -gt 0) {
                 $style = $p.Rows[2 - $item.Level]   # 赤は待ち（0）、黄は完了（1）の行の色
                 $brush = New-Object System.Drawing.SolidBrush((ConvertTo-ThemeColor $style.Back))
@@ -5631,7 +5672,7 @@ function Show-LimitRows {
                 if ($style.Fore) { $fore = ConvertTo-ThemeColor $style.Fore }
             }
             [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $item.Text, $limitPanel.Font, $rect, $fore, $flags)
-            if ($layout.ShowRest -and $item.Rest) {
+            if ($layout.ShowRest -and $item.Rest -and $restX + $item.RestWidth -le $limitPanel.ClientSize.Width) {
                 [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $item.Rest, $limitPanel.Font,
                     (New-Object System.Drawing.Rectangle($restX, $restY, $item.RestWidth, $line)), $sub, $flags)
             }
