@@ -5183,7 +5183,7 @@ Write-Host '== リミット: 表示と、次に聞く時刻'
 Assert-Equal (@(0, 70, 70.5, 90, 90.5, 100 | ForEach-Object { Get-LimitLevel $_ }) -join ',') '0,0,1,1,2,2' '残りが 30% を切ったら黄、10% を切ったら赤'
 $lmNow = [datetime]'2026-01-05T10:00:00'
 function New-TestWindow { param([string]$Label, [string]$Title, [double]$Used, $ResetsAt) return [pscustomobject]@{ Label = $Label; Title = $Title; Used = $Used; ResetsAt = $ResetsAt } }
-function Format-LimitSegments { param($State, $Now = $lmNow) return (@(Get-LimitSegments -State $State -Now $Now | ForEach-Object { $_ } | ForEach-Object { "$($_.Text)/$($_.Level)" }) -join ' ') }
+function Format-LimitSegments { param($State, $Now = $lmNow) return (@(Get-LimitSegments -State $State -Now $Now | ForEach-Object { $_ } | ForEach-Object { "$($_.Text)/$($_.Level)$(if ($_.Rest) { "[$($_.Rest)]" })" }) -join ' ') }
 $lm = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
 Assert-Equal (Format-LimitSegments $lm) '取得中…/0' 'まだ聞いていなければ、取得中'
 Set-LimitResult -State $lm -Failed -Now $lmNow
@@ -5191,10 +5191,15 @@ Assert-Equal "$(Format-LimitSegments $lm)|$(($lm.Next - $lmNow).TotalSeconds)" '
 Assert-Equal (@(1..5 | ForEach-Object { Set-LimitResult -State $lm -Failed -Now $lmNow; ($lm.Next - $lmNow).TotalSeconds }) -join ',') '600,1200,1800,1800,1800' '続けて取れなければ、間をあける（30 分まで）'
 $lmWindows = @((New-TestWindow '5h' '5 時間' 9.4 $lmNow.AddMinutes(150)), (New-TestWindow '7d' '週' 95 $lmNow.AddDays(2)))
 Set-LimitResult -State $lm -Windows $lmWindows -Now $lmNow
-Assert-Equal "$(Format-LimitSegments $lm)|$($lm.Failures)|$(($lm.Next - $lmNow).TotalSeconds)" '5h 9%/0 7d 95%/2|0|300' '取れたら、使用率と色の段階を出し、5 分後に聞く'
-Assert-Equal (Get-LimitTipText -State $lm -Now $lmNow) "Claude のリミット（使用率）`n5 時間: 9%（12:30 にリセット、あと 2時間30分）`n週: 95%（1/7 10:00 にリセット、あと 48時間0分）`n10:00 に取得" 'マウスを乗せると、リセットの時刻と、いつの値かを出す'
+Assert-Equal "$(Format-LimitSegments $lm)|$($lm.Failures)|$(($lm.Next - $lmNow).TotalSeconds)" '5h 9%/0[あと 2h 30m] 7d 95%/2[あと 2d 0h]|0|300' '取れたら、使用率、色の段階、リセットまでの残り時間を出し、5 分後に聞く'
+Assert-Equal (Format-LimitSegments $lm $lmNow.AddMinutes(151)) '5h 9%/0 7d 95%/2[あと 1d 21h]' '時間がたつと残り時間が減り、リセットの時刻を過ぎた枠には出さない'
+Assert-Equal (@('5.22:10:00', '1.00:00:00', '23:59:59', '01:00:00', '00:59:59', '00:00:20' | ForEach-Object { "$(Format-LimitRest ([TimeSpan]$_)) $(Format-LimitRest ([TimeSpan]$_) -Short)" }) -join ',') '5日22時間 5d 22h,1日0時間 1d 0h,23時間59分 23h 59m,1時間0分 1h 0m,59分 59m,1分 1m' '残り時間の書き方'
+$lmModel = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
+Set-LimitResult -State $lmModel -Windows @((New-TestWindow 'Model A' '週（Model A）' 13 $lmNow.AddDays(2)), (New-TestWindow '7d' '週' 1 $null)) -Now $lmNow
+Assert-Equal (Format-LimitSegments $lmModel) 'Model A 13%/0 7d 1%/0' 'モデル別の枠と、リセットの時刻が分からない枠には、残り時間を出さない'
+Assert-Equal (Get-LimitTipText -State $lm -Now $lmNow) "Claude のリミット（使用率）`n5 時間: 9%（12:30 にリセット、あと 2時間30分）`n週: 95%（1/7 10:00 にリセット、あと 2日0時間）`n10:00 に取得" 'マウスを乗せると、リセットの時刻と、いつの値かを出す'
 Set-LimitResult -State $lm -Failed -Now $lmNow.AddMinutes(5)
-Assert-Equal (Format-LimitSegments $lm $lmNow.AddMinutes(5)) '5h 9%/0 7d 95%/2 （10:00 時点）/0' '取れなくなったら、最後の値に、いつの値かを添える'
+Assert-Equal (Format-LimitSegments $lm $lmNow.AddMinutes(5)) '5h 9%/0[あと 2h 25m] 7d 95%/2[あと 1d 23h] （10:00 時点）/0' '取れなくなったら、最後の値に、いつの値かを添える'
 Assert-True ((Get-LimitTipText -State $lm -Now $lmNow.AddMinutes(5)).EndsWith("`n10:00 に取得`n取得できませんでした。10:10 にもう一度試します")) '取れなくなったことと、次に試す時刻を出す'
 Set-LimitResult -State $lm -Windows @() -Now $lmNow
 Assert-Equal "$(Format-LimitSegments $lm)|$((Get-LimitTipText -State $lm -Now $lmNow).Contains('枠がありません'))" 'リミットなし/0|True' '枠がなければ、そう出す'
@@ -5310,6 +5315,21 @@ try {
         Assert-Equal "$($line -contains $red)|$($line -contains $yellow)" 'True|False' '入りきらない枠は、途中で切らずに出さない'
     }
     finally { $g.Dispose(); $bmp.Dispose() }
+    # 残り時間は、行の全部が入るときだけ出す。2 行目（枠が 1 つ）の、描いた字の右端で見る
+    $right = @{}
+    foreach ($c in @(@{ Name = 'なし'; Width = 400; At = $null }, @{ Name = '広い'; Width = 400; At = (Get-Date).AddHours(3) }, @{ Name = '狭い'; Width = 130; At = (Get-Date).AddHours(3) })) {
+        Set-LimitResult -State $b -Windows @((New-TestWindow '5h' '5 時間' 10 $c.At)) -Now $lmNow
+        $limitPanel.Width = $c.Width
+        $bmp = New-Object System.Drawing.Bitmap($c.Width, 46)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $g.Clear([System.Drawing.Color]::White)
+            Show-LimitRows -Graphics $g
+            $right[$c.Name] = @(foreach ($x in 0..($c.Width - 1)) { foreach ($y in 24..42) { if ($bmp.GetPixel($x, $y).ToArgb() -ne [System.Drawing.Color]::White.ToArgb()) { $x; break } } })[-1]
+        }
+        finally { $g.Dispose(); $bmp.Dispose() }
+    }
+    Assert-Equal "$($right['広い'] -gt $right['なし'] + 20)|$($right['狭い'] -eq $right['なし'])" 'True|True' '残り時間を使用率の右に描く。入りきらない幅では省き、使用率だけにする'
     $limitPanel.Width = 400
     $keys = @(2, 3, 22, 23, 42, 43 | ForEach-Object { [string](Get-LimitKeyAt (New-Object System.Drawing.Point(10, $_))) }) -join ','
     Assert-Equal $keys ',#limit:claude,#limit:claude,#limit:codex,#limit:codex,' 'マウスの場所から、どの行の上かを決める'
@@ -5325,6 +5345,7 @@ Assert-Equal $lmCall.Count 1 'リミットを進めるのは、timer の 1 か�
 $lmTick = $andonText.IndexOf('$changed = Update-LimitState')
 $lmPoll = $andonText.IndexOf('            if ($script:PollTask) {')
 Assert-True ($lmTick -gt 0 -and $lmPoll -gt $lmTick) 'リミットは、途中で戻る claude agents --json の処理より前に進める'
+Assert-True ((Get-AndonFunctionText 'Update-ListView').Contains('if ($limitPanel.Visible) { $limitPanel.Invalidate() }')) '一覧を作り直すたびに、残り時間も描き直す'
 Assert-True ($andonText.Contains('-Wanted $form.Visible -Start {')) '聞くのは、ウィンドウを出しているあいだだけ'
 Assert-True ((Get-AndonFunctionText 'Start-LimitPoll') -match '(?s)LimitSessionIds = .*Start-RedirectedProcess') 'claude の ID は、起動する前に覚える'
 Assert-True ($andonText -match '(?s)\$form\.Add_FormClosed\(\{.*?Stop-Limits.*?ReleaseMutex') '終了するときに、聞いている途中のプロセスを片付ける'

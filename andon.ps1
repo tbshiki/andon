@@ -75,7 +75,7 @@
     - トレイのメニューの「Claude と Codex のリミットを出す」（既定はオフ。同じ場所に覚える）で、5 時間や週の使用率を、ウィンドウの下端に
       1 行ずつ出す。ウィンドウを出しているあいだ、5 分ごとに、claude（get_usage）と codex（app-server の account/rateLimits/read）を短く
       起動して、標準入力から聞く。プロンプトは送らず、ログイン情報は読まない。残りが 30% を切った枠は黄、10% を切った枠は赤にする。
-      マウスを乗せると、リセットの時刻を出す。起動した claude は、一覧から除く（andon が決めたセッションの ID で見分ける）。
+      5 時間と週の枠には、リセットまでの残り時間を添える。マウスを乗せると、リセットの時刻を出す。起動した claude は、一覧から除く（andon が決めたセッションの ID で見分ける）。
       取れなければ、最後の値に時刻を添えて、間をあけて聞き直す。
     - 行をクリックすると、そのセッションを開く。VS Code の外のターミナル（Windows Terminal、cmd や PowerShell のウィンドウ）で
       動いていれば、そのウィンドウを前面に出す（最小化していれば元に戻す）。どのウィンドウかは、セッションのプロセスから親へたどり、
@@ -3915,11 +3915,30 @@ function Format-LimitTime {
     return $At.ToString('M/d HH:mm')
 }
 
+function Format-LimitRest {
+    <# リセットまでの残り時間。5日22時間、4時間32分、27分。-Short なら、下端の行に出す短い形（5d 22h、4h 32m、27m）。1 分より短ければ 1 分とする #>
+    param([TimeSpan]$Span, [switch]$Short)
+    $days = [int][Math]::Floor($Span.TotalDays)
+    if ($days -gt 0) { $values = $days, $Span.Hours; $units = '日', '時間', 'd', 'h' }
+    elseif ($Span.Hours -gt 0) { $values = $Span.Hours, $Span.Minutes; $units = '時間', '分', 'h', 'm' }
+    else {
+        $minutes = [Math]::Max(1, $Span.Minutes)
+        if ($Short) { return "${minutes}m" }
+        return "${minutes}分"
+    }
+    if ($Short) { return "$($values[0])$($units[2]) $($values[1])$($units[3])" }
+    return "$($values[0])$($units[0])$($values[1])$($units[1])"
+}
+
 function Get-LimitSegments {
-    <# 下端の 1 行に、名前（Claude、Codex）の右へ並べる文（Text）と、色の段階（Level）。取れなくなったら、最後の値に、いつの値かを添える #>
+    <# 下端の 1 行に、名前（Claude、Codex）の右へ並べる文（Text）と、色の段階（Level）と、リセットまでの残り時間（Rest）。
+       残り時間は、長さで決まる枠（5h、7d など）だけに出す。モデル別の枠は、週の枠と同じころにリセットされるので出さない。
+       取れなくなったら、最後の値に、いつの値かを添える #>
     param($State, [datetime]$Now)
     $segments = @(foreach ($w in $State.Windows) {
-            [pscustomobject]@{ Text = "$($w.Label) $([Math]::Round($w.Used))%"; Level = (Get-LimitLevel $w.Used) }
+            $rest = ''
+            if ($w.Label -cmatch '^\d+[mhd]\z' -and $w.ResetsAt -and $w.ResetsAt -gt $Now) { $rest = "あと $(Format-LimitRest ($w.ResetsAt - $Now) -Short)" }
+            [pscustomobject]@{ Text = "$($w.Label) $([Math]::Round($w.Used))%"; Level = (Get-LimitLevel $w.Used); Rest = $rest }
         })
     $text = ''
     if ($segments.Count -eq 0) {
@@ -3928,7 +3947,7 @@ function Get-LimitSegments {
         elseif ($State.At) { $text = 'リミットなし' }
     }
     elseif ($State.Failures -gt 0) { $text = "（$(Format-LimitTime $State.At $Now) 時点）" }
-    if ($text) { $segments += [pscustomobject]@{ Text = $text; Level = 0 } }
+    if ($text) { $segments += [pscustomobject]@{ Text = $text; Level = 0; Rest = '' } }
     return , $segments
 }
 
@@ -3941,7 +3960,7 @@ function Get-LimitTipText {
         $line = "$($w.Title): $([Math]::Round($w.Used))%"
         if ($w.ResetsAt) {
             $line += "（$(Format-LimitTime $w.ResetsAt $Now) にリセット"
-            if ($w.ResetsAt -gt $Now) { $line += "、あと $(Format-Elapsed ($w.ResetsAt - $Now))" }
+            if ($w.ResetsAt -gt $Now) { $line += "、あと $(Format-LimitRest ($w.ResetsAt - $Now))" }
             $line += '）'
         }
         $lines += $line
@@ -5496,7 +5515,8 @@ function Get-LimitKeyAt {
 }
 
 function Show-LimitRows {
-    <# リミットの行を描く。左に名前、右へ枠を並べる。残りの少ない枠は、待ち・完了の行と同じ色（赤・黄）を地に敷く。
+    <# リミットの行を描く。左に名前、右へ枠（使用率と、灰色でリセットまでの残り時間）を並べる。残りの少ない枠は、待ち・完了の行と
+       同じ色（赤・黄）を使用率の地に敷く。1 行に入りきらなければ、残り時間を省き、使用率を先に出す。それでも
        入りきらない枠からは、「…」だけを出す。途中で切ると、13% が 1 に見えるため（マウスを乗せれば全部出る）。
        取れなくなったら、最後の値を灰色にする #>
     param([System.Drawing.Graphics]$Graphics)
@@ -5518,9 +5538,21 @@ function Show-LimitRows {
         [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $state.Label, $limitPanel.Font,
             (New-Object System.Drawing.Rectangle($x, $top, $nameWidth, $script:LimitLine)), $sub, $flags)
         $x += $nameWidth + $gap
-        foreach ($segment in (Get-LimitSegments -State $state -Now $now)) {
+        $items = @(foreach ($segment in (Get-LimitSegments -State $state -Now $now)) {
+                $restWidth = 0
+                if ($segment.Rest) { $restWidth = [System.Windows.Forms.TextRenderer]::MeasureText($Graphics, $segment.Rest, $limitPanel.Font, $unbounded, $flags).Width }
+                [pscustomobject]@{
+                    Segment = $segment; RestWidth = $restWidth
+                    Width = [System.Windows.Forms.TextRenderer]::MeasureText($Graphics, $segment.Text, $limitPanel.Font, $unbounded, $flags).Width
+                }
+            })
+        $total = $x - $gap
+        foreach ($item in $items) { $total += $gap + $item.Width + $item.RestWidth }
+        $showRest = $total -le $limitPanel.ClientSize.Width
+        foreach ($item in $items) {
+            $segment = $item.Segment
+            $width = $item.Width
             $room = $limitPanel.ClientSize.Width - $x
-            $width = [System.Windows.Forms.TextRenderer]::MeasureText($Graphics, $segment.Text, $limitPanel.Font, $unbounded, $flags).Width
             if ($width -gt $room) {
                 [System.Windows.Forms.TextRenderer]::DrawText($Graphics, '…', $limitPanel.Font,
                     (New-Object System.Drawing.Rectangle($x, $top, [Math]::Max(0, $room), $script:LimitLine)), $sub, $flags)
@@ -5536,7 +5568,13 @@ function Show-LimitRows {
                 if ($style.Fore) { $fore = ConvertTo-ThemeColor $style.Fore }
             }
             [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $segment.Text, $limitPanel.Font, $rect, $fore, $flags)
-            $x += $width + $gap
+            $x += $width
+            if ($showRest -and $segment.Rest) {
+                [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $segment.Rest, $limitPanel.Font,
+                    (New-Object System.Drawing.Rectangle($x, $top, $item.RestWidth, $script:LimitLine)), $sub, $flags)
+                $x += $item.RestWidth
+            }
+            $x += $gap
         }
         $top += $script:LimitLine
     }
@@ -5620,6 +5658,8 @@ function Update-ListView {
         if ($list.TopItem -and $list.TopItem.Index -ne $top) { $list.TopItem = $list.Items[$top] }
     }
     catch { }
+    # リミットの行の、リセットまでの残り時間も進める
+    if ($limitPanel.Visible) { $limitPanel.Invalidate() }
     # マウスを乗せた行の中身を出しているなら、書き換えた一覧に合わせる。合わせられなくても、一覧は出す
     try { Sync-HoverTip } catch { }
 
@@ -6167,8 +6207,7 @@ $miLimits.Add_Click({
             $message = "Claude Code と Codex のリミット（5 時間や週の使用率）を、ウィンドウの下端に出します。`n`n" +
             "・andon のウィンドウを出しているあいだ、5 分ごとに、この PC の claude と codex を短く起動して聞きます（1 回 1〜2 秒）。プロンプトは送りません。`n" +
             "・claude は Anthropic に、codex は OpenAI に通信します。andon は、ログイン情報を読みません。`n" +
-            "・起動した claude は、動いているあいだ、ほかのアプリのセッションの一覧に出ることがあります（andon の一覧には出しません）。`n" +
-            "・Claude Code への聞き方は、公式の文書に見当たらないものです。Claude Code のアップデートで、取れなくなることがあります。`n`n出しますか？"
+            "・起動した claude は、動いているあいだ、ほかのアプリのセッションの一覧に出ることがあります（andon の一覧には出しません）。`n`n出しますか？"
             $answer = [System.Windows.Forms.MessageBox]::Show($message, 'andon', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
             if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
         }
