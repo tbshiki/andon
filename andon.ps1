@@ -176,6 +176,10 @@ function New-StateEntry {
         Sdk = $null   # 拡張機能のパネルなど、ターミナルではなく SDK から動かしているか。$null は未判定
         StartedAt = $StartedAt
         HookSnapshot = $null; DaemonWait = $null; ResolvedApprovalAt = [long]0
+        # 最後に知らせたデーモンの待ちの、照会を始めた時刻（UTC の Ticks）。許可要求の hook が届いて DaemonWait を消したあとも残す。
+        # WaitMoved は、そのあとデーモンが待ちの終わりを知らせてきたか（切れて分からなくなったときも $true）。
+        # どちらも、続いている待ちに届いた hook を見分けるのに使う（Update-CodexState）
+        WaitAskedAt = [long]0; WaitMoved = $true
         # 知らせる前に預かっている、Codex の許可要求。Until まで待つ。Answered は、利用者を待っていないと分かったか（D-244）
         ApprovalHold = $null
         # Codex のセッションの、最後に当てたイベントのターンと、エラーで止まったと分かった照会を始めた時刻（UTC の Ticks）、
@@ -2759,6 +2763,20 @@ function Invoke-CodexMessage {
     if ($m.method) {
         if ($null -eq $m.id -and $m.method -eq 'thread/status/changed') {
             $Client.Seen.Remove([string]$m.params.threadId)
+            $entry = $script:State[$script:CodexKeyPrefix + [string]$m.params.threadId]
+            $flags = $m.params.status.activeFlags
+            if ($entry -and $flags -notcontains 'waitingOnApproval' -and $flags -notcontains 'waitingOnUserInput') {
+                # 待ちが終わった（状態が読めないときも、そうみなす）。待ちのあいだに届いて当てなかった busy の hook を、ここで当てる。
+                # 当てないと、すぐに次の待ちが始まったときに、同じ待ちとみなして知らせ損ねる
+                $entry.WaitMoved = $true
+                Hide-CodexAskWait $entry
+                if ($entry.Status -eq 'waiting' -and $entry.HookSnapshot.Status -eq 'busy' -and -not $entry.ApprovalHold) {
+                    Restore-CodexHookStatus $entry
+                    $entry.DaemonWait = $null
+                    $r.Changed = $true
+                }
+                Show-CodexAskWait $entry
+            }
         }
         return $r
     }
@@ -2873,13 +2891,11 @@ function Set-CodexThreadAnswer {
         $entry.Unread = $true
         $r.Alert = $true
     }
-    # デーモンが通知した待ちを記憶し、再接続で同じ待ちなら既読と経過を戻す。AskedAt は照会を始めた時刻（hook の At と同じ UTC の Ticks）で、
-    # 待ちより前に起動した hook を見分けるのに使う（Update-CodexState）
+    # デーモンが通知した待ちを記憶し、再接続で同じ待ちなら既読と経過を戻す
     if ($reason -and $r.Alert) {
-        $entry.DaemonWait = @{
-            Reason = $reason; Since = $entry.Since; AlertAt = $entry.AlertAt; Unread = $entry.Unread
-            AskedAt = $req.SentAt.ToUniversalTime().Ticks
-        }
+        $entry.DaemonWait = @{ Reason = $reason; Since = $entry.Since; AlertAt = $entry.AlertAt; Unread = $entry.Unread }
+        $entry.WaitAskedAt = $req.SentAt.ToUniversalTime().Ticks
+        $entry.WaitMoved = $false
     }
     $entry.WaitingFor = $reason
     $r.Changed = $true
@@ -3015,6 +3031,7 @@ function Disconnect-CodexDaemon {
     foreach ($entry in @(Get-CodexDaemonEntries)) {
         Hide-CodexAskWait $entry
         Restore-CodexHookStatus $entry
+        $entry.WaitMoved = $true   # 切れているあいだに終わっても、分からない
         # 待ちと確かめたものは、hook から見ても待ちなら「許可要求」に戻す。答えのないものは、Resolve-CodexHolds が知らせる
         foreach ($ask in $entry.Asks.Values) {
             Reset-CodexAskAnswer $ask
@@ -3205,9 +3222,14 @@ function Update-CodexState {
         $askedAt = [long]0
         $lateStatus = @('busy')
         if ($entry -and (Test-EntryError $entry)) { $askedAt = $entry.ErrorAskedAt; $lateStatus = @('busy', 'waiting') }
-        elseif ($entry -and $entry.DaemonWait) { $askedAt = $entry.DaemonWait.AskedAt }
-        $lateHook = $entry -and $lateStatus -contains $s.Status -and $s.At -gt $entry.CodexAt -and $s.At -le $askedAt -and
+        elseif ($entry -and ($entry.DaemonWait -or $entry.Status -eq 'waiting')) { $askedAt = $entry.WaitAskedAt }
+        # デーモンが待ちの終わりを知らせてこなければ、待ちのあとに起動した hook（並行して動いている道具など）でも、待ちは続いている。
+        # 時刻だけでは見分けられない（尋ねてから答えを読むまでに 1 秒ほどかかり、そのあいだにも hook が起動する）
+        $waitGoesOn = $entry -and $entry.Status -eq 'waiting' -and $entry.HookSnapshot -and -not $entry.WaitMoved -and $s.Status -eq 'busy'
+        $lateHook = $entry -and $lateStatus -contains $s.Status -and $s.At -gt $entry.CodexAt -and ($s.At -le $askedAt -or $waitGoesOn) -and
             $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
+        # 前の待ちが終わったあとの許可要求は、まだ hook の届いていない前の要求の分ではない
+        if ($sameHostApproval -and $entry.WaitMoved -and $s.At -gt $entry.WaitAskedAt -and $entry.DaemonWait.Reason -eq 'approval') { $entry.DaemonWait = $null }
         # 解消済みの要求は再読しても表示に当てない。セッション自体は alive に残す。
         if ($sameHostApproval -and $s.At -le $entry.ResolvedApprovalAt) { continue }
         $hold = $null
@@ -3216,7 +3238,8 @@ function Update-CodexState {
             # 続けて届いても、待つ時間を延ばさない
             if ($entry.ApprovalHold -and -not $entry.ApprovalHold.Answered) { $hold.Until = $entry.ApprovalHold.Until }
         }
-        if ($entry -and $entry.CodexAt -ne $s.At) { $entry.ApprovalHold = $null }
+        # 遅れた hook では、確かめている途中の要求を落とさない
+        if ($entry -and $entry.CodexAt -ne $s.At -and -not $lateHook) { $entry.ApprovalHold = $null }
         if (-not $entry) {
             $status = if ($hold) { 'busy' } else { $s.Status }
             $entry = New-StateEntry -Key $s.Key -Status $status -StartedAt $null -Now $Now
@@ -3238,8 +3261,8 @@ function Update-CodexState {
         }
         elseif ($lateHook) {
             # 待ちもエラーも続いているので、消さない（消すと、次の照会で同じものをもう一度通知し、既読も戻る）。待ちは、切れたときに
-            # 戻す先だけを、実行中にする
-            if (Test-EntryError $entry) { }
+            # 戻す先だけを、実行中にする。許可要求の hook も届いていて（DaemonWait がない）、尋ねる前に起動した hook なら、戻す先も変えない
+            if ((Test-EntryError $entry) -or (-not $entry.DaemonWait -and $s.At -le $entry.WaitAskedAt)) { }
             elseif ($entry.HookSnapshot) {
                 if ($entry.HookSnapshot.Status -ne 'busy') { $entry.HookSnapshot.Since = $Now }
                 $entry.HookSnapshot.Status = 'busy'
@@ -3286,7 +3309,7 @@ function Update-CodexState {
         $entry.CodexTurn = $s.Turn
         if ($s.Status -ne 'waiting') { $entry.CodexMovedAt = $s.At }
         $entry.Cwd = $s.Cwd
-        if (-not $entry.HookSnapshot -and -not $entry.ApprovalHold) { $entry.WaitingFor = $s.WaitingFor }
+        if (-not $entry.HookSnapshot -and -not $entry.ApprovalHold -and -not ($lateHook -and $entry.Status -eq 'waiting')) { $entry.WaitingFor = $s.WaitingFor }
         $entry.Sdk = ($s.HostKind -eq 'vscode')
         # 同じセッション ID でも再開先のプロセスが違えば、所属を調べ直す。
         if ($entry.HostPid -ne $s.HostPid -or $entry.HostStart -ne $s.HostStart -or $entry.HostKind -ne $s.HostKind) {

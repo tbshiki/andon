@@ -4234,6 +4234,132 @@ $next = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(5))
 $next.HostStart = 88
 $null = Update-CodexState @($next) $t0.AddSeconds(7)
 Assert-Equal $entry.Status 'busy' '別のプロセスで再開したら、前の待ちを残さない'
+
+# 待ちを尋ねる前に起動した許可要求の hook と、そのすぐあとの busy の hook が、デーモンの答えのあとに続けて届く。同じ待ちなので、1 回だけ知らせる
+foreach ($hold in $true, $false) {
+    foreach ($disconnect in $true, $false) {
+        $name = "許可要求と busy が続けて遅れる（預かる: $hold、切断: $disconnect）"
+        $script:State = @{}
+        $null = Update-CodexState @($cli) $t0 -HoldApproval:$hold
+        $entry = $script:State['codex:t1']
+        Assert-True (Send-TestApproval $client $t0.AddSeconds(6)).Alert "${name}: 待ちを通知する"
+        $entry.Unread = $false
+        $ask = New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(4)) -WaitingFor 'permission prompt'
+        Assert-Equal (Update-CodexState @($ask) $t0.AddSeconds(7) -HoldApproval:$hold) $false "${name}: 遅れた許可要求で通知しない"
+        if ($disconnect) { Disconnect-CodexDaemon }
+        $late = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(5))
+        Assert-Equal (Update-CodexState @($late) $t0.AddSeconds(8) -HoldApproval:$hold) $false "${name}: 遅れた busy で通知しない"
+        Assert-Equal "$($entry.Status)|$(Get-StatusLabel $entry)" $(if ($disconnect) { 'waiting|許可要求' } else { 'waiting|許可待ち' }) "${name}: 遅れた busy で待ちを消さない"
+        Assert-Equal (Send-TestApproval $client $t0.AddSeconds(9)).Alert $false "${name}: 同じ待ちを 2 回通知しない"
+        Assert-Equal "$($entry.Unread)|$($entry.Since -eq $t0.AddSeconds(6))" 'False|True' "${name}: 既読と経過を保つ"
+        Disconnect-CodexDaemon
+        Assert-Equal "$(Get-StatusLabel $entry)|$($entry.Unread)" '許可要求|False' "${name}: 切れても、待ちのまま残す"
+        Assert-Equal (Send-TestApproval $client $t0.AddSeconds(10)).Alert $false "${name}: つなぎ直しても通知しない"
+        $late.At = Get-TestTicks $t0.AddSeconds(11)
+        Assert-Equal "$(Update-CodexState @($late) $t0.AddSeconds(12) -HoldApproval:$hold)|$($entry.Status)" 'False|busy' "${name}: 待ちのあとに進んだら、実行中に戻す"
+        Assert-True (Send-TestApproval $client $t0.AddSeconds(13)).Alert "${name}: 進んだあとの次の待ちは通知する"
+        $ask.At = Get-TestTicks $t0.AddSeconds(12)
+        $null = Update-CodexState @($ask) $t0.AddSeconds(14) -HoldApproval:$hold
+        $ask.At = Get-TestTicks $t0.AddSeconds(15)
+        $told = @((Update-CodexState @($ask) $t0.AddSeconds(16) -HoldApproval:$hold), (Send-TestApproval $client $t0.AddSeconds(17)).Alert)
+        Assert-Equal @($told | Where-Object { $_ }).Count 1 "${name}: 次の許可要求は 1 回通知する"
+    }
+}
+# 続けて届いた 2 件目の許可要求は、確かめる前に遅れた busy が届いても、知らせる
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0 -HoldApproval
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+foreach ($second in 3, 4) {
+    $ask = New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds($second)) -WaitingFor 'permission prompt'
+    $null = Update-CodexState @($ask) $t0.AddSeconds(7) -HoldApproval
+}
+$late = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(5))
+$null = Update-CodexState @($late) $t0.AddSeconds(8) -HoldApproval
+Assert-Equal "$($entry.Status)|$((Send-TestApproval $client $t0.AddSeconds(9)).Alert)" 'waiting|True' '預かっている 2 件目の許可要求を、遅れた busy で落とさない'
+# 待ちのあとに起動した busy の hook。デーモンが待ちの終わりを知らせてこないあいだは、同じ待ちが続いている
+function Send-TestStatusChanged {
+    param($Client, [datetime]$Now, [string[]]$Flags = @())
+    return Invoke-CodexMessage $Client (ConvertTo-Json -Compress -Depth 6 @{ method = 'thread/status/changed'; params = @{ threadId = 't1'; status = @{ type = 'active'; activeFlags = $Flags } } }) $Now
+}
+foreach ($flag in 'waitingOnUserInput', 'waitingOnApproval') {
+    foreach ($asked in $true, $false) {
+        foreach ($hookFirst in $true, $false) {
+            if ($asked -and $flag -ne 'waitingOnApproval') { continue }
+            $name = "${flag}（許可要求の hook: $asked、次の hook が先: $hookFirst）"
+            $script:State = @{}
+            $null = Update-CodexState @($cli) $t0 -HoldApproval
+            $entry = $script:State['codex:t1']
+            Assert-True (Send-TestDaemonStatus $client $t0.AddSeconds(6) @($flag)).Alert "${name}: 待ちを通知する"
+            $entry.Unread = $false
+            if ($asked) { $null = Update-CodexState @((New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(5)) -WaitingFor 'permission prompt')) $t0.AddSeconds(7) -HoldApproval }
+            $null = Send-TestStatusChanged $client $t0.AddSeconds(7) @($flag)
+            $busy = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(6.4))
+            Assert-Equal "$(Update-CodexState @($busy) $t0.AddSeconds(8) -HoldApproval)|$($entry.Status)" 'False|waiting' "${name}: 待ちのあとに起動した hook でも、待ちを消さない"
+            Assert-Equal "$((Send-TestDaemonStatus $client $t0.AddSeconds(9) @($flag)).Alert)|$($entry.Unread)|$($entry.Since -eq $t0.AddSeconds(6))" 'False|False|True' "${name}: 続いている待ちを 2 回通知しない"
+            # 答えて待ちが終わり、照会の前に次の待ちが始まった
+            $busy.At = Get-TestTicks $t0.AddSeconds(10)
+            if ($hookFirst) { $null = Update-CodexState @($busy) $t0.AddSeconds(11) -HoldApproval }
+            $null = Send-TestStatusChanged $client $t0.AddSeconds(11)
+            $null = Send-TestStatusChanged $client $t0.AddSeconds(11) @($flag)
+            if (-not $hookFirst) { $null = Update-CodexState @($busy) $t0.AddSeconds(11) -HoldApproval }
+            Assert-True (Send-TestDaemonStatus $client $t0.AddSeconds(12) @($flag)).Alert "${name}: 終わったあとの次の待ちは通知する"
+            $null = Send-TestStatusChanged $client $t0.AddSeconds(13)
+            $r = Send-TestDaemonStatus $client $t0.AddSeconds(14)
+            Assert-Equal "$($r.Alert)|$($entry.Status)" 'False|busy' "${name}: 待ちが終わったら、実行中に戻す"
+        }
+    }
+}
+# 待ちが続いているうちに切れたら、最後に届いた hook の表示に戻す
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+$null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(6.4)))) $t0.AddSeconds(8)
+Disconnect-CodexDaemon
+Assert-Equal $entry.Status 'busy' '待ちのあとに起動した hook が最後なら、切れたときは実行中に戻す'
+$null = Send-TestApproval $client $t0.AddSeconds(9)
+$null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(8.5)))) $t0.AddSeconds(10)
+Assert-Equal $entry.Status 'busy' '切れているあいだに終わったかもしれないので、つなぎ直したあとの hook は当てる'
+# 前の要求の hook を読まないうちに終わって、次の許可要求が届いた
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0 -HoldApproval
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+$null = Send-TestStatusChanged $client $t0.AddSeconds(8)
+$null = Send-TestStatusChanged $client $t0.AddSeconds(8) @('waitingOnApproval')
+$null = Update-CodexState @((New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(8)) -WaitingFor 'permission prompt')) $t0.AddSeconds(9) -HoldApproval
+Assert-True (Send-TestApproval $client $t0.AddSeconds(10)).Alert '待ちが終わったあとの許可要求は、前の要求の hook を読んでいなくても通知する'
+# 待ちのあいだに busy と次の許可要求の hook が届いてから、待ちが終わった。次の許可要求は、デーモンに確かめるまで知らせない
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0 -HoldApproval
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+$ask = New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(5)) -WaitingFor 'permission prompt'
+$null = Update-CodexState @($ask) $t0.AddSeconds(7) -HoldApproval
+$null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(6.4)))) $t0.AddSeconds(8) -HoldApproval
+$ask.At = Get-TestTicks $t0.AddSeconds(8)
+$null = Update-CodexState @($ask) $t0.AddSeconds(9) -HoldApproval
+$null = Send-TestStatusChanged $client $t0.AddSeconds(9)
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(9)) $false '確かめている途中の許可要求を、前の待ちが終わったときに知らせない'
+Assert-Equal "$((Send-TestDaemonStatus $client $t0.AddSeconds(10)).Alert)|$($entry.Status)" 'False|busy' '自動のレビューに回った許可要求なら、知らせずに実行中に戻す'
+# hook だけで出している許可要求は、デーモンの待ちと違って、次の hook で実行中に戻す
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+foreach ($second in 5, 8) { $null = Update-CodexState @((New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds($second)) -WaitingFor 'permission prompt')) $t0.AddSeconds(9) }
+Assert-Equal (Get-StatusLabel $entry) '許可要求' '確かめていない次の許可要求は、hook のとおりに出す'
+$null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(8.5)))) $t0.AddSeconds(10)
+Assert-Equal $entry.Status 'busy' 'デーモンに確かめていない許可要求は、次の hook で実行中に戻す'
+# 許可要求の hook まで届いたあとに、別のプロセスで再開した
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+$null = Update-CodexState @((New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(4)) -WaitingFor 'permission prompt')) $t0.AddSeconds(7)
+$null = Update-CodexState @($next) $t0.AddSeconds(8)
+Assert-Equal $entry.Status 'busy' '許可要求の hook が届いていても、別のプロセスで再開したら、前の待ちを残さない'
 # 許可がすぐに下りると、解けたあとに、前のモデル呼び出しと許可要求の hook が続けて届く
 $script:State = @{}
 $null = Update-CodexState @($cli) $t0
