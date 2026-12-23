@@ -41,7 +41,7 @@
 - 同じメニューを開いたときと、リモートを読み始めるときに、`orca environment list --json` でペアリング先の一覧を読み、ID と名前だけを使う（Orca が保存しているペアリング先を読むコマンドで、ペアリング先へは通信しない見込み）。リモートのセッションの行や通知をクリックしたときは、`orca terminal list --environment <ID> --json` と `orca terminal switch --terminal <handle> --environment <ID> --json` で、この PC の Orca をそのタブに切り替える
 - 点滅を止めるため、前面のウィンドウを調べ、VS Code のウィンドウなら題名を読む
 - 待ちや完了を知らせているセッションがあるあいだ、利用者がそのウィンドウを見たかを決めるため、同じく前面のウィンドウを調べ、最後にキーかマウスを操作してからの時間を Windows の API（`GetLastInputInfo`）で読む。分かるのは時刻だけで、何を操作したかは読まない。保存しない。知らせたあとに操作があったときは、そのセッションのウィンドウを 1 回だけ調べる（上の、コンソールのウィンドウと Orca のプロセスの調べ方と同じ）
-- 通知の送り元を `andon` と表示させるため、`HKCU\Software\Classes\AppUserModelId\tbshiki.andon` に表示名を書く
+- 通知の送り元に `andon` の名前とアイコンを出すため、`HKCU\Software\Classes\AppUserModelId\tbshiki.andon` に表示名と、`andon.png` の場所を書く
 - ウィンドウの位置と大きさ、「常に手前」、テーマ、縦表示、外部デバイスに表示するか、リミットを出すか、ターミナルのセッションと Orca のセッションの扱い、選んだ Orca のペアリング先の ID を、`HKCU\Software\tbshiki\andon` に書き、起動したときに読む（数値と、ペアリング先の ID の並びだけ。読めない値は使わない）。バージョン 0.3.2 の「Orca のセッションも通知する」の値は、引き継ぐために読む（書かない）
 - テーマを「Windows に合わせる」にしているときは、Windows のアプリ モード（`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` の `AppsUseLightTheme`）を読む（書かない）
 - トレイのメニューの「ログオン時に起動」を選んだときだけ、スタートアップのフォルダに `andon.lnk`（スタートメニューの `andon` のショートカットの写し）を作る、または消す。あわせて、タスク マネージャーの有効・無効の記録（`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder` の値 `andon.lnk`）を消す。インストールした andon だけが行い、clone から動かしている andon は行わない
@@ -59,7 +59,7 @@ andon が自分でネットワークに通信するのは、上の GitHub だけ
 
 `install.ps1` が行うのは次のことだけです。ネットワークには通信しません。管理者の権限を求めません。
 
-- 同じフォルダにある `andon.ps1`・`install.ps1`・`install.cmd`・`README.txt`・`andon.ico`・`LICENSE`・`andon-codex-hook.ps1`・`andon-device-bridge.ps1`・`andon-claude-hook.ps1` を `%LOCALAPPDATA%\Programs\andon` に置き、ダウンロードした印（Mark of the Web）を外す
+- 同じフォルダにある `andon.ps1`・`install.ps1`・`install.cmd`・`README.txt`・`andon.ico`・`andon.png`・`LICENSE`・`andon-codex-hook.ps1`・`andon-device-bridge.ps1`・`andon-claude-hook.ps1` を `%LOCALAPPDATA%\Programs\andon` に置き、ダウンロードした印（Mark of the Web）を外す
 - スタートメニューに、andon を起動するショートカットを作る。スタートアップのショートカットは、アップデートのときにあれば書き直す（新しくインストールするときは作らない）
 - Windows の「インストールされているアプリ」に andon を登録する（`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\tbshiki.andon`）。登録するアンインストールのコマンドは、cmd.exe を通さず、Windows PowerShell 5.1 を絶対パスで起動して `install.ps1 -Uninstall -PauseOnError` を実行する
 - 動いている andon を終了する。合図を受けられない古いバージョンは、`andon.ps1` を `-File` で動かしている PowerShell のプロセスを止める

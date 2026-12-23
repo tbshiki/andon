@@ -1652,16 +1652,22 @@ function Test-DedicatedProcess {
 }
 
 function Register-AppUserModelId {
-    <# アプリ ID に、通知の送り元として出す表示名を登録する（HKCU なので管理者の権限は要らない）。登録できたら $true。
-       登録しないと、Windows は ID の文字列をそのまま送り元に出す #>
-    param([string]$Id, [string]$DisplayName, [string]$Root = 'HKCU:\Software\Classes\AppUserModelId')
+    <# アプリ ID に、通知の送り元として出す表示名とアイコン（PNG）を登録する（HKCU なので管理者の権限は要らない）。表示名を登録できたら $true。
+       登録しないと、Windows は ID の文字列をそのまま送り元に出し、アイコンは Windows の既定の絵になる #>
+    param([string]$Id, [string]$DisplayName, [string]$IconPath, [string]$Root = 'HKCU:\Software\Classes\AppUserModelId')
     try {
         $key = Join-Path $Root $Id
         if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force -ErrorAction Stop | Out-Null }
         Set-ItemProperty -LiteralPath $key -Name DisplayName -Value $DisplayName -ErrorAction Stop
-        return $true
     }
     catch { return $false }
+    # アイコンは、登録できなくても既定の絵になるだけなので続ける。画像がなければ、前に登録した場所を残さない
+    try {
+        if ($IconPath -and [IO.File]::Exists($IconPath)) { Set-ItemProperty -LiteralPath $key -Name IconUri -Value $IconPath -ErrorAction Stop }
+        else { Remove-ItemProperty -LiteralPath $key -Name IconUri -ErrorAction Stop }
+    }
+    catch { }
+    return $true
 }
 
 function Get-ProcessDescendant {
@@ -4341,13 +4347,13 @@ if (Test-Path -LiteralPath $script:ClaudeHookScript -PathType Leaf) {
 # 上のメッセージボックスを出したときは、そのまま終わるので ID は要らない。
 # 付けられなくても、送り元が PowerShell のままになるだけなので続ける。
 # ID はプロセス全体に付き、外せない。対話で使っているシェルで直接動かしたときは、andon を終えたあともシェルに残るので付けない。
-# ID は、ほかのアプリと通知の設定が混ざらないよう tbshiki.andon にし、送り元に andon と出るよう表示名を登録する。
+# ID は、ほかのアプリと通知の設定が混ざらないよう tbshiki.andon にし、送り元に andon と出るよう表示名とアイコンを登録する。
 # 登録できなければ、ID の文字列がそのまま送り元に出るので、ID を andon にする。
 # AndonNative とは別の型にする。同じセッションで前の版の andon を動かしていると、前の版の AndonNative が残っていて、
 # 定義し直せないため
 if (Test-DedicatedProcess -Arguments ([Environment]::GetCommandLineArgs()) -ScriptName ([IO.Path]::GetFileName($PSCommandPath))) {
     $appId = 'andon'
-    if (Register-AppUserModelId -Id 'tbshiki.andon' -DisplayName 'andon') { $appId = 'tbshiki.andon' }
+    if (Register-AppUserModelId -Id 'tbshiki.andon' -DisplayName 'andon' -IconPath (Join-Path $PSScriptRoot 'andon.png')) { $appId = 'tbshiki.andon' }
     try {
         if (-not ('AndonAppId' -as [type])) {
             Add-Type -TypeDefinition @'

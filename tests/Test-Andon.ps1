@@ -1145,6 +1145,11 @@ try {
     Assert-Equal (Get-ItemProperty -LiteralPath (Join-Path $regRoot 'example.andon')).DisplayName 'andon' '表示名を書く'
     Assert-True (Register-AppUserModelId -Id 'example.andon' -DisplayName 'andon 2' -Root $regRoot) '登録済みでも書き直せる'
     Assert-Equal (Get-ItemProperty -LiteralPath (Join-Path $regRoot 'example.andon')).DisplayName 'andon 2' '書き直した表示名'
+    $noticeIcon = Join-Path $root 'andon.png'
+    Assert-True (Register-AppUserModelId -Id 'example.andon' -DisplayName 'andon' -IconPath $noticeIcon -Root $regRoot) 'アイコンも登録する'
+    Assert-Equal (Get-Item -LiteralPath (Join-Path $regRoot 'example.andon')).GetValue('IconUri') $noticeIcon 'アイコンの場所を書く'
+    Assert-True (Register-AppUserModelId -Id 'example.andon' -DisplayName 'andon' -IconPath (Join-Path $root 'no-such-file.png') -Root $regRoot) 'アイコンの画像がなくても、表示名は登録できる（ID を andon に戻さない）'
+    Assert-Equal ((Get-Item -LiteralPath (Join-Path $regRoot 'example.andon')).GetValueNames() -join ',') 'DisplayName' '画像がなければ、前に登録したアイコンの場所を消す'
 }
 finally {
     if (Test-Path -LiteralPath $regRoot) { Remove-Item -LiteralPath $regRoot -Recurse -Force }
@@ -1351,6 +1356,10 @@ $installText = Get-Content -LiteralPath (Join-Path $root 'install.ps1') -Raw -En
 Assert-True ($andonText.Contains("'Local\andon-device-bridge-stop'") -and $bridgeText.Contains("'Local\andon-device-bridge-stop'")) 'andon.ps1 が送る、ブリッジを止める合図の名前は、ブリッジが受けるものと同じ'
 Assert-True ($installText.Contains("'Local\andon-bridge'") -and $bridgeText.Contains("'Local\andon-bridge'")) 'install.ps1 が終わるのを待つブリッジの mutex の名前は、ブリッジが使うものと同じ'
 Assert-True ((Get-AndonPayload) -contains 'andon-device-bridge.ps1') '配るファイルに、ブリッジを入れる'
+Assert-True ((Get-AndonPayload) -contains 'andon.png' -and $andonText.Contains("-IconPath (Join-Path `$PSScriptRoot 'andon.png')")) '通知のアイコンを配り、同じフォルダのものを登録する'
+$noticeImage = [System.Drawing.Image]::FromFile((Join-Path $root 'andon.png'))
+try { Assert-Equal "$($noticeImage.RawFormat.Guid -eq [System.Drawing.Imaging.ImageFormat]::Png.Guid)|$($noticeImage.Width)x$($noticeImage.Height)|$($noticeImage.GetPixel(0, 0).A)" 'True|96x96|0' '通知のアイコンは、背景が透明な 96 px の PNG' }
+finally { $noticeImage.Dispose() }
 Assert-Equal (Test-AndonCommandLine -CommandLine 'powershell.exe -NoProfile -File "C:\x\andon-device-bridge.ps1" -ParentPid 1') $false 'ブリッジを、andon と取り違えて止めない'
 Assert-True ($andonText.Contains("ToolStripMenuItem('外部デバイスに表示する')")) 'トレイのメニューに「外部デバイスに表示する」を出す'
 Assert-Equal ([regex]::Matches($andonText, '(?m)^\s+try \{ Sync-DeviceBridge \} catch \{ \}').Count) 2 'メニューで切り替えたときと timer で、ブリッジをオン・オフに合わせる'

@@ -8,9 +8,10 @@
 
 - `source/andon.png` は透明背景の原画（1254 × 1254、RGBA）です。
 - `andon-192.png` は README 用の画像です。幅 96 px で表示します。
+- `../andon.png` は通知の送り元に出すアイコン（96 × 96）です。
 - `../andon.ico` はウィンドウとショートカット用です。16・20・24・32・40・48・64・96・128・256 px の 10 サイズを 32 ビット DIB で収録しています。
 
-原画を差し替えたら、Windows でリポジトリのルートから次のコマンドを実行して両方の画像を再生成します。
+原画を差し替えたら、Windows でリポジトリのルートから次のコマンドを実行してすべての画像を再生成します。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\assets\New-AndonIcon.ps1

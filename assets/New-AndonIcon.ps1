@@ -1,27 +1,30 @@
-﻿# Windows で原画から README とウィンドウ用の画像を作る。
+﻿# Windows で原画から README、通知、ウィンドウ用の画像を作る。
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationCore
 $root = Split-Path -Parent $PSScriptRoot
 $source = [Windows.Media.Imaging.BitmapFrame]::Create([Uri](Join-Path $root 'assets/source/andon.png'))
 $sizes = 16,20,24,32,40,48,64,96,128,256
+$pngs = @(@{ Size = 192; Path = 'assets/andon-192.png' }, @{ Size = 96; Path = 'andon.png' })
 $ico = [IO.MemoryStream]::new()
 $writer = [IO.BinaryWriter]::new($ico)
 $writer.Write([uint16]0)
 $writer.Write([uint16]1)
 $writer.Write([uint16]$sizes.Count)
 $offset = 6 + 16 * $sizes.Count
-foreach ($size in $sizes + 192) {
-    $ratio = $size / $source.PixelWidth
-    $scaled = [Windows.Media.Imaging.TransformedBitmap]::new($source, [Windows.Media.ScaleTransform]::new($ratio, $ratio))
-    if ($size -eq 192) {
-        $png = [Windows.Media.Imaging.PngBitmapEncoder]::new()
-        $png.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($scaled))
-        $stream = [IO.MemoryStream]::new()
-        $png.Save($stream)
-        [IO.File]::WriteAllBytes((Join-Path $root 'assets/andon-192.png'), $stream.ToArray())
-        $stream.Dispose()
-        continue
-    }
+function Get-ScaledImage([int]$Size) {
+    $ratio = $Size / $source.PixelWidth
+    return [Windows.Media.Imaging.TransformedBitmap]::new($source, [Windows.Media.ScaleTransform]::new($ratio, $ratio))
+}
+foreach ($item in $pngs) {
+    $png = [Windows.Media.Imaging.PngBitmapEncoder]::new()
+    $png.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create((Get-ScaledImage $item.Size)))
+    $stream = [IO.MemoryStream]::new()
+    $png.Save($stream)
+    [IO.File]::WriteAllBytes((Join-Path $root $item.Path), $stream.ToArray())
+    $stream.Dispose()
+}
+foreach ($size in $sizes) {
+    $scaled = Get-ScaledImage $size
     # Windows PowerShell 5.1 の Icon.ToBitmap でも読める 32bit DIB にする。
     $pixels = [Windows.Media.Imaging.FormatConvertedBitmap]::new($scaled, [Windows.Media.PixelFormats]::Bgra32, $null, 0)
     $stride = 4 * $size

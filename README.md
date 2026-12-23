@@ -237,7 +237,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Progr
 - `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\tbshiki.andon`（「インストールされているアプリ」への登録）
 - `%LOCALAPPDATA%\Programs\andon`
 - `HKCU\Software\tbshiki\andon`（andon が覚えた、ウィンドウの位置と大きさ、「常に手前」、テーマ、縦表示、ターミナルのセッションと Orca のセッションの扱い、バージョン 0.3.2 の「Orca のセッションも通知する」、選んだ Orca のペアリング先の ID）。`HKCU\Software\tbshiki` は、ほかに何もなければ消す
-- `HKCU\Software\Classes\AppUserModelId\tbshiki.andon`（andon が、通知の送り元を `andon` と表示させるため、起動のたびに表示名を書くキー）
+- `HKCU\Software\Classes\AppUserModelId\tbshiki.andon`（andon が、通知の送り元に `andon` の名前とアイコンを出すため、起動のたびに表示名とアイコンの場所を書くキー）
 - `HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\tbshiki.andon`（最初の通知で Windows が作る、通知の設定）
 - `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder` の値 `andon.lnk`（Windows がショートカットの名前で記録する、スタートアップの有効・無効。残すと、インストールし直したときに前の状態を引き継ぐ）
 - Codex の `~/.codex/hooks.json` の、andon の hook（ほかの hook は残す）
