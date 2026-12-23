@@ -242,11 +242,18 @@ function Set-AndonCodexHooks {
 # hook の本体（イベントから、記録に書く状態を決める）
 # ---------------------------------------------------------------------------
 
+function Test-AndonCodexThreadId {
+    <# サブエージェントのスレッドの ID として扱う形か（英数字で始まり、英数字と . _ - だけの 128 文字まで） #>
+    param([string]$Id)
+    return $Id -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z'
+}
+
 function ConvertFrom-AndonCodexHookEvent {
     <# hook に渡された JSON を読んだもの（$Payload）から、記録に当てるイベントを決める。当てないものは $null。
        SessionStart は、記録がまだないときだけ待機で作る（最初のプロンプトの UserPromptSubmit とほぼ同時に起き、順が入れ替わるため）。
        Stop は完了。サブエージェントの Stop（agent_id か agent_type があるもの）は、親のセッションの ID で届くので当てない。
-       サブエージェントの PermissionRequest も親の ID で届くので、印（Agent）だけを付ける（ID や種類は書かない）。
+       サブエージェントの PermissionRequest も親の ID で届くので、サブエージェントのスレッドの ID（agent_id）を AgentId に入れる
+       （andon が、利用者を待っているかを共有デーモンに尋ねるのに使う。D-261）。ID がないか、形が違えば「-」にする。種類は書かない。
        Interrupt は待機（既読）。SessionEnd は終了（記録を、終了の印に置き換える） #>
     param($Payload)
     if ($null -eq $Payload) { return $null }
@@ -255,7 +262,7 @@ function ConvertFrom-AndonCodexHookEvent {
     if ($session -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z') { return $null }
     $e = [pscustomobject]@{
         SessionId = $session; Status = ''; WaitingFor = ''; Done = $false; Interrupted = $false; CreateOnly = $false
-        Turn = [string]$Payload.turn_id; Cwd = [string]$Payload.cwd; Agent = $false
+        Turn = [string]$Payload.turn_id; Cwd = [string]$Payload.cwd; AgentId = ''
     }
     switch ([string]$Payload.hook_event_name) {
         'SessionStart' { $e.Status = 'idle'; $e.CreateOnly = $true }
@@ -268,7 +275,9 @@ function ConvertFrom-AndonCodexHookEvent {
         }
         'PermissionRequest' {
             $e.Status = 'waiting'; $e.WaitingFor = 'permission prompt'
-            $e.Agent = [bool]([string]$Payload.agent_id -or [string]$Payload.agent_type)
+            if ([string]$Payload.agent_id -or [string]$Payload.agent_type) {
+                $e.AgentId = if (Test-AndonCodexThreadId ([string]$Payload.agent_id)) { [string]$Payload.agent_id } else { '-' }
+            }
         }
         'Stop' {
             if ([string]$Payload.agent_id -or [string]$Payload.agent_type) { return $null }
@@ -290,6 +299,37 @@ function Get-AndonCodexEndMargin {
     return [long](2 * [TimeSpan]::TicksPerSecond)
 }
 
+function Add-AndonCodexAsk {
+    <# 今の記録（$Current。なければ $null）に、サブエージェントの許可要求（$Event）を足した記録を返す。書かないなら $null。
+       足すのは AgentAsks（スレッドの ID と、最後に許可を求めた時刻。新しいものから 8 つまで）だけで、親の状態は変えない。
+       サブエージェントは並んで動くので、ID ごとに持つ。親が終わったあとに、それより前の許可要求が遅れて届いたら、書かない。
+       記録がなければ、親は実行中だったことにする（時刻は、許可要求の直前） #>
+    param($Current, $Event, [long]$At, $HostInfo)
+    $asks = [ordered]@{}
+    if ($Current) {
+        if ([string]$Current.Status -eq 'idle' -and -not $Current.CreateOnly -and [long]$Current.At -ge $At) { return $null }
+        if ($Current.AgentAsks) { foreach ($p in $Current.AgentAsks.PSObject.Properties) { $asks[$p.Name] = [long]$p.Value } }
+        if ($asks.Contains($Event.AgentId)) {
+            if ($asks[$Event.AgentId] -ge $At) { return $null }
+            $asks.Remove($Event.AgentId)
+        }
+        $state = $Current | Select-Object -Property * -ExcludeProperty AgentAsks
+    }
+    else {
+        $state = [pscustomobject][ordered]@{
+            SessionId = $Event.SessionId; Status = 'busy'; WaitingFor = ''; Done = $false; Interrupted = $false; CreateOnly = $false
+            Turn = ''; Cwd = $Event.Cwd; At = $At - 1; HostPid = 0; HostStart = [long]0; HostKind = ''
+        }
+    }
+    if ([int]$state.HostPid -le 0 -and $HostInfo) {
+        $state.HostPid = [int]$HostInfo.Pid; $state.HostStart = [long]$HostInfo.Start; $state.HostKind = [string]$HostInfo.Kind
+    }
+    $asks[$Event.AgentId] = $At
+    while ($asks.Count -gt 8) { $asks.RemoveAt(0) }
+    $state | Add-Member -NotePropertyName AgentAsks -NotePropertyValue ([pscustomobject]$asks)
+    return $state
+}
+
 function Merge-AndonCodexState {
     <# 今の記録（$Current。なければ $null）に、イベント（$Event）を当てた記録を返す。書かないなら $null。
        $At は、このイベントの時刻（この hook のプロセスの起動時刻。UTC の Ticks）。hook は裏で動くので、届く順が入れ替わりうる。
@@ -297,7 +337,8 @@ function Merge-AndonCodexState {
        （SessionStart の hook のほうが後に起動して、先に書くことがあるため）。同じターンで Interrupt のあとに届いた Stop は、完了にしない。
        Codex のプロセス（$HostInfo）は、記録にあればそれを使う。
        終了は、記録を「終了」の印に置き換える。記録のほうが新しければ（再開したあとなら）置き換えない。記録が終了の印なら、それより
-       新しいイベントだけを、記録がないときと同じように当てる（別のプロセスで再開するので、印には Codex のプロセスを残さない） #>
+       新しいイベントだけを、記録がないときと同じように当てる（別のプロセスで再開するので、印には Codex のプロセスを残さない）。
+       サブエージェントの許可要求は、親の状態を変えずに AgentAsks に足す（Add-AndonCodexAsk）。親が待機か終了になったら消す #>
     param($Current, $Event, [long]$At, $HostInfo)
     # 実行中でも同じターンの推論時刻を At に残す。遅れて書きに来た古い許可要求は下の時刻比較で除く。
     if ($Event.ModelRequest -and (-not $Current -or $Current.Status -notin @('busy', 'waiting') -or
@@ -310,6 +351,7 @@ function Merge-AndonCodexState {
         if ($At - (Get-AndonCodexEndMargin $Event) -le [long]$Current.At) { return $null }
         $Current = $null
     }
+    if ($Event.AgentId) { return Add-AndonCodexAsk $Current $Event $At $HostInfo }
     if ($Current) {
         if ($Event.CreateOnly) { return $null }
         if ([long]$Current.At -gt $At -and -not $Current.CreateOnly) { return $null }
@@ -322,14 +364,15 @@ function Merge-AndonCodexState {
     elseif ($HostInfo) { $hostPid = [int]$HostInfo.Pid; $hostStart = [long]$HostInfo.Start; $hostKind = [string]$HostInfo.Kind }
     $cwd = $Event.Cwd
     if (-not $cwd -and $Current) { $cwd = [string]$Current.Cwd }
-    # サブエージェントのイベントのターンの ID は、親のものと違う。書くと、親の次の推論（ModelRequest）が別のターンに見えて、解けなくなる
-    $turn = if ($Event.Agent) { '' } else { $Event.Turn }
+    $turn = $Event.Turn
     if (-not $turn -and $Current) { $turn = [string]$Current.Turn }
-    return [pscustomobject][ordered]@{
+    $state = [pscustomobject][ordered]@{
         SessionId = $Event.SessionId; Status = $Event.Status; WaitingFor = $Event.WaitingFor; Done = $Event.Done
         Interrupted = $Event.Interrupted; CreateOnly = $Event.CreateOnly; Turn = $turn; Cwd = $cwd; At = $At
-        HostPid = $hostPid; HostStart = $hostStart; HostKind = $hostKind; Agent = [bool]$Event.Agent
+        HostPid = $hostPid; HostStart = $hostStart; HostKind = $hostKind
     }
+    if ($Current -and $Current.AgentAsks -and $Event.Status -ne 'idle') { $state | Add-Member -NotePropertyName AgentAsks -NotePropertyValue $Current.AgentAsks }
+    return $state
 }
 
 function Test-CodexHostAlive {

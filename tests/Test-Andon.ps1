@@ -3205,23 +3205,53 @@ Assert-Equal (Merge-AndonCodexState $wait $model 9 $null) $null '遅れて届い
 Assert-Equal (Merge-AndonCodexState $wait (New-HookEvent 'PreModelRequest' 'other') 11 $null) $null '別ターンの推論では解除しない'
 Assert-Equal (Merge-AndonCodexState $null $model 11 $null) $null '推論だけでセッションを作らない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'PreModelRequest' -Extra @{ agent_id = 'child' })) 'null' '子の推論は無視する'
-# サブエージェントの許可要求は、親のセッションの ID で届く。親の状態をデーモンに尋ねても分からないので、印を残す
-Assert-Equal "$($wait.Agent)" 'False' '親の許可要求には、サブエージェントの印を付けない'
-foreach ($name in 'agent_id', 'agent_type') {
-    $childAsk = Merge-AndonCodexState $null (ConvertFrom-AndonCodexHookEvent (New-HookPayload 'PermissionRequest' -Extra @{ $name = 'child-secret' })) 10 $hostInfo
-    Assert-Equal "$($childAsk.Status)|$($childAsk.Agent)|$((ConvertTo-CodexSession $childAsk).Agent)" 'waiting|True|True' "サブエージェントの許可要求に印を付ける（$name）"
-    Assert-True (-not (ConvertTo-Json $childAsk).Contains('child-secret')) "サブエージェントの ID や種類は書かない（$name）"
+# サブエージェントの許可要求は、親のセッションの ID で届く。親の状態は変えず、サブエージェントのスレッドの ID と時刻だけを足す（D-261）
+Assert-Equal $wait.AgentAsks $null '親の許可要求は、サブエージェントのものとして書かない'
+function New-ChildAsk { param([string]$Id = 'child', [string]$Turn = 'child-turn') return ConvertFrom-AndonCodexHookEvent (New-HookPayload 'PermissionRequest' -Turn $Turn -Extra @{ agent_id = $Id; agent_type = 'secret-type' }) }
+function Format-Asks { param($Record) return @($Record.AgentAsks.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ',' }
+$childAsk = Merge-AndonCodexState $null (New-ChildAsk) 10 $hostInfo
+Assert-Equal "$($childAsk.Status)|$($childAsk.At)|$($childAsk.HostPid)|$($childAsk.Cwd)|$(Format-Asks $childAsk)" 'busy|9|100|C:\work\c1|child=10' '記録がなければ、親は実行中だったことにして、サブエージェントの許可要求を足す'
+Assert-True (-not (ConvertTo-Json $childAsk).Contains('secret-type')) 'サブエージェントの種類は書かない'
+foreach ($c in @(@{ agent_type = 'worker' }, @{ agent_id = "bad id`n" }, @{ agent_id = '../x' }, @{ agent_id = 'a' * 129 })) {
+    $r = Merge-AndonCodexState $null (ConvertFrom-AndonCodexHookEvent (New-HookPayload 'PermissionRequest' -Extra $c)) 10 $hostInfo
+    Assert-Equal (Format-Asks $r) '-=10' 'サブエージェントの ID がないか、形が違えば、ID を書かずに、求めたことだけを残す'
 }
 # サブエージェントのイベントのターンの ID は、親のものと違う。親のターンを残さないと、親が進んでも「許可要求」が消えない
-$childEvent = ConvertFrom-AndonCodexHookEvent (New-HookPayload 'PermissionRequest' -Turn 'child-turn' -Extra @{ agent_id = 'child' })
 $parentBusy = Merge-AndonCodexState $null (New-HookEvent 'UserPromptSubmit') 5 $hostInfo
-$childAsk = Merge-AndonCodexState $parentBusy $childEvent 10 $null
-Assert-Equal "$($childAsk.Status)|$($childAsk.Agent)|$($childAsk.Turn)" 'waiting|True|t1' 'サブエージェントの許可要求で、親のターンの ID を上書きしない'
+$childAsk = Merge-AndonCodexState $parentBusy (New-ChildAsk) 10 $null
+Assert-Equal "$($childAsk.Status)|$($childAsk.At)|$($childAsk.Turn)|$(Format-Asks $childAsk)" 'busy|5|t1|child=10' 'サブエージェントの許可要求で、親の状態、時刻、ターンの ID を変えない'
 $parentNext = Merge-AndonCodexState $childAsk $model 11 $null
-Assert-Equal "$($parentNext.Status)|$($parentNext.Agent)|$($parentNext.Turn)" 'busy|False|t1' '親が進んだら、サブエージェントの許可要求を解き、印を外す'
-Assert-Equal (Merge-AndonCodexState $childAsk (New-HookEvent 'PreModelRequest' 'child-turn') 11 $null) $null 'サブエージェントのターンの ID では解かない'
-Assert-Equal (Merge-AndonCodexState $null $childEvent 10 $hostInfo).Turn '' '親のターンが分からなければ、サブエージェントのものを親のものとして書かない'
-Assert-Equal (ConvertTo-CodexSession ([pscustomobject]@{ SessionId = 's1'; Status = 'waiting'; At = 1 })).Agent $false '印のない記録（前の版の hook が書いたもの）は、親のものとして扱う'
+Assert-Equal "$($parentNext.Status)|$($parentNext.At)|$($parentNext.Turn)|$(Format-Asks $parentNext)" 'busy|11|t1|child=10' '親が進んでも、求めた時刻を残す（まだ待っているかは、andon がデーモンに尋ねる）'
+Assert-Equal (Merge-AndonCodexState $childAsk (New-HookEvent 'PreModelRequest' 'child-turn') 11 $null) $null 'サブエージェントのターンの ID を、親のターンとみなさない'
+Assert-Equal (Merge-AndonCodexState $null (New-ChildAsk) 10 $hostInfo).Turn '' '親のターンが分からなければ、サブエージェントのものを親のものとして書かない'
+$second = Merge-AndonCodexState $parentNext (New-ChildAsk 'child2') 12 $null
+Assert-Equal "$($second.At)|$(Format-Asks $second)" '11|child=10,child2=12' '並んで動くサブエージェントの許可要求を、どちらも残す'
+Assert-Equal (Format-Asks (Merge-AndonCodexState $second (New-ChildAsk) 13 $null)) 'child2=12,child=13' '同じサブエージェントの次の要求は、時刻を新しくする'
+Assert-Equal (Merge-AndonCodexState $second (New-ChildAsk 'child2') 11 $null) $null '遅れて届いた、同じサブエージェントの古い要求は書かない'
+Assert-Equal "$((Merge-AndonCodexState $parentNext (New-ChildAsk 'child2') 8 $null).At)" '11' '親が進んだあとに遅れて届いた要求も足し、親の時刻は戻さない'
+$many = $parentBusy
+foreach ($i in 1..10) { $many = Merge-AndonCodexState $many (New-ChildAsk "c$i") (20 + $i) $null }
+Assert-Equal (Format-Asks $many) (@(3..10 | ForEach-Object { "c$_=$(20 + $_)" }) -join ',') '残すのは、新しいものから 8 つまで'
+Assert-Equal (Format-Asks (Merge-AndonCodexState $second (New-HookEvent 'UserPromptSubmit' 't2') 20 $null)) 'child=10,child2=12' '途中で送ったプロンプトでは消さない（サブエージェントは待ったままかもしれない）'
+Assert-Equal (Format-Asks (Merge-AndonCodexState $second (New-HookEvent 'PermissionRequest') 20 $null)) 'child=10,child2=12' '親の許可要求でも消さない'
+foreach ($name in 'Stop', 'Interrupt', 'SessionEnd') {
+    $ended = Merge-AndonCodexState $second (New-HookEvent $name) 20 $null
+    Assert-Equal $ended.AgentAsks $null "親が止まったら消す（$name）"
+    if ($name -ne 'SessionEnd') {
+        Assert-Equal (Merge-AndonCodexState $ended (New-ChildAsk) 19 $null) $null "止まる前の要求が遅れて届いても、書かない（$name）"
+        $after = Merge-AndonCodexState $ended (New-ChildAsk) 21 $null
+        Assert-Equal "$($after.Status)|$($after.Done)|$($after.At)|$(Format-Asks $after)" "idle|$($name -eq 'Stop')|20|child=21" "止まったあとの要求は、親の状態を変えずに足す（$name）"
+    }
+}
+# 記録から、andon のセッションへ
+$s = ConvertTo-CodexSession $second
+Assert-Equal "$($s.Status)|$($s.At)|$($s.LastAt)|$($s.Asks['child'])|$($s.Asks['child2'])" 'busy|11|12|10|12' '記録の、サブエージェントの許可要求を読む'
+$s = ConvertTo-CodexSession ([pscustomobject]@{ SessionId = 's1'; Status = 'waiting'; WaitingFor = 'permission prompt'; At = 1 })
+Assert-Equal "$($s.Status)|$($s.WaitingFor)|$($s.Asks.Count)" 'waiting|permission prompt|0' 'サブエージェントの許可要求のない記録は、親のものだけを読む'
+$s = ConvertTo-CodexSession ([pscustomobject]@{ SessionId = 's1'; Status = 'waiting'; WaitingFor = 'permission prompt'; At = 5; Agent = $true })
+Assert-Equal "$($s.Status)|$($s.WaitingFor)|$($s.At)|$($s.Asks['-'])" 'busy||4|5' '前の版の hook の記録（印だけ）は、尋ねられない要求として読む'
+$s = ConvertTo-CodexSession ([pscustomobject]@{ SessionId = 's1'; Status = 'busy'; At = 5; AgentAsks = [pscustomobject]@{ 'bad id' = 7; '-' = 6 } })
+Assert-Equal "$($s.Asks.Count)|$($s.Asks['-'])" '1|7' '形の違う ID は、デーモンに渡さない'
 $finished = Merge-AndonCodexState $wait (New-HookEvent 'Stop') 12 $null
 Assert-Equal (Merge-AndonCodexState $finished $model 13 $null) $null '推論イベントで完了を取り消さない'
 $st1 = Merge-AndonCodexState -Current $null -Event (New-HookEvent 'SessionStart') -At 10 -HostInfo $hostInfo
@@ -4427,8 +4457,10 @@ Assert-Equal "$($r.Alert)|$(Resolve-CodexHolds $t0.AddSeconds(20))|$(Get-StatusL
 $script:State = @{}
 $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
 $entry = $script:State['codex:t1']
-Assert-Equal (Update-CodexState @((New-AskRecord 2 -Agent)) $t0.AddSeconds(4) -HoldApproval) $true 'サブエージェントの許可要求は、預からずに知らせる'
-$null = Update-CodexState @((New-AskRecord 5)) $t0.AddSeconds(7) -HoldApproval
+Assert-Equal (Update-CodexState @((New-AskRecord 2 -Agent)) $t0.AddSeconds(4) -HoldApproval) $true 'ID の分からないサブエージェントの許可要求は、預からずに知らせる'
+$next = New-AskRecord 5
+$next.Asks['-'] = Get-TestTicks $t0.AddSeconds(2)
+$null = Update-CodexState @($next) $t0.AddSeconds(7) -HoldApproval
 $r = Send-TestDaemonStatus $client $t0.AddSeconds(8)
 Assert-Equal "$($r.Alert)|$(Resolve-CodexHolds $t0.AddSeconds(20))|$(Get-StatusLabel $entry)" 'False|False|許可要求' '親の要求が自動のレビューでも、サブエージェントの許可要求を消さない'
 foreach ($kind in 'vscode', 'terminal') {
@@ -4437,6 +4469,217 @@ foreach ($kind in 'vscode', 'terminal') {
 }
 $script:State = @{}
 Assert-Equal (Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(4)) $true '連携がオフなら、すぐに知らせる'
+# サブエージェントの許可要求。hook は親のセッションの ID で届くが、「許可を待っている」の印は、サブエージェントのスレッドに付く。
+# 連携がオンなら、サブエージェントのスレッドに尋ねてから知らせる（D-261）
+function New-ChildRecord {
+    # 親が $Parent 秒に進み、$Asks（スレッドの ID -> 秒）のサブエージェントが許可を求めた記録
+    param([int]$Parent, [hashtable]$Asks = @{}, [string]$Status = 'busy', [switch]$Done, [string]$Kind = 'daemon', [string]$WaitingFor = '')
+    $record = New-CodexRecord 't1' $Status (Get-TestTicks $t0.AddSeconds($Parent)) -Done:$Done -Kind $Kind -WaitingFor $WaitingFor
+    $list = [ordered]@{}
+    foreach ($id in $Asks.Keys) { $list[$id] = Get-TestTicks $t0.AddSeconds($Asks[$id]) }
+    if ($list.Count) { $record | Add-Member -NotePropertyName AgentAsks -NotePropertyValue ([pscustomobject]$list) }
+    return ConvertTo-CodexSession $record
+}
+function Send-TestThreads {
+    # デーモンに尋ね、スレッドごとに答える（$Answers。スレッドの ID -> 印の配列か、active 以外の種類。error は読めない）。親は、書かなければ動いている
+    param([int]$Sec, [hashtable]$Answers = @{}, $Client = $script:ChildClient)
+    $now = $t0.AddSeconds($Sec)
+    Request-CodexRefresh $Client $now
+    $sum = [pscustomobject]@{ Alert = $false; Changed = $false; Asked = '' }
+    $asked = @()
+    foreach ($frame in (Read-Outbox $Client)) {
+        $req = ConvertFrom-Json $frame.Text
+        $tid = $req.params.threadId
+        $asked += $tid
+        $answer = $Answers[$tid]
+        if ($answer -is [string] -and $answer -eq 'error') { $text = ConvertTo-Json -Compress @{ id = $req.id; error = @{ code = 1; message = 'x' } } }
+        elseif ($answer -is [string]) { $text = New-ThreadResult $req.id $tid $answer }
+        else { $text = New-ThreadResult $req.id $tid 'active' @($answer | Where-Object { $_ }) }
+        $r = Invoke-CodexMessage $Client $text $now
+        if ($r.Alert) { $sum.Alert = $true }
+        if ($r.Changed) { $sum.Changed = $true }
+    }
+    $sum.Asked = @($asked | Sort-Object) -join ','
+    return $sum
+}
+function Start-TestChild {
+    # 実行中の親に、サブエージェントの許可要求（2 秒）が届いたところまで進める（4 秒）
+    param([switch]$NoHold)
+    $script:State = @{}
+    $script:ChildClient = New-CodexClient '1'
+    $script:ChildClient.Phase = 'Ready'
+    $null = Update-CodexState @((New-ChildRecord 1)) $t0
+    $script:Child = $script:State['codex:t1']
+    return Update-CodexState @((New-ChildRecord 1 @{ child = 2 })) $t0.AddSeconds(4) -HoldApproval:(-not $NoHold)
+}
+$waiting = @{ child = @('waitingOnApproval') }
+Assert-Equal "$(Start-TestChild)|$(Get-StatusLabel $Child)|$($Child.Unread)" 'False|実行中|False' 'サブエージェントの許可要求も、確かめるまで知らせない'
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(8)) $false 'サブエージェントの分も、5 秒たつまで待つ'
+$r = Send-TestThreads 8
+Assert-Equal "$($r.Asked)|$($r.Alert)|$($r.Changed)|$(Get-StatusLabel $Child)" 'child,t1|False|False|実行中' 'サブエージェントのスレッドの ID でも尋ね、自動のレビューなら知らせない'
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(30))|$(Update-CodexState @((New-ChildRecord 1 @{ child = 2 })) $t0.AddSeconds(34) -HoldApproval)|$(Resolve-CodexHolds $t0.AddSeconds(60))" 'False|False|False' '確かめた要求は、時間がたっても、記録を読み直しても、知らせない'
+$r = Send-TestThreads 61 $waiting
+Assert-Equal "$($r.Alert)|$($r.Changed)|$(Get-StatusLabel $Child)" 'True|True|許可待ち' 'あとから本当の許可待ちになれば、知らせる'
+
+# 本当に待っているとき
+$null = Start-TestChild
+$r = Send-TestThreads 5 $waiting
+$notice = Get-AlertNotice -Entries @($Child) -Now $t0.AddSeconds(5)
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)|$($Child.Unread)|$($notice.Title)|$($notice.Text)" 'True|許可待ち|True|Codex が待っています|許可待ち: t1' 'サブエージェントが本当に待っていれば、親のセッションの許可待ちとして知らせる'
+Assert-Equal "$((Send-TestThreads 6 $waiting).Alert)|$(Resolve-CodexHolds $t0.AddSeconds(20))|$($Child.Since -eq $t0.AddSeconds(5))" 'False|False|True' '同じ待ちは、1 回だけ知らせる'
+Assert-Equal "$(Update-CodexState @((New-ChildRecord 7 @{ child = 2 })) $t0.AddSeconds(9) -HoldApproval)|$(Get-StatusLabel $Child)" 'False|許可待ち' '待っているあいだに親が進んでも、待ちを消さず、知らせ直さない'
+$r = Send-TestThreads 10
+Assert-Equal "$($r.Alert)|$($r.Changed)|$(Get-StatusLabel $Child)|$($Child.Unread)" 'False|True|実行中|False' '許可したら、親の状態に戻す'
+# 次の要求を、デーモンが hook より先に見つける
+$r = Send-TestThreads 15 $waiting
+Assert-Equal "$($r.Alert)|$(Update-CodexState @((New-ChildRecord 7 @{ child = 14 })) $t0.AddSeconds(16) -HoldApproval)|$((Send-TestThreads 17 $waiting).Alert)|$(Resolve-CodexHolds $t0.AddSeconds(30))" 'True|False|False|False' '次の要求は知らせ、同じ要求の hook があとから届いても、もう一度知らせない'
+
+# 続けて届いても、待つ時間を延ばさない
+$null = Start-TestChild
+$null = Update-CodexState @((New-ChildRecord 1 @{ child = 6 })) $t0.AddSeconds(8) -HoldApproval
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(8))|$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Resolve-CodexHolds $t0.AddSeconds(13))" 'False|True|False' '同じサブエージェントの次の要求が続いても、5 秒を超えて預からない'
+
+# 答えがないとき、切れたとき、読めないとき
+$null = Start-TestChild
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Get-StatusLabel $Child)|$($Child.AlertAt -eq $t0.AddSeconds(9))|$(Resolve-CodexHolds $t0.AddSeconds(10))" 'True|許可要求|True|False' '答えがなければ、hook のとおりに 1 回だけ知らせる'
+Assert-Equal "$((Send-TestThreads 11 $waiting).Alert)|$(Get-StatusLabel $Child)|$($Child.Since -eq $t0.AddSeconds(9))" 'False|許可待ち|True' '知らせたあとで確かめられても、2 回知らせない'
+$null = Start-TestChild
+$null = Resolve-CodexHolds $t0.AddSeconds(9)
+Assert-Equal "$((Send-TestThreads 11).Changed)|$(Get-StatusLabel $Child)" 'True|実行中' '知らせたあとで待っていないと分かったら、消す'
+$null = Start-TestChild
+Disconnect-CodexDaemon
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(5))|$(Get-StatusLabel $Child)|$(Resolve-CodexHolds $t0.AddSeconds(6))" 'True|許可要求|False' '確かめる前に切れたら、すぐに 1 回だけ知らせる'
+$null = Start-TestChild
+$null = Send-TestThreads 5
+Disconnect-CodexDaemon
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(20))|$(Get-StatusLabel $Child)" 'False|実行中' '待っていないと分かったあとで切れても、知らせない'
+foreach ($type in 'error', 'systemError') {
+    $null = Start-TestChild
+    Assert-Equal "$((Send-TestThreads 5 @{ child = $type }).Alert)|$(Get-StatusLabel $Child)|$(Resolve-CodexHolds $t0.AddSeconds(20))" 'True|許可要求|False' "サブエージェントの状態を読めなければ、hook のとおりに 1 回だけ知らせる（$type）"
+}
+$null = Start-TestChild
+Assert-Equal "$((Send-TestThreads 5 @{ child = @('somethingNew') }).Alert)|$(Resolve-CodexHolds $t0.AddSeconds(9))" 'False|True' '知らない印は、待っていないことにしない'
+foreach ($type in 'idle', 'notLoaded') {
+    $null = Start-TestChild
+    Assert-Equal "$((Send-TestThreads 5 @{ child = $type }).Alert)|$(Resolve-CodexHolds $t0.AddSeconds(20))|$((Send-TestThreads 21 $waiting).Alert)" 'False|False|True' "止まっていれば知らせず、あとから待ちになれば知らせる（$type）"
+}
+# 確かめたあとで切れて、つなぎ直す。確認済みも保つ
+foreach ($moved in $false, $true) {
+    $null = Start-TestChild
+    $null = Send-TestThreads 5 $waiting
+    if ($moved) { $null = Update-CodexState @((New-ChildRecord 7 @{ child = 2 })) $t0.AddSeconds(8) -HoldApproval }
+    Set-EntrySeen -Entry $Child
+    $mark = Get-StatusLabel $Child
+    Disconnect-CodexDaemon
+    $off = "$(Get-StatusLabel $Child)|$(Resolve-CodexHolds $t0.AddSeconds(9))"
+    $next = New-CodexClient '1'
+    $next.Phase = 'Ready'
+    $again = Send-TestThreads 40 $waiting $next
+    $expected = if ($moved) { '実行中' } else { '許可要求（確認済み）' }
+    Assert-Equal "$mark|$off|$($again.Alert)|$(Get-StatusLabel $Child)" "許可待ち（確認済み）|$expected|False|False|許可待ち（確認済み）" "確かめたあとで切れたら hook のとおりに戻し、つなぎ直しても知らせ直さない（親が進んだ: $moved）"
+}
+# つなげないあいだに知らせたあとで、つながった
+Assert-Equal "$(Start-TestChild -NoHold)|$(Get-StatusLabel $Child)|$((Send-TestThreads 6 $waiting).Alert)|$(Get-StatusLabel $Child)" 'True|許可要求|False|許可待ち' 'つなげないあいだに知らせた要求は、つながっても知らせ直さない'
+
+# 2 つのサブエージェント
+$null = Start-TestChild
+$null = Send-TestThreads 5 $waiting
+$both = @{ child = @('waitingOnApproval'); child2 = @('waitingOnApproval') }
+$held = Update-CodexState @((New-ChildRecord 1 @{ child = 2; child2 = 6 })) $t0.AddSeconds(8) -HoldApproval
+$r = Send-TestThreads 9 $both
+Assert-Equal "$held|$($r.Asked)|$($r.Alert)|$($Child.Since -eq $t0.AddSeconds(9))|$((Send-TestThreads 10 $both).Alert)" 'False|child,child2,t1|True|True|False' '1 つが待っているあいだに、もう 1 つが待っても知らせる'
+$r = Send-TestThreads 11 @{ child2 = @('waitingOnApproval') }
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)|$((Send-TestThreads 12).Changed)|$(Get-StatusLabel $Child)" 'False|許可待ち|True|実行中' '片方を許可しても、もう片方が待っていれば残す'
+
+# 親が終わっているとき。親を実行中にせず、つないだままにもしない
+$null = Start-TestChild
+Assert-True (Update-CodexState @((New-ChildRecord 6 -Status 'idle' -Done)) $t0.AddSeconds(8) -HoldApproval) '確かめる前に親が終わったら、完了を知らせる'
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(20))|$(Get-StatusLabel $Child)|$(@(Get-CodexDaemonEntries).Count)" 'False|完了|0' '終わったあとに、前の許可要求を知らせない'
+$null = Start-TestChild
+$null = Send-TestThreads 5 $waiting
+$ended = Update-CodexState @((New-ChildRecord 6 -Status 'idle' -Done)) $t0.AddSeconds(8) -HoldApproval
+Assert-Equal "$ended|$(Get-StatusLabel $Child)|$($Child.AlertAt -eq $t0.AddSeconds(8))|$($Child.Unread)" 'True|完了|True|True' 'サブエージェントの待ちを出しているあいだに親が終わったら、完了を知らせる'
+$null = Update-CodexState @((New-ChildRecord 6 @{ child = 21 } -Status 'idle' -Done)) $t0.AddSeconds(23) -HoldApproval
+Assert-Equal "$(Get-StatusLabel $Child)|$($Child.Unread)|$(@(Get-CodexDaemonEntries).Count)" '完了|True|1' '親が終わったあとの許可要求を確かめるあいだ、完了のままにする'
+$r = Send-TestThreads 24 $waiting
+Assert-Equal "$($r.Asked)|$($r.Alert)|$(Get-StatusLabel $Child)" 'child|True|許可待ち' '親には尋ねず、サブエージェントの待ちを知らせる'
+$null = Send-TestThreads 26
+Assert-Equal "$(Get-StatusLabel $Child)|$($Child.Unread)|$($Child.Since -eq $t0.AddSeconds(8))|$(@(Get-CodexDaemonEntries).Count)" '完了|True|True|1' '許可したら、未確認の完了に戻し、サブエージェントが動いているあいだは追う'
+$null = Send-TestThreads 28 @{ child = 'idle' }
+Assert-Equal (@(Get-CodexDaemonEntries).Count) 0 'サブエージェントも止まったら、もうつながない'
+$null = Update-CodexState @((New-ChildRecord 6 @{ child = 31 } -Status 'idle' -Done)) $t0.AddSeconds(33) -HoldApproval
+$null = Send-TestThreads 34 $waiting
+Set-EntrySeen -Entry $Child
+$null = Send-TestThreads 36
+Assert-Equal (Get-StatusLabel $Child) '待機' '待ちを開いて確かめたら、その下の完了も確認したことにする'
+$null = Update-CodexState @((New-ChildRecord 6 @{ child = 41 } -Status 'idle' -Done)) $t0.AddSeconds(43) -HoldApproval
+Disconnect-CodexDaemon
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(44)) $true '親が終わっていても、切れたら、確かめる前の許可要求を知らせる'
+
+# 親の待ちとエラーを見落とさない（D-244）
+$null = Start-TestChild
+$null = Send-TestThreads 5 $waiting
+$r = Send-TestThreads 6 @{ child = @('waitingOnApproval'); t1 = @('waitingOnUserInput') }
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)|$((Send-TestThreads 7 $waiting).Alert)|$(Get-StatusLabel $Child)" 'True|質問待ち|False|許可待ち' 'サブエージェントが待っているあいだも、親の質問待ちを知らせ、答えたらサブエージェントの待ちに戻す'
+$r = Send-TestThreads 8 @{ child = @('waitingOnApproval'); t1 = 'systemError' }
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)" 'True|エラー' 'サブエージェントが待っているあいだも、親のエラーを知らせる'
+$null = Start-TestChild
+$null = Update-CodexState @((New-ChildRecord 5 @{ child = 2 } -Status 'waiting' -WaitingFor 'permission prompt')) $t0.AddSeconds(6) -HoldApproval
+$null = Send-TestThreads 7 @{ t1 = 'error' }
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(8))|$(Get-StatusLabel $Child)" 'True|許可要求' 'サブエージェントが待っていなくても、親の許可要求を、確かめたことにしない'
+$null = Start-TestChild
+$null = Update-CodexState @((New-ChildRecord 5 @{ child = 2 } -Status 'waiting' -WaitingFor 'permission prompt')) $t0.AddSeconds(6) -HoldApproval
+$null = Send-TestThreads 7 @{ child = @('somethingNew') }
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Get-StatusLabel $Child)|$(Resolve-CodexHolds $t0.AddSeconds(12))" 'True|許可要求|False' '親が待っていなくても、サブエージェントの許可要求を、確かめたことにしない'
+
+$null = Start-TestChild
+$null = Send-TestThreads 5 @{ t1 = @('waitingOnUserInput') }
+$r = Send-TestThreads 6 @{ child = @('waitingOnApproval'); t1 = @('waitingOnUserInput') }
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)|$((Get-AlertNotice -Entries @($Child) -Now $t0.AddSeconds(6)).Text)" 'True|許可待ち|許可待ち: t1' '親が質問で待っているあいだに、サブエージェントが許可を求めたら、知らせる'
+$null = Send-TestThreads 7 @{ t1 = @('waitingOnUserInput') }
+Assert-Equal "$(Get-StatusLabel $Child)|$($Child.Since -eq $t0.AddSeconds(5))" '質問待ち|True' 'サブエージェントの許可が済んだら、親の質問待ちに戻す'
+
+# 求める前に送った照会の答えは使わない。状態が変わった知らせが来たら、尋ね直す
+$null = Start-TestChild
+$null = Send-TestThreads 5
+Request-CodexRefresh $ChildClient $t0.AddSeconds(6)
+$old = @(foreach ($frame in (Read-Outbox $ChildClient)) { ConvertFrom-Json $frame.Text }) | Where-Object { $_.params.threadId -eq 'child' }
+$null = Update-CodexState @((New-ChildRecord 1 @{ child = 7 })) $t0.AddSeconds(8) -HoldApproval
+$null = Invoke-CodexMessage $ChildClient (New-ThreadResult $old.id 'child' 'active') $t0.AddSeconds(9)
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(13)) $true '求める前の照会の答えでは、待っていないことにしない'
+$null = Start-TestChild
+$null = Send-TestThreads 5
+Request-CodexRefresh $ChildClient $t0.AddSeconds(6) -NewOnly
+$quiet = (Read-Outbox $ChildClient).Count
+$null = Invoke-CodexMessage $ChildClient '{"method":"thread/status/changed","params":{"threadId":"child"}}' $t0.AddSeconds(7)
+Request-CodexRefresh $ChildClient $t0.AddSeconds(7) -NewOnly
+Assert-Equal "$quiet|$((ConvertFrom-Json (Read-Outbox $ChildClient)[0].Text).params.threadId)" '0|child' 'サブエージェントの状態が変わったら、そのスレッドだけを尋ね直す'
+
+# andon を起動し直したとき（記録だけがある）
+$script:State = @{}
+$held = Update-CodexState @((New-ChildRecord 1 @{ child = 2 })) $t0.AddSeconds(50) -HoldApproval
+$Child = $script:State['codex:t1']
+Assert-Equal "$held|$(Get-StatusLabel $Child)|$(Resolve-CodexHolds $t0.AddSeconds(55))|$(Get-StatusLabel $Child)" 'False|実行中|True|許可要求' '初めて見た許可要求も、確かめるまで知らせない'
+$script:State = @{}
+$null = Update-CodexState @((New-ChildRecord 5 @{ child = 2 })) $t0.AddSeconds(50) -HoldApproval
+$Child = $script:State['codex:t1']
+$script:ChildClient = New-CodexClient '1'
+$ChildClient.Phase = 'Ready'
+Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(60))|$((Send-TestThreads 61 $waiting).Alert)" 'False|True' '求めたあとに親が進んでいれば、デーモンが待ちと答えたときだけ知らせる'
+
+# 連携がオフか、共有デーモンでないとき。hook だけで決める
+foreach ($kind in 'daemon', 'vscode', 'terminal') {
+    $script:State = @{}
+    $hold = $kind -ne 'daemon'
+    $null = Update-CodexState @((New-ChildRecord 1 -Kind $kind)) $t0 -HoldApproval:$hold
+    $Child = $script:State['codex:t1']
+    $first = Update-CodexState @((New-ChildRecord 1 @{ child = 2 } -Kind $kind)) $t0.AddSeconds(4) -HoldApproval:$hold
+    Assert-Equal "$first|$(Get-StatusLabel $Child)|$(Update-CodexState @((New-ChildRecord 1 @{ child = 2 } -Kind $kind)) $t0.AddSeconds(5) -HoldApproval:$hold)" 'True|許可要求|False' "${kind}: 確かめられなければ、すぐに 1 回だけ知らせる"
+    $second = Update-CodexState @((New-ChildRecord 1 @{ child = 6 } -Kind $kind)) $t0.AddSeconds(8) -HoldApproval:$hold
+    Assert-Equal "$second|$($Child.Since -eq $t0.AddSeconds(8))" 'True|True' "${kind}: 次の要求も知らせる"
+    $null = Update-CodexState @((New-ChildRecord 9 @{ child = 6 } -Kind $kind)) $t0.AddSeconds(10) -HoldApproval:$hold
+    Assert-Equal "$(Get-StatusLabel $Child)|$($Child.Unread)" '実行中|False' "${kind}: 親が進んだら消す"
+}
 # 確かめられる見込みがあるときだけ、預かる
 $script:NextDaemonTry = [datetime]::MinValue
 $script:UseDaemon = $false
@@ -4465,6 +4708,24 @@ try {
         [IO.File]::WriteAllText((Join-Path $holdDir 't1.json'), (ConvertTo-Json $record), (New-Object Text.UTF8Encoding($false)))
         $r = Update-Codex -Now $wall
         Assert-Equal "$($r.Alert)|$(Get-StatusLabel $script:State['codex:t1'])" $(if ($on) { 'False|実行中' } else { 'True|許可要求' }) "Update-Codex は、連携の設定に合わせて預かる（$on）"
+        # サブエージェントの分は、本物の hook が書いた記録を通して確かめる
+        $record.At = Get-TestTicks $wall.AddHours(-25)
+        $kept = foreach ($hours in 1, 25) {
+            $record | Add-Member -Force -NotePropertyName AgentAsks -NotePropertyValue ([pscustomobject]@{ child = (Get-TestTicks $wall.AddHours(-$hours)) })
+            [IO.File]::WriteAllText((Join-Path $holdDir 'old.json'), (ConvertTo-Json $record), (New-Object Text.UTF8Encoding($false)))
+            @((Read-CodexSessions -Dir $holdDir -Now $wall) | Where-Object { $_.At -eq $record.At }).Count
+        }
+        Assert-Equal ($kept -join ',') '1,0' '親が 24 時間進んでいなくても、サブエージェントが許可を求めていれば、記録を残す'
+        Remove-Item -LiteralPath (Join-Path $holdDir 't1.json')
+        $script:CodexSignature = $null
+        $script:NextDaemonTry = [datetime]::MinValue
+        $script:State = @{}
+        $hookProcesses = { @([pscustomobject]@{ ProcessId = $PID; ParentProcessId = 0; CreationDate = (Get-Process -Id $PID).StartTime; Name = 'codex.exe'; CommandLine = 'codex app-server --managed-daemon' }) }
+        Invoke-AndonCodexHook (New-HookPayload 'UserPromptSubmit' 't1') $holdDir (Get-TestTicks $wall.AddSeconds(-3)) $hookProcesses
+        Invoke-AndonCodexHook (New-HookPayload 'PermissionRequest' 't1' 'child-turn' @{ agent_id = '0199-child'; agent_type = 'worker' }) $holdDir (Get-TestTicks $wall.AddSeconds(-1)) $hookProcesses
+        $r = Update-Codex -Now $wall
+        $e = $script:State['codex:t1']
+        Assert-Equal "$($e.HostKind)|$($r.Alert)|$(Get-StatusLabel $e)|$($e.Asks['0199-child'].At -eq (Get-TestTicks $wall.AddSeconds(-1)))" $(if ($on) { 'daemon|False|実行中|True' } else { 'daemon|True|許可要求|True' }) "hook が書いたサブエージェントの許可要求を、記録から読んで扱う（$on）"
     }
 }
 finally {
