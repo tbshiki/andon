@@ -182,7 +182,9 @@ function New-StateEntry {
         # エラーのあとも進んだので systemError を使わないターン（Invoke-CodexMessage。D-242）
         CodexTurn = ''; ErrorAskedAt = [long]0; ErrorSkipTurn = ''
         CodexAt = $null   # Codex のセッションの、最後に当てたイベントの時刻（Update-CodexState）
-        AgentAsk = $false # Codex のセッションの、最後に当てたイベントが、サブエージェントの許可要求か（Invoke-CodexMessage）
+        CodexMovedAt = [long]0   # Codex のセッションの親が、最後に進んだか終わった時刻（許可要求を除いた、最後のイベントの時刻）
+        # Codex のサブエージェントの許可要求（スレッドの ID -> New-CodexAsk）と、それを待っているときに親の状態に重ねる表示（Update-CodexAskWait。D-261）
+        Asks = @{}; AskWait = $null
         # Codex のセッションの、Codex のプロセス（PID と起動時刻（UTC の Ticks））と、その種類（terminal、daemon、vscode）
         HostPid = 0; HostStart = [long]0; HostKind = ''
         # Orca のリモート（ペアリング先）のセッションの、エージェントの種類（claude か codex）と、ペアリング先（EnvId、EnvName）と
@@ -2435,12 +2437,13 @@ function Send-CodexFrame {
 }
 
 function Send-CodexRequest {
-    <# 要求を送る（Outbox に積む）。答えが来るまで Pending に覚える（10 秒答えがなければ切る。Test-CodexStalled） #>
-    param($Client, [string]$Method, [hashtable]$Params, [datetime]$Now, [string]$ThreadId = '')
+    <# 要求を送る（Outbox に積む）。答えが来るまで Pending に覚える（10 秒答えがなければ切る。Test-CodexStalled）。
+       $ThreadId は尋ねるスレッド、$EntryKey は、その答えを当てるセッション（サブエージェントのスレッドなら、親のセッション） #>
+    param($Client, [string]$Method, [hashtable]$Params, [datetime]$Now, [string]$ThreadId = '', [string]$EntryKey = '')
     $id = $Client.NextId
     $Client.NextId++
     $json = ConvertTo-Json -InputObject @{ id = $id; method = $Method; params = $Params } -Compress -Depth 6
-    $Client.Pending[[string]$id] = [pscustomobject]@{ Method = $Method; ThreadId = $ThreadId; SentAt = $Now }
+    $Client.Pending[[string]$id] = [pscustomobject]@{ Method = $Method; ThreadId = $ThreadId; EntryKey = $EntryKey; SentAt = $Now }
     Send-CodexFrame -Client $Client -Payload ([Text.Encoding]::UTF8.GetBytes($json))
 }
 
@@ -2500,10 +2503,29 @@ function Add-CodexBytes {
 }
 
 
+function Get-CodexParentStatus {
+    <# セッションの親の状態。サブエージェントの待ちを重ねて出しているときは、その下の状態 #>
+    param($Entry)
+    if ($Entry.AskWait -and $Entry.AskWait.Under) { return $Entry.AskWait.Under.Status }
+    return $Entry.Status
+}
+
+function Test-CodexAsksOpen {
+    <# デーモンに尋ね続けるサブエージェントの許可要求があるか。待っていないと分かり、そのスレッドも止まっていれば、もう尋ねない
+       （親が終わっているのに、つないだままにしないため） #>
+    param($Entry)
+    foreach ($id in $Entry.Asks.Keys) {
+        if ((Test-AndonCodexThreadId $id) -and ($Entry.Asks[$id].Answer -ne 'clear' -or $Entry.Asks[$id].Live)) { return $true }
+    }
+    return $false
+}
+
 function Get-CodexDaemonEntries {
-    # hook で観測済みの共有デーモンの実行中・待ちだけを補う。完了は hook に任せる。エラーで止まったものは、次の hook まで尋ねない。
+    # hook で観測済みの共有デーモンの実行中・待ちと、答えを追っているサブエージェントの許可要求があるものだけを補う。完了は hook に任せる。
+    # エラーで止まったものは、次の hook まで尋ねない。
     foreach ($entry in $script:State.Values) {
-        if ($entry.Kind -eq 'codex' -and $entry.HostKind -eq 'daemon' -and $entry.Status -in @('busy','waiting')) { $entry }
+        if ($entry.Kind -ne 'codex' -or $entry.HostKind -ne 'daemon') { continue }
+        if ((Get-CodexParentStatus $entry) -in @('busy','waiting') -or (Test-CodexAsksOpen $entry)) { $entry }
     }
 }
 
@@ -2511,12 +2533,125 @@ function Request-CodexRefresh {
     param($Client, [datetime]$Now, [switch]$NewOnly)
     if ($Client.Phase -ne 'Ready') { return }
     foreach ($entry in Get-CodexDaemonEntries) {
-        $tid = $entry.Key.Substring($script:CodexKeyPrefix.Length)
-        if ($NewOnly -and $Client.Seen[$tid] -eq $entry.CodexAt) { continue }
-        if ($Client.Pending.Values.ThreadId -contains $tid) { continue }
-        $Client.Seen[$tid] = $entry.CodexAt
-        Send-CodexRequest $Client 'thread/read' @{ threadId = $tid; includeTurns = $false } $Now $tid
+        $threads = [ordered]@{}   # 尋ねるスレッドの ID -> そのスレッドの、最後のイベントの時刻
+        if ((Get-CodexParentStatus $entry) -in @('busy','waiting')) { $threads[$entry.Key.Substring($script:CodexKeyPrefix.Length)] = $entry.CodexAt }
+        # サブエージェントのスレッドには、そのスレッドの ID で尋ねる。「許可を待っている」の印は、許可を求めたスレッドに付く（D-261）
+        foreach ($id in $entry.Asks.Keys) {
+            if ((Test-AndonCodexThreadId $id) -and -not $threads.Contains($id)) { $threads[$id] = $entry.Asks[$id].At }
+        }
+        foreach ($tid in $threads.Keys) {
+            if ($NewOnly -and $Client.Seen[$tid] -eq $threads[$tid]) { continue }
+            if ($Client.Pending.Values.ThreadId -contains $tid) { continue }
+            $Client.Seen[$tid] = $threads[$tid]
+            Send-CodexRequest $Client 'thread/read' @{ threadId = $tid; includeTurns = $false } $Now $tid $entry.Key
+        }
     }
+}
+
+function New-CodexAsk {
+    <# サブエージェントの許可要求 1 つ。At は求めた時刻（hook の記録）、Until は、デーモンの答えがないときに hook のとおりに出す時刻。
+       Answer は、デーモンの答え（waiting: 利用者を待っている、clear: 待っていない、空: 分からない）。Live は、スレッドが動いているか。
+       Shown は、待ちとして出しているか、Told は、この要求を知らせたか #>
+    return @{ At = [long]0; Until = [datetime]::MinValue; Answer = ''; Live = $true; Shown = $false; Told = $false }
+}
+
+function Update-CodexAsks {
+    <# hook の記録にあるサブエージェントの許可要求（$Session.Asks）を取り込む。要求かどうかは、1 件ごとの時刻で見分ける（記録の At は親のもの）。
+       $Hold なら、デーモンの答えを $script:CodexHoldSec 秒まで待つ。先にデーモンが待ちと答えていれば、同じ要求とみなす #>
+    param($Entry, $Session, [datetime]$Now, [bool]$Hold)
+    foreach ($id in @($Entry.Asks.Keys)) { if (-not $Session.Asks.Contains($id)) { $Entry.Asks.Remove($id) } }
+    foreach ($id in $Session.Asks.Keys) {
+        if (-not $Entry.Asks[$id]) { $Entry.Asks[$id] = New-CodexAsk }
+        $ask = $Entry.Asks[$id]
+        if ($ask.At -eq $Session.Asks[$id]) { continue }
+        # 続けて届いても、待つ時間を延ばさない
+        $held = $ask.At -and -not $ask.Answer -and -not $ask.Told
+        $ask.At = $Session.Asks[$id]
+        $ask.Live = $true
+        if ($ask.Answer -eq 'waiting') { continue }
+        if (-not $held) { $ask.Until = if ($Hold -and (Test-AndonCodexThreadId $id)) { $Now.AddSeconds($script:CodexHoldSec) } else { $Now } }
+        $ask.Answer = ''
+        $ask.Told = $false
+    }
+}
+
+function Hide-CodexAskWait {
+    <# 重ねているサブエージェントの待ちを外し、親の状態に戻す。親の状態を読み書きする前に呼ぶ（終わったら Show-CodexAskWait で重ね直す） #>
+    param($Entry)
+    $wait = $Entry.AskWait
+    if (-not $wait -or -not $wait.Under) { return }
+    # 重ねているあいだにウィンドウを見たら、その下の完了なども確認したことにする
+    if ($wait.Unread -and -not $Entry.Unread) { $wait.Under.Unread = $false }
+    $wait.Unread = $Entry.Unread
+    foreach ($name in $wait.Under.Keys) { $Entry.$name = $wait.Under[$name] }
+    $wait.Under = $null
+}
+
+function Show-CodexAskWait {
+    <# 待っているサブエージェントがあれば、親の状態に重ねて出す。親も待っていれば（エラーも）、あとから始まったほうを出す #>
+    param($Entry)
+    $wait = $Entry.AskWait
+    $shown = @($Entry.Asks.Values | Where-Object { $_.Shown })
+    if (-not $wait -or $wait.Under -or -not $shown.Count) { return }
+    if ((Test-EntryAsking $Entry) -and $Entry.Since -ge $wait.Since) { return }
+    $wait.Under = @{}
+    foreach ($name in 'Status','WaitingFor','Since','AlertAt','Unread') { $wait.Under[$name] = $Entry.$name }
+    $Entry.Status = 'waiting'
+    $Entry.WaitingFor = if (@($shown | Where-Object { $_.Answer -eq 'waiting' }).Count) { 'approval' } else { 'permission prompt' }
+    $Entry.Since = $wait.Since
+    $Entry.AlertAt = $wait.AlertAt
+    $Entry.Unread = $wait.Unread
+}
+
+function Update-CodexAskWait {
+    <# サブエージェントの許可要求ごとに、待ちとして出すかを決め直して、重ねる。新しく知らせるものがあれば $true。
+       デーモンの答えがあれば、それに従う。なければ hook のとおりに、許可を求めてから親が進んでいなければ、待ちとみなす #>
+    param($Entry, [datetime]$Now)
+    Hide-CodexAskWait $Entry
+    $alert = $false
+    foreach ($ask in $Entry.Asks.Values) {
+        $due = $ask.Answer -eq 'waiting' -or $Now -ge $ask.Until
+        if ($ask.Answer -eq 'clear' -or (-not $ask.Answer -and $ask.At -le $Entry.CodexMovedAt)) { $ask.Shown = $false }
+        elseif ($due) { $ask.Shown = $true }
+        if ($ask.Shown -and $due -and -not $ask.Told) {
+            $ask.Told = $true
+            $alert = $true
+        }
+    }
+    # 要求ごとに、経過と通知をやり直す。知らせた待ちをもう一度出すとき（つなぎ直したときなど）は、時刻と既読を保つ
+    if ($alert) { $Entry.AskWait = @{ Since = $Now; AlertAt = $Now; Unread = $true; Under = $null } }
+    Show-CodexAskWait $Entry
+    return $alert
+}
+
+function Set-CodexAskAnswer {
+    <# サブエージェントのスレッドの状態の答え（$Message）を当てる。戻り値は Invoke-CodexMessage と同じ #>
+    param($Entry, $Ask, [string]$ThreadId, $Message, [datetime]$Now)
+    $thread = $Message.result.thread
+    $type = if (-not $Message.error -and $thread.id -ceq $ThreadId) { [string]$thread.status.type } else { '' }
+    $flags = $thread.status.activeFlags
+    if ($type -ceq 'active' -and $flags -contains 'waitingOnApproval') {
+        $Ask.Answer = 'waiting'
+        $Ask.Live = $true
+    }
+    elseif ($type -ceq 'idle' -or $type -ceq 'notLoaded' -or ($type -ceq 'active' -and $null -ne $flags -and -not $flags.Count)) {
+        # あとから本当に待つことがあるので、記録は残し、状態が変わったら尋ね直す
+        $Ask.Answer = 'clear'
+        $Ask.Live = $type -ceq 'active'
+        $Ask.Told = $false
+    }
+    elseif ($type -cne 'active') { Reset-CodexAskAnswer $Ask }   # 読めない。systemError は、続いているターンでも返るので、当てにしない
+    $before = '{0}|{1}|{2}' -f $Entry.Status, $Entry.WaitingFor, $Entry.Since
+    $alert = Update-CodexAskWait $Entry $Now
+    return [pscustomobject]@{ Changed = $before -cne ('{0}|{1}|{2}' -f $Entry.Status, $Entry.WaitingFor, $Entry.Since); Alert = $alert }
+}
+
+function Reset-CodexAskAnswer {
+    <# 切れたか、読めなくなった。hook のとおりに扱う。待っていないと分かった要求は、そのまま #>
+    param($Ask)
+    if ($Ask.Answer -eq 'clear') { return }
+    $Ask.Answer = ''
+    $Ask.Until = [datetime]::MinValue
 }
 
 function Restore-CodexHookStatus {
@@ -2555,8 +2690,10 @@ function Resolve-CodexHolds {
     param([datetime]$Now)
     $alert = $false
     foreach ($entry in $script:State.Values) {
+        if ($entry.Asks.Count -and (Update-CodexAskWait $entry $Now)) { $alert = $true }
         $hold = $entry.ApprovalHold
         if (-not $hold -or $hold.Answered -or $Now -lt $hold.Until) { continue }
+        Hide-CodexAskWait $entry
         $entry.ApprovalHold = $null
         $entry.HookSnapshot = $null
         $entry.DaemonWait = $null
@@ -2566,6 +2703,7 @@ function Resolve-CodexHolds {
         $entry.AlertAt = $Now
         $entry.Unread = $true
         $alert = $true
+        Show-CodexAskWait $entry
     }
     return $alert
 }
@@ -2594,8 +2732,24 @@ function Invoke-CodexMessage {
         return $r
     }
     $tid = $req.ThreadId
-    $entry = $script:State[$script:CodexKeyPrefix + $tid]
-    if (-not $entry -or $entry.HostKind -ne 'daemon' -or $entry.CodexAt -ne $Client.Seen[$tid]) { return $r }
+    $entry = $script:State[$req.EntryKey]
+    if (-not $entry -or $entry.HostKind -ne 'daemon') { return $r }
+    if ($entry.Key -cne $script:CodexKeyPrefix + $tid) {
+        $ask = $entry.Asks[$tid]
+        if (-not $ask -or $ask.At -ne $Client.Seen[$tid]) { return $r }
+        return Set-CodexAskAnswer $entry $ask $tid $m $Now
+    }
+    if ($entry.CodexAt -ne $Client.Seen[$tid]) { return $r }
+    Hide-CodexAskWait $entry
+    try { return Set-CodexThreadAnswer $entry $req $m $Now }
+    finally { Show-CodexAskWait $entry }
+}
+
+function Set-CodexThreadAnswer {
+    <# セッションの親のスレッドの状態の答え（$M）を当てる。$Req は、送った照会（Pending のもの）。戻り値は Invoke-CodexMessage と同じ #>
+    param($Entry, $Req, $M, [datetime]$Now)
+    $r = [pscustomobject]@{ Changed = $false; Alert = $false }
+    $tid = $req.ThreadId
     $thread = $m.result.thread
     $failed = -not $m.error -and $thread.id -ceq $tid -and $thread.status.type -ceq 'systemError'
     if ($failed -and $entry.ErrorSkipTurn -and $entry.ErrorSkipTurn -ceq $entry.CodexTurn) { $failed = $false }
@@ -2648,7 +2802,7 @@ function Invoke-CodexMessage {
         else {
             # あとから本当に待つことがあるので（ほかの hook が終わるのを待っているなど）、預かった記録は残す
             $entry.ApprovalHold.Answered = $true
-            if (-not $reason -and -not $entry.AgentAsk) {
+            if (-not $reason) {
                 $r.Changed = $entry.Status -ne 'busy'
                 [void](Set-EntryStatus -Entry $entry -Status 'busy' -Now $Now)
                 $entry.WaitingFor = ''
@@ -2656,13 +2810,6 @@ function Invoke-CodexMessage {
                 return $r
             }
         }
-    }
-    # サブエージェントの許可要求は、親のセッションの ID で届くが、デーモンの印はサブエージェントのスレッドに付く。親が待っていなくても
-    # 解けたとは分からないので、hook の状態に戻すだけにする
-    if (-not $reason -and $entry.AgentAsk) {
-        $r.Changed = $null -ne $entry.HookSnapshot
-        Restore-CodexHookStatus $entry
-        return $r
     }
     $status = if ($reason) { 'waiting' } else { 'busy' }
     if ($entry.Status -eq $status -and $entry.WaitingFor -eq $reason) { return $r }
@@ -2822,7 +2969,16 @@ function Stop-CodexConnection {
 function Disconnect-CodexDaemon {
     Stop-CodexConnection $script:DaemonConnection
     $script:DaemonConnection = $null
-    foreach ($entry in Get-CodexDaemonEntries) { Restore-CodexHookStatus $entry }
+    foreach ($entry in @(Get-CodexDaemonEntries)) {
+        Hide-CodexAskWait $entry
+        Restore-CodexHookStatus $entry
+        # 待ちと確かめたものは、hook から見ても待ちなら「許可要求」に戻す。答えのないものは、Resolve-CodexHolds が知らせる
+        foreach ($ask in $entry.Asks.Values) {
+            Reset-CodexAskAnswer $ask
+            if ($ask.At -le $entry.CodexMovedAt) { $ask.Shown = $false }
+        }
+        Show-CodexAskWait $entry
+    }
 }
 
 function Update-CodexDaemon {
@@ -2867,13 +3023,33 @@ function ConvertTo-CodexSession {
     $id = [string](Get-JsonValue $State 'SessionId')
     $status = [string](Get-JsonValue $State 'Status')
     if (-not $id -or @('busy', 'waiting', 'idle') -notcontains $status) { return $null }
+    $at = [long](Get-JsonValue $State 'At')
+    $waitingFor = [string](Get-JsonValue $State 'WaitingFor')
+    # サブエージェントの許可要求（スレッドの ID -> 求めた時刻）。ID の形が違うものは、デーモンに尋ねられない要求（-）にする
+    $asks = @{}
+    $lastAt = $at
+    $list = Get-JsonValue $State 'AgentAsks'
+    if ($list) {
+        foreach ($p in $list.PSObject.Properties) {
+            $name = if (Test-AndonCodexThreadId $p.Name) { $p.Name } else { '-' }
+            if ([long]$p.Value -gt [long]$asks[$name]) { $asks[$name] = [long]$p.Value }
+            if ([long]$p.Value -gt $lastAt) { $lastAt = [long]$p.Value }
+        }
+    }
+    # 0.4.2 までの hook の記録。サブエージェントの許可要求を、親の状態に印（Agent）を付けて書いていた
+    if ($status -eq 'waiting' -and [bool](Get-JsonValue $State 'Agent')) {
+        $asks['-'] = $at
+        $at--
+        $status = 'busy'
+        $waitingFor = ''
+    }
     return [pscustomobject]@{
-        Key = $script:CodexKeyPrefix + $id; Status = $status; WaitingFor = [string](Get-JsonValue $State 'WaitingFor')
+        Key = $script:CodexKeyPrefix + $id; Status = $status; WaitingFor = $waitingFor
         Done = [bool](Get-JsonValue $State 'Done'); Interrupted = [bool](Get-JsonValue $State 'Interrupted')
-        Cwd = [string](Get-JsonValue $State 'Cwd'); At = [long](Get-JsonValue $State 'At')
+        Cwd = [string](Get-JsonValue $State 'Cwd'); At = $at; LastAt = $lastAt; Asks = $asks
         Turn = [string](Get-JsonValue $State 'Turn')
         HostPid = [int](Get-JsonValue $State 'HostPid'); HostStart = [long](Get-JsonValue $State 'HostStart')
-        HostKind = [string](Get-JsonValue $State 'HostKind'); Agent = [bool](Get-JsonValue $State 'Agent')
+        HostKind = [string](Get-JsonValue $State 'HostKind')
     }
 }
 
@@ -2939,7 +3115,7 @@ function Read-CodexSessions {
                     # 共有プロセスは個々のセッションが終了しても残るため、期限を延長しない。
                     if ($s) {
                         $dedicated = $s.HostKind -eq 'terminal' -and $s.HostPid -gt 0 -and $s.HostStart -gt 0 -and $IsAlive
-                        $dead = $s.At -lt $limit -and -not $dedicated
+                        $dead = $s.LastAt -lt $limit -and -not $dedicated
                     }
                 }
             }
@@ -2968,16 +3144,18 @@ function Update-CodexState {
        完了（Stop）は、前の状態によらず未確認にする（PostToolUse を使わないので、許可したあとのターンの終わりも、待ちから
        待機に見えるため）。中断（Interrupt）は既読にする（手元で止めたので）。VS Code の拡張機能のセッションは、
        待機なら一覧に出さない（Sdk。D-112）。$HoldApproval なら、共有デーモンの許可要求は、知らせずに預かる。デーモンの答え
-       （Invoke-CodexMessage）か、時間切れ（Resolve-CodexHolds）で知らせる。サブエージェントのものは、確かめられないので預からない #>
+       （Invoke-CodexMessage）か、時間切れ（Resolve-CodexHolds）で知らせる。サブエージェントの許可要求は、親の状態と分けて持ち、
+       表示にだけ重ねる（Update-CodexAsks。D-261） #>
     param([object[]]$Sessions, [datetime]$Now, [switch]$HoldApproval)
     $alert = $false
     $alive = @{}
+    foreach ($s in $Sessions) { if ($s -and $script:State[$s.Key]) { Hide-CodexAskWait $script:State[$s.Key] } }
     foreach ($s in $Sessions) {
         if (-not $s) { continue }
         $alive[$s.Key] = $true
         $entry = $script:State[$s.Key]
         $sameHostApproval = $entry -and $s.At -gt $entry.CodexAt -and $s.Status -eq 'waiting' -and
-            $s.WaitingFor -eq 'permission prompt' -and -not $s.Agent -and $s.HostKind -eq 'daemon' -and
+            $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon' -and
             $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
         # 待ちかエラーより前に起動した hook が、遅れて届いた（hook は、起動してから書くまでに 2 秒ほどかかる）。エラーでは、ターンが
         # 終わっているので、許可要求も古い
@@ -2990,7 +3168,7 @@ function Update-CodexState {
         # 解消済みの要求は再読しても表示に当てない。セッション自体は alive に残す。
         if ($sameHostApproval -and $s.At -le $entry.ResolvedApprovalAt) { continue }
         $hold = $null
-        if ($HoldApproval -and $s.Status -eq 'waiting' -and $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon' -and -not $s.Agent) {
+        if ($HoldApproval -and $s.Status -eq 'waiting' -and $s.WaitingFor -eq 'permission prompt' -and $s.HostKind -eq 'daemon') {
             $hold = @{ Until = $Now.AddSeconds($script:CodexHoldSec); Answered = $false }
             # 続けて届いても、待つ時間を延ばさない
             if ($entry.ApprovalHold -and -not $entry.ApprovalHold.Answered) { $hold.Until = $entry.ApprovalHold.Until }
@@ -3063,8 +3241,7 @@ function Update-CodexState {
         if ($s.At -gt $entry.ResolvedApprovalAt) { $entry.ResolvedApprovalAt = [long]0 }
         $entry.CodexAt = $s.At
         $entry.CodexTurn = $s.Turn
-        # 親の許可要求を預かっているあいだは、その前に出したサブエージェントの許可要求の印を残す
-        $entry.AgentAsk = $s.Agent -or ($entry.ApprovalHold -and $entry.AgentAsk)
+        if ($s.Status -ne 'waiting') { $entry.CodexMovedAt = $s.At }
         $entry.Cwd = $s.Cwd
         if (-not $entry.HookSnapshot -and -not $entry.ApprovalHold) { $entry.WaitingFor = $s.WaitingFor }
         $entry.Sdk = ($s.HostKind -eq 'vscode')
@@ -3075,6 +3252,11 @@ function Update-CodexState {
         $entry.HostPid = $s.HostPid
         $entry.HostStart = $s.HostStart
         $entry.HostKind = $s.HostKind
+    }
+    foreach ($s in $Sessions) {
+        if (-not $s) { continue }
+        Update-CodexAsks $script:State[$s.Key] $s $Now ($HoldApproval -and $s.HostKind -eq 'daemon')
+        if (Update-CodexAskWait $script:State[$s.Key] $Now) { $alert = $true }
     }
     foreach ($k in @($script:State.Keys)) {
         if ((Test-CodexKey $k) -and -not $alive.ContainsKey($k)) { $script:State.Remove($k) }
