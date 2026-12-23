@@ -2216,27 +2216,58 @@ function Get-VerticalItemLayout {
 # 窓の型はここで定義し、窓を出す・消すのは GUI の部分で行う（Show-HoverTip）
 # ---------------------------------------------------------------------------
 
+function Format-HoverTime {
+    # startedAt は数値の秒・ミリ秒と ISO 日時に対応する。不明な値から時刻を推測しない。
+    param($Value, [datetime]$Now)
+    if ($null -eq $Value) { return }
+    if ($Value -is [datetime]) {
+        $at = $Value
+        if ($at.Kind -eq 'Utc') { $at = $at.ToLocalTime() }
+    }
+    elseif ([string]$Value -match '^[0-9]{13}\z') { $at = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$Value).LocalDateTime }
+    elseif ([string]$Value -match '^[0-9]{10}\z') { $at = [DateTimeOffset]::FromUnixTimeSeconds([long]$Value).LocalDateTime }
+    elseif ([string]$Value -match '^[0-9]{4}-[0-9]{2}-[0-9]{2}T') { $at = ConvertTo-LimitTime $Value }
+    else { return }
+    if (-not $at -or $at -gt $Now) { return }
+    if ($at.Date -eq $Now.Date) { return $at.ToString('HH:mm:ss') }
+    return $at.ToString('yyyy/MM/dd HH:mm:ss')
+}
+
 function Get-HoverTipText {
-    <# 行にマウスを乗せたときに出す文。行の中身を、縦表示の 3 段と同じ並びの 3 行で、省略せずに出す。
-       1 行目に状態と経過（経過がなければ状態だけ）、2 行目に Claude Code か Codex かの印とセッション名（横の一覧の「セッション」の列と同じ。
-       名前がなければ印だけ）、3 行目にフォルダ（一覧の「フォルダ」と同じ。なければ出さない） #>
+    <# 通常の更新で得た行の値だけを使う。ホバー時にファイル、プロセス、外部サービスを調べない。 #>
     param($Entry, [datetime]$Now)
     if ($null -eq $Entry) { return '' }
     $first = Get-StatusLabel $Entry
-    if ($Entry.Since) { $first = '{0} · {1}' -f $first, (Format-Elapsed ($Now - $Entry.Since)) }
+    if (Test-EntryPending $Entry) { $first += '（未確認）' }
+    $since = Format-HoverTime $Entry.Since $Now
+    if ($since) { $first += ' · ' + (Format-Elapsed ($Now - $Entry.Since)) }
     $lines = @($first, (Get-HorizontalName -Name $Entry.Name -Label (Get-AgentLabel $Entry)))
-    if ($Entry.Kind -eq 'codex' -and (Test-CodexKey ([string]$Entry.Key))) {
-        $source = switch ($Entry.HostKind) {
+    if ($Entry.Status -eq 'shell') {
+        if ($Entry.Server -eq $true) { $lines += 'バックグラウンド　dev サーバーのみ' }
+        else { $lines += '応答は終了し、シェルが動いています' }
+    }
+    if ($Entry.AskWait.Under) { $lines += '許可要求元　サブエージェント' }
+    if ($since) { $lines += "状態を検知　$since" }
+    $started = Format-HoverTime $Entry.StartedAt $Now
+    if ($started) { $lines += "セッション開始　$started" }
+
+    $source = if ($Entry.Remote) { 'Orca（リモート）' }
+    elseif ($Entry.Group -eq 'orca') { 'Orca' }
+    elseif ($Entry.Kind -eq 'codex') {
+        switch ($Entry.HostKind) {
             'terminal' { 'ターミナル' }
             'vscode' { 'VS Code' }
             'daemon' { '共有デーモン' }
-            default { '起動元不明' }
         }
-        $id = $Entry.Key.Substring($script:CodexKeyPrefix.Length)
-        $lines += $source + ' · ' + $id.Substring([Math]::Max(0, $id.Length - 8))
     }
-    $folder = Get-EntryFolder $Entry
-    if (-not [string]::IsNullOrWhiteSpace($folder)) { $lines += $folder }
+    elseif ($Entry.Sdk) { 'SDK' }
+    if ($source) { $lines += "起動元　$source" }
+    if ($Entry.Kind -eq 'codex' -and (Test-CodexKey ([string]$Entry.Key))) {
+        $id = $Entry.Key.Substring($script:CodexKeyPrefix.Length)
+        if ($id) { $lines += 'セッション ID　' + $id.Substring([Math]::Max(0, $id.Length - 8)) }
+    }
+    if ($Entry.Remote.EnvName) { $lines += "接続先　$($Entry.Remote.EnvName)" }
+    if (-not [string]::IsNullOrWhiteSpace($Entry.Cwd)) { $lines += $Entry.Cwd }
     return ($lines -join "`n")
 }
 
@@ -5072,29 +5103,25 @@ $miUpdate.Visible = $false
 [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $miShow = $trayMenu.Items.Add('andon を表示')
 $miTrayRead = $trayMenu.Items.Add('すべて既読')
-# 設定の組。「ログオン時に起動」は、インストールした andon だけで出す（clone から動かしているときは出さない）
-$sepSettings = New-Object System.Windows.Forms.ToolStripSeparator
-[void]$trayMenu.Items.Add($sepSettings)
+[void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$miView = $trayMenu.Items.Add('表示')
+$miUsage = $trayMenu.Items.Add('利用状況')
+$miSessions = $trayMenu.Items.Add('セッションと通知')
+$miAgents = $trayMenu.Items.Add('Claude と Codex')
+# ログオン時の起動はインストールしたときだけ表示する。
 $miLogon = New-Object System.Windows.Forms.ToolStripMenuItem('ログオン時に起動')
-[void]$trayMenu.Items.Add($miLogon)
 # Codex の hooks に andon の hook を入れ外しする（D-110）。hook のスクリプトがなければ出さない。Codex を使っていなければ灰色
 $miCompact = New-Object System.Windows.Forms.ToolStripMenuItem('Claude の圧縮を「完了」にしない')
 $miCompact.Visible = $script:ClaudeHookLoaded
-[void]$trayMenu.Items.Add($miCompact)
 $miCodex = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の状態を出す')
-[void]$trayMenu.Items.Add($miCodex)
 $miRepair = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を修復する')
-[void]$trayMenu.Items.Add($miRepair)
 $miDiagnostics = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を診断する')
 $miDiagnostics.Visible = $script:CodexHookLoaded
-[void]$trayMenu.Items.Add($miDiagnostics)
 $miDaemon = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の共有デーモンで待ちとエラーを補う')
 $miDaemon.Visible = $script:CodexHookLoaded
 $miDaemon.Checked = $script:UseDaemon
-[void]$trayMenu.Items.Add($miDaemon)
 # リミット（5 時間や週の使用率）を、ウィンドウの下端に出す（D-259、D-260）。claude も codex もなければ、選べない（メニューを開いたときに見る）
 $miLimits = New-Object System.Windows.Forms.ToolStripMenuItem('Claude と Codex のリミットを出す')
-[void]$trayMenu.Items.Add($miLimits)
 # セッションのグループごとの扱い（D-156〜D-162）。「テーマ」と同じく、3 つから選ぶ。クリックでどれを選んだかを Tag で見分ける。
 # 「Orca のセッション」は、Orca が動いているときと、初めの値（表示するだけ）から変えたときだけ出す（メニューを開いたときに決める）
 function New-GroupModeMenu {
@@ -5109,19 +5136,14 @@ function New-GroupModeMenu {
     return $parent
 }
 $miLocalSessions = New-GroupModeMenu -Text 'ターミナルのセッション' -Group 'local'
-[void]$trayMenu.Items.Add($miLocalSessions)
 $miOrcaSessions = New-GroupModeMenu -Text 'Orca のセッション' -Group 'orca'
-[void]$trayMenu.Items.Add($miOrcaSessions)
 # Orca のリモート（ペアリング先）のセッションを出す（D-141）。下に、ペアリング先の名前を並べる（開いたときに取る）
 $miOrcaRemote = New-Object System.Windows.Forms.ToolStripMenuItem('Orca のリモートを出す')
 [void]$miOrcaRemote.DropDownItems.Add('読み込み中…')
-[void]$trayMenu.Items.Add($miOrcaRemote)
 # 返事が終わって dev サーバーだけが動いているセッションを、確認したあと待機として出す（D-171、D-172）
 $miServerIdle = New-Object System.Windows.Forms.ToolStripMenuItem('dev サーバーは待機として出す')
-[void]$trayMenu.Items.Add($miServerIdle)
 # 外部デバイス（USB で繋いだ小型画面など）に表示する。状態をローカルのファイルに書き出し、ブリッジが端末へ送る
 $miDevice = New-Object System.Windows.Forms.ToolStripMenuItem('外部デバイスに表示する')
-[void]$trayMenu.Items.Add($miDevice)
 $miTheme = New-Object System.Windows.Forms.ToolStripMenuItem('テーマ')
 $miThemeItems = @()
 foreach ($choice in @(@{ Text = 'ライト'; Name = 'Light' }, @{ Text = 'ダーク'; Name = 'Dark' }, @{ Text = 'Windows に合わせる'; Name = 'System' })) {
@@ -5130,14 +5152,28 @@ foreach ($choice in @(@{ Text = 'ライト'; Name = 'Light' }, @{ Text = 'ダー
     [void]$miTheme.DropDownItems.Add($mi)
     $miThemeItems += $mi
 }
-[void]$trayMenu.Items.Add($miTheme)
 $miVertical = New-Object System.Windows.Forms.ToolStripMenuItem('縦表示')
-[void]$trayMenu.Items.Add($miVertical)
-$miFolderOnly = $trayMenu.Items.Add('フォルダ名のみ表示')
+[void]$miView.DropDownItems.Add($miTheme)
+[void]$miView.DropDownItems.Add($miVertical)
+$miFolderOnly = $miView.DropDownItems.Add('フォルダ名のみ表示')
 $miFolderOnly.CheckOnClick = $true
 $miFolderOnly.Checked = $true
-$miRemaining = $trayMenu.Items.Add('使用量を残量で表示')
+[void]$miUsage.DropDownItems.Add($miLimits)
+$miRemaining = $miUsage.DropDownItems.Add('残量で表示')
 $miRemaining.CheckOnClick = $true
+[void]$miSessions.DropDownItems.Add($miLocalSessions)
+[void]$miSessions.DropDownItems.Add($miOrcaSessions)
+[void]$miSessions.DropDownItems.Add($miOrcaRemote)
+[void]$miSessions.DropDownItems.Add($miServerIdle)
+[void]$miAgents.DropDownItems.Add($miCompact)
+[void]$miAgents.DropDownItems.Add($miCodex)
+[void]$miAgents.DropDownItems.Add($miDaemon)
+[void]$miAgents.DropDownItems.Add($miDiagnostics)
+[void]$miAgents.DropDownItems.Add($miRepair)
+$miAgents.Visible = $script:ClaudeHookLoaded -or $script:CodexHookLoaded
+[void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+[void]$trayMenu.Items.Add($miDevice)
+[void]$trayMenu.Items.Add($miLogon)
 [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $miExit = $trayMenu.Items.Add('終了')
 $script:LogonLayout = Get-LogonStartupLayout
@@ -5486,7 +5522,8 @@ function Update-AndonTheme {
     catch { }   # 古い Windows で効かなくても、色は塗れている
     $renderer = $null
     if ($dark) { $renderer = Get-DarkMenuRenderer }
-    foreach ($m in @($trayMenu, $menu, $miTheme.DropDown, $miLocalSessions.DropDown, $miOrcaSessions.DropDown)) {
+    foreach ($m in @($trayMenu, $menu, $miView.DropDown, $miUsage.DropDown, $miSessions.DropDown, $miAgents.DropDown,
+            $miTheme.DropDown, $miLocalSessions.DropDown, $miOrcaSessions.DropDown, $miOrcaRemote.DropDown)) {
         Set-MenuRenderer -Menu $m -Renderer $renderer   # $null（ライトか、組み立てられなかったとき）なら、既定の描き方
     }
     Update-ListView
@@ -5787,10 +5824,13 @@ $script:HoverKey = $null       # マウスを乗せている行のセッショ�
 $script:HoverPoint = $null     # 最後に見たマウスの場所（一覧の中の座標）。動いていない MouseMove を見分ける
 $script:HoverCursor = $null    # 窓を出したときのカーソルの場所（画面の座標）。文字を差し替えるときも、同じ場所を基に置く
 $script:HoverTipText = ''
+$script:HoverHeading = ''
+$script:HoverBody = ''
+$script:HoverHeadingHeight = 0
 # 画面の幅より長い行は折り返す（TextBoxControl は、空白のないパスも字の途中で折り返す）。& はそのまま出す
 $script:HoverTipFlags = [System.Windows.Forms.TextFormatFlags]'NoPrefix, WordBreak, TextBoxControl'
-$script:HoverTipPadX = [int](6 * $scale)
-$script:HoverTipPadY = [int](4 * $scale)
+$script:HoverTipPadX = [int](10 * $scale)
+$script:HoverTipPadY = [int](7 * $scale)
 $script:HoverShowMs = 500      # 行の上で止めてから、出すまで
 $script:HoverReshowMs = 100    # 出しているときに別の行へ動かしてから、出し直すまで
 $hoverShowTimer = New-Object System.Windows.Forms.Timer
@@ -5813,7 +5853,12 @@ try {
                 finally { $pen.Dispose() }
                 $rect = New-Object System.Drawing.Rectangle($script:HoverTipPadX, $script:HoverTipPadY,
                     [Math]::Max(0, $r.Width - 2 * $script:HoverTipPadX), [Math]::Max(0, $r.Height - 2 * $script:HoverTipPadY))
-                [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $script:HoverTipText, $source.Font, $rect, $source.ForeColor, $script:HoverTipFlags)
+                if ($script:HoverHeading) {
+                    [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $script:HoverHeading, $boldFont, $rect, $script:HoverHeadingColor, $script:HoverTipFlags)
+                    $rect.Y += $script:HoverHeadingHeight
+                    $rect.Height = [Math]::Max(0, $rect.Height - $script:HoverHeadingHeight)
+                }
+                [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $script:HoverBody, $source.Font, $rect, $source.ForeColor, $script:HoverTipFlags)
             }
             catch { }   # 描けなくても、andon は動き続ける
         })
@@ -5849,24 +5894,40 @@ function Show-HoverTip {
     if (-not $w) { return }
     if ($Refresh -and -not $w.Visible) { return }
     $text = ''
+    $entry = $null
     if (([string]$script:HoverKey).StartsWith($script:LimitKeyPrefix)) {
         $limit = @($script:LimitStates | Where-Object { $script:LimitKeyPrefix + $_.Agent -ceq $script:HoverKey }) | Select-Object -First 1
         $text = Get-LimitTipText -State $limit -Now (Get-Date) -Remaining:($script:Vertical -and $miRemaining.Checked)
     }
     else {
-        $entry = $null
         if ($script:HoverKey) { $entry = $script:State[[string]$script:HoverKey] }
         $text = Get-HoverTipText -Entry $entry -Now (Get-Date)
     }
     if (-not $text) { Hide-HoverTip; return }
-    if ($Refresh -and $text -ceq $script:HoverTipText) { return }
+    if ($Refresh -and $text -ceq $script:HoverTipText -and $script:HoverTheme -eq $script:Palette.Name) { return }
     if (-not $Refresh -or $null -eq $script:HoverCursor) { $script:HoverCursor = [System.Windows.Forms.Cursor]::Position }
     $cursor = $script:HoverCursor
     $area = [System.Windows.Forms.Screen]::FromPoint($cursor).WorkingArea
     $room = New-Object System.Drawing.Size([Math]::Max(1, $area.Width - 2 * $script:HoverTipPadX), [int]::MaxValue)
-    $size = [System.Windows.Forms.TextRenderer]::MeasureText($text, $w.Font, $room, $script:HoverTipFlags)
-    $width = [Math]::Min($area.Width, $size.Width + 2 * $script:HoverTipPadX)
-    $height = [Math]::Min($area.Height, $size.Height + 2 * $script:HoverTipPadY)
+    # リミットの窓は従来どおり本文だけ。セッションは状態を見出しにして別に測る。
+    $script:HoverTheme = $script:Palette.Name
+    $script:HoverHeading = ''
+    $script:HoverHeadingHeight = 0
+    $script:HoverBody = $text
+    $headingWidth = 0
+    if ($entry) {
+        $room.Width = [Math]::Min($room.Width, [int](420 * $scale))
+        $script:HoverHeading, $script:HoverBody = $text -split "`n", 2
+        $kind = @('approval','done','busy','idle','idle')[(Get-Rank $entry)]
+        if (Test-EntrySeen $entry) { $kind = 'seenApproval' }
+        $script:HoverHeadingColor = Get-AccentColor $kind
+        $heading = [System.Windows.Forms.TextRenderer]::MeasureText($script:HoverHeading, $boldFont, $room, $script:HoverTipFlags)
+        $headingWidth = $heading.Width
+        $script:HoverHeadingHeight = $heading.Height + [int](4 * $scale)
+    }
+    $size = [System.Windows.Forms.TextRenderer]::MeasureText($script:HoverBody, $w.Font, $room, $script:HoverTipFlags)
+    $width = [Math]::Min($area.Width, [Math]::Max($headingWidth, $size.Width) + 2 * $script:HoverTipPadX)
+    $height = [Math]::Min($area.Height, $size.Height + $script:HoverHeadingHeight + 2 * $script:HoverTipPadY)
     $at = Get-HoverTipLocation -CursorX $cursor.X -CursorY $cursor.Y -Width $width -Height $height -Area $area `
         -Below ([int](22 * $scale)) -Above ([int](4 * $scale))
     $script:HoverTipText = $text
@@ -6649,7 +6710,7 @@ $trayMenu.Add_Opening({
         foreach ($mi in $miThemeItems) { $mi.Checked = ([string]$mi.Tag -eq $script:ThemeChoice) }
         $miVertical.Checked = $script:Vertical
         $miFolderOnly.Enabled = $script:Vertical
-        $miRemaining.Enabled = $script:Vertical
+        $miRemaining.Enabled = $script:Vertical -and $script:LimitsShown
         $miServerIdle.Checked = $script:ServerIdle
         $miDevice.Checked = $script:DeviceExport
         $miServerIdle.Enabled = $script:ShellProbeReady   # 見分けに使う型を作れなければ、選べない

@@ -1932,10 +1932,10 @@ $subItemHandler = [regex]::Match($andonText, '\$lvV\.Add_DrawSubItem\(\{[^}]*\}\
 Assert-True ($subItemHandler.Success -and $subItemHandler.Value -notmatch 'DrawDefault') '縦の一覧の列は、Windows に描かせない（描いた行の上に描かれないように）'
 $verticalAst = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-VerticalItem' }, $true)
 Assert-True ($verticalAst -and $verticalAst.Extent.Text.Contains('PathEllipsis')) '下の段は、フォルダの途中を省略して最後のフォルダ名を残す（PathEllipsis。D-75）'
-$themeAdd = $andonText.IndexOf('$trayMenu.Items.Add($miTheme)')
-$verticalAdd = $andonText.IndexOf('$trayMenu.Items.Add($miVertical)')
+$themeAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miTheme)')
+$verticalAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miVertical)')
 $exitAdd = $andonText.IndexOf('$trayMenu.Items.Add(''終了'')')
-Assert-True ($themeAdd -ge 0 -and $verticalAdd -gt $themeAdd -and $exitAdd -gt $verticalAdd) 'トレイのメニューの「縦表示」は、「テーマ」の下、「終了」の上（D-40）'
+Assert-True ($themeAdd -ge 0 -and $verticalAdd -gt $themeAdd -and $exitAdd -gt $verticalAdd) '「表示」ではテーマの下に縦表示を置く'
 
 Assert-True ($andonText.Contains("`$miShow = `$trayMenu.Items.Add('andon を表示')")) 'トレイのメニューの、ウィンドウを出す項目は「andon を表示」（D-164）'
 
@@ -1948,18 +1948,37 @@ function New-TipEntry {
     return [pscustomobject]@{ Key = '5'; Kind = $Kind; Agent = ''; Status = $Status; WaitingFor = $WaitingFor; Unread = $Unread; Name = $Name; Cwd = $Cwd; Since = $Since; Remote = $Remote }
 }
 $tipEntry = New-TipEntry
-Assert-Equal (Get-HoverTipText -Entry $tipEntry -Now $t0) "許可待ち · 3分`nClaude · api-refactor`nC:\work\backend" '出す文は 3 行。状態と経過、印とセッション名、フォルダ'
+Assert-Equal (Get-HoverTipText -Entry $tipEntry -Now $t0) "許可待ち（未確認） · 3分`nClaude · api-refactor`n状態を検知　11:57:00`nC:\work\backend" '未確認の許可待ちに経過と検知時刻を出す'
 $tipLines = @((Get-HoverTipText -Entry $tipEntry -Now $t0) -split "`n")
-Assert-Equal $tipLines[0] ('{0} · {1}' -f (Get-StatusLabel $tipEntry), (Format-Elapsed ($t0 - $tipEntry.Since))) '1 行目は、一覧の状態と経過と同じ文字'
+Assert-Equal $tipLines[0] ('{0}（未確認） · {1}' -f (Get-StatusLabel $tipEntry), (Format-Elapsed ($t0 - $tipEntry.Since))) '見出しは状態、未確認、経過'
 Assert-Equal $tipLines[1] (Get-HorizontalName -Name $tipEntry.Name -Label (Get-AgentLabel $tipEntry)) '2 行目は、横の一覧の「セッション」の列と同じ文字'
-Assert-Equal $tipLines[2] (Get-EntryFolder $tipEntry) '3 行目は、一覧の「フォルダ」と同じ文字'
+Assert-Equal $tipLines[-1] (Get-EntryFolder $tipEntry) '末尾にはフルパスを出す'
 $tipLongCwd = 'C:\work\' + (@(1..30 | ForEach-Object { 'folder-with-a-long-name-{0:00}' -f $_ }) -join '\')
 Assert-True ((Get-HoverTipText -Entry (New-TipEntry -Cwd $tipLongCwd) -Now $t0).EndsWith("`n" + $tipLongCwd)) '長いフォルダも、省略せずに全部出す'
-Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Cwd 'C:\work\R&D\proj a') -Now $t0).Split("`n")[2] 'C:\work\R&D\proj a' 'フォルダの & と空白は、そのまま出す'
+Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Cwd 'C:\work\R&D\proj a') -Now $t0).Split("`n")[-1] 'C:\work\R&D\proj a' 'フォルダの & と空白は、そのまま出す'
 Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Status 'idle' -WaitingFor '' -Unread $false -Name '' -Cwd 'C:\work\proj' -Since $null -Kind 'codex') -Now $t0) "待機`nCodex`nC:\work\proj" '経過がなければ状態だけ、名前がなければ印だけ'
-Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Status 'busy' -WaitingFor '' -Unread $false -Cwd '' -Since $t0.AddSeconds(-12)) -Now $t0) "実行中 · 12秒`nClaude · api-refactor" 'フォルダがなければ、3 行目は出さない'
+Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Status 'busy' -WaitingFor '' -Unread $false -Cwd '' -Since $t0.AddSeconds(-12)) -Now $t0) "実行中 · 12秒`nClaude · api-refactor`n状態を検知　11:59:48" 'フォルダがなければ時刻まで'
 $tipRemote = New-TipEntry -Status 'busy' -WaitingFor '' -Unread $false -Name 'proj-a : main' -Cwd '/home/dev/proj-a' -Since $t0.AddHours(-2).AddMinutes(-7) -Kind 'orca' -Remote ([pscustomobject]@{ EnvName = 'build-box' })
-Assert-Equal (Get-HoverTipText -Entry $tipRemote -Now $t0) "実行中 · 2時間7分`nClaude · proj-a : main`nbuild-box: /home/dev/proj-a" 'Orca のリモートのセッションは、一覧と同じく、ペアリング先の名前をフォルダの前に付ける'
+Assert-Equal (Get-HoverTipText -Entry $tipRemote -Now $t0) "実行中 · 2時間7分`nClaude · proj-a : main`n状態を検知　09:53:00`n起動元　Orca（リモート）`n接続先　build-box`n/home/dev/proj-a" 'Orca の接続先をフォルダと分ける'
+Assert-Equal (Format-HoverTime $t0.AddDays(-1) $t0) '2025/12/31 12:00:00' '前日は日付を付ける'
+$tipStart = [DateTimeOffset]::new($t0.AddHours(-1))
+foreach ($stamp in $tipStart.ToUnixTimeMilliseconds(), $tipStart.ToUnixTimeSeconds(), $tipStart.ToString('o')) {
+    Assert-Equal (Format-HoverTime $stamp $t0) '11:00:00' '開始時刻をローカル時刻にそろえる'
+}
+$tipShell = New-StateEntry '1234' 'shell' $tipStart.ToUnixTimeMilliseconds() $t0
+$tipShell.Sdk = $true
+$tipShell.Server = $true
+Assert-True ((Get-HoverTipText $tipShell $t0).Contains("バックグラウンド　dev サーバーのみ`nセッション開始　11:00:00`n起動元　SDK")) 'シェルの判定と開始時刻と起動元を出す'
+$tipShell.Server = $null
+$tipShell.StartedAt = 'invalid'
+$tipShell.Sdk = $false
+Assert-Equal (Get-HoverTipText $tipShell $t0) "シェル実行中`nClaude`n応答は終了し、シェルが動いています" '判定できない項目は推測しない'
+$tipAsk = New-StateEntry 'codex:0123456789' 'waiting' $null $t0
+$tipAsk.Kind = 'codex'
+$tipAsk.WaitingFor = 'approval'
+$tipAsk.AskWait = @{ Under = @{ Status = 'busy' } }
+Set-EntrySeen $tipAsk
+Assert-Equal (Get-HoverTipText $tipAsk $t0) "許可待ち（確認済み）`nCodex`n許可要求元　サブエージェント`nセッション ID　23456789" '確認済みの要求元と ID 末尾だけを出す'
 Assert-Equal (Get-HoverTipText -Entry $null -Now $t0) '' '行がなければ（セッションが終わったあと）、何も出さない'
 
 function Format-TipAt { param($P) return '{0},{1}' -f $P.Left, $P.Top }
@@ -2160,10 +2179,12 @@ $themeApply = Get-AndonFunctionText 'Update-AndonTheme'
 Assert-True ($themeApply.Contains('Set-MenuRenderer -Menu $m -Renderer $renderer') -and -not $themeApply.Contains('RenderMode')) 'テーマを塗るときは、メニューを描くものを Set-MenuRenderer で入れ替える（RenderMode で既定に戻さない）'
 
 Write-Host '== andon.ps1: セッションのグループの扱い（D-156〜D-162）'
-$localSessionsAdd = $andonText.IndexOf('$trayMenu.Items.Add($miLocalSessions)')
-$orcaSessionsAdd = $andonText.IndexOf('$trayMenu.Items.Add($miOrcaSessions)')
-$codexAdd = $andonText.IndexOf('$trayMenu.Items.Add($miCodex)')
-Assert-True ($codexAdd -ge 0 -and $localSessionsAdd -gt $codexAdd -and $orcaSessionsAdd -gt $localSessionsAdd -and $themeAdd -gt $orcaSessionsAdd) 'トレイのメニューの「ターミナルのセッション」「Orca のセッション」は、「Codex の状態を出す」の下、「テーマ」の上'
+$localSessionsAdd = $andonText.IndexOf('$miSessions.DropDownItems.Add($miLocalSessions)')
+$orcaSessionsAdd = $andonText.IndexOf('$miSessions.DropDownItems.Add($miOrcaSessions)')
+Assert-True ($localSessionsAdd -ge 0 -and $orcaSessionsAdd -gt $localSessionsAdd) '「セッションと通知」はターミナル、Orca の順'
+Assert-True ($andonText.Contains('$miAgents.DropDownItems.Add($miCodex)') -and $andonText.Contains('$miAgents.DropDownItems.Add($miRepair)')) 'Codex の設定と修復は同じサブメニューに置く'
+Assert-True ($andonText.Contains('$miUsage.DropDownItems.Add($miLimits)') -and $andonText.Contains('$miUsage.DropDownItems.Add(''残量で表示'')')) 'リミットと残量表示を利用状況にまとめる'
+Assert-True ((Get-AndonFunctionText 'Update-AndonTheme').Contains('$miView.DropDown, $miUsage.DropDown, $miSessions.DropDown, $miAgents.DropDown')) '設定のサブメニューもテーマに合わせる'
 Assert-True ($andonText.Contains("New-GroupModeMenu -Text 'ターミナルのセッション' -Group 'local'") -and $andonText.Contains("New-GroupModeMenu -Text 'Orca のセッション' -Group 'orca'")) 'メニューの名前は「ターミナルのセッション」と「Orca のセッション」（D-162）'
 $groupMenu = Get-AndonFunctionText 'New-GroupModeMenu'
 Assert-True ($groupMenu.Contains("Text = '表示して通知する'; Mode = `$script:ModeNotify") -and $groupMenu.Contains("Text = '表示するだけ（通知しない）'; Mode = `$script:ModeShow") -and $groupMenu.Contains("Text = '表示しない'; Mode = `$script:ModeHide")) 'グループごとに、表示して通知する・表示するだけ・出さないから選ぶ'
@@ -2184,8 +2205,8 @@ Assert-True ($alertAst -and $alertAst.Extent.Text.Contains('$quiet = Get-QuietKe
 
 Write-Host '== andon.ps1: Orca のリモートのセッションを画面に繋ぐ（D-141、D-145、D-147、D-149）'
 Assert-True ($andonText.Contains('$script:OrcaRemoteIds = @($script:Settings.OrcaRemote)')) '読むペアリング先は、設定に覚えたものだけ（既定は、どれも選んでいない）'
-$remoteAdd = $andonText.IndexOf('$trayMenu.Items.Add($miOrcaRemote)')
-Assert-True ($orcaSessionsAdd -ge 0 -and $remoteAdd -gt $orcaSessionsAdd -and $themeAdd -gt $remoteAdd) 'トレイのメニューの「Orca のリモートを出す」は、「Orca のセッション」の下、「テーマ」の上'
+$remoteAdd = $andonText.IndexOf('$miSessions.DropDownItems.Add($miOrcaRemote)')
+Assert-True ($orcaSessionsAdd -ge 0 -and $remoteAdd -gt $orcaSessionsAdd) 'Orca のリモート設定を Orca のセッションの下に置く'
 $startRemote = Get-AndonFunctionText 'Start-OrcaRemotePoll'
 Assert-True ($startRemote.Contains("@('worktree', 'ps', '--environment', `$EnvId, '--limit', [string]`$script:OrcaRemoteLimit, '--json')") -and $andonText.Contains('$script:OrcaRemoteLimit = 500') -and $startRemote.Contains('Test-OrcaId $EnvId')) 'ペアリング先は、形を確かめた ID で指定して読む'
 Assert-True ($startRemote.Contains('Get-OrcaCliPath -OrcaPath $app.Path') -and $startRemote.Contains('New-OrcaCliStartInfo')) 'CLI は、動いている Orca と同じフォルダのものを、ORCA_ の環境変数を渡さずに起動する'
@@ -3747,7 +3768,7 @@ function Get-TestVisible { return @($script:State.Values | Where-Object { Test-S
 $null = Update-CodexState @($resume, $peer) $t0
 Update-CodexNames (Get-TestVisible)
 Assert-Equal "$($script:State['codex:other'].Name)|$($row.Name)" 'resume #1|resume #2' '同じフォルダの行を ID 順に区別する'
-Assert-True ((Get-HoverTipText $row $t0).Contains('VS Code · resume')) '起動元と ID を示す'
+Assert-True ((Get-HoverTipText $row $t0).Contains("起動元　VS Code`nセッション ID　resume")) '起動元と ID を示す'
 $peer.Status = 'idle'
 $peer.HostKind = 'vscode'
 $peer.At = 2
