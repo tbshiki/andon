@@ -495,6 +495,18 @@ function Get-StatusLabel {
     return $label
 }
 
+function Get-ActionSummary {
+    param($Entries)
+    $approval = 0
+    $done = 0
+    foreach ($entry in $Entries) {
+        if (-not (Test-EntryPending $entry)) { continue }
+        if ((Get-Rank $entry) -eq 1) { $done++ }
+        elseif ($entry.Status -eq 'waiting' -and $entry.WaitingFor -in 'approval', 'permission prompt') { $approval++ }
+    }
+    return [pscustomobject]@{ Approval = $approval; Done = $done }
+}
+
 function Get-StateLabel {
     <# セッションの状態そのものの文字（無視と確認済みを添える前。Get-StatusLabel） #>
     param($Entry)
@@ -4153,7 +4165,10 @@ function Get-LimitSegments {
             $rest = ''
             $timed = $w.Label -cmatch '^\d+[mhd]\z'
             if ($timed -and $w.ResetsAt -and $w.ResetsAt -gt $Now) { $rest = "あと $(Format-LimitRest ($w.ResetsAt - $Now) -Short)" }
-            [pscustomobject]@{ Text = "$($w.Label) $([Math]::Round($w.Used))%"; Level = (Get-LimitLevel $w.Used); Rest = $rest; Timed = $timed }
+            [pscustomobject]@{
+                Text = "$($w.Label) $([Math]::Round($w.Used))%"; Level = (Get-LimitLevel $w.Used); Rest = $rest; Timed = $timed
+                Label = $w.Label; Used = $w.Used
+            }
         })
     $text = ''
     if ($segments.Count -eq 0) {
@@ -4200,11 +4215,14 @@ function Select-LimitLayout {
 
 function Get-LimitTipText {
     <# 下端の行にマウスを乗せたときに出す文。枠ごとの使用率とリセットの時刻と、いつの値か #>
-    param($State, [datetime]$Now)
+    param($State, [datetime]$Now, [switch]$Remaining)
     if ($null -eq $State) { return '' }
-    $lines = @("$($State.Label) のリミット（使用率）")
+    $mode = if ($Remaining) { '残量' } else { '使用率' }
+    $lines = @("$($State.Label) のリミット（$mode）")
     foreach ($w in $State.Windows) {
-        $line = "$($w.Title): $([Math]::Round($w.Used))%"
+        $value = [Math]::Round($w.Used)
+        if ($Remaining) { $value = 100 - $value }
+        $line = "$($w.Title): $value%"
         if ($w.ResetsAt) {
             $line += "（$(Format-LimitTime $w.ResetsAt $Now) にリセット"
             if ($w.ResetsAt -gt $Now) { $line += "、あと $(Format-LimitRest ($w.ResetsAt - $Now))" }
@@ -5115,6 +5133,11 @@ foreach ($choice in @(@{ Text = 'ライト'; Name = 'Light' }, @{ Text = 'ダー
 [void]$trayMenu.Items.Add($miTheme)
 $miVertical = New-Object System.Windows.Forms.ToolStripMenuItem('縦表示')
 [void]$trayMenu.Items.Add($miVertical)
+$miFolderOnly = $trayMenu.Items.Add('フォルダ名のみ表示')
+$miFolderOnly.CheckOnClick = $true
+$miFolderOnly.Checked = $true
+$miRemaining = $trayMenu.Items.Add('使用量を残量で表示')
+$miRemaining.CheckOnClick = $true
 [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $miExit = $trayMenu.Items.Add('終了')
 $script:LogonLayout = Get-LogonStartupLayout
@@ -5169,7 +5192,7 @@ catch { }
 [void]$lvV.Columns.Add('', [int](300 * $scale))   # 幅は、一覧の幅に合わせ直す（Update-VerticalColumn）
 $script:VerticalLine = [Math]::Max([System.Windows.Forms.TextRenderer]::MeasureText('漢Ag', $form.Font).Height,
     [System.Windows.Forms.TextRenderer]::MeasureText('漢Ag', $boldFont).Height)
-$script:VerticalPadding = [int](4 * $scale)
+$script:VerticalPadding = [int](3 * $scale)
 $script:VerticalGap = [int](8 * $scale)   # 上の段の、状態と経過の間
 $script:VerticalHot = -1                  # マウスを乗せている行の番号。なければ -1
 # 行の高さは、小さい画像の一覧の、画像の高さまで広がる。画像は描かない（画像の高さは 256 まで）
@@ -5191,14 +5214,42 @@ if ($null -ne $script:Settings.TopMost) {
     $chkTop.Checked = $script:Settings.TopMost
     $form.TopMost = $script:Settings.TopMost
 }
-$chkTop.AutoSize = $true
-$chkTop.Margin = New-Object System.Windows.Forms.Padding(6, 6, 6, 3)
+$chkTop.Appearance = 'Button'
+$chkTop.TextAlign = 'MiddleRight'
+$chkTop.Add_Paint({
+        param($source, $e)
+        $g = $e.Graphics
+        $saved = $g.Save()
+        $pen = [Drawing.Pen]::new($source.ForeColor, 1.5)
+        try {
+            $g.SmoothingMode = 'AntiAlias'
+            $g.TranslateTransform(11 * $scale, $source.Height / 2)
+            $g.ScaleTransform($scale, $scale)
+            if (-not $source.Checked) { $g.RotateTransform(40) }
+            $g.DrawLine($pen, -3, -6, 3, -6)
+            $g.DrawLine($pen, -2, -6, -2, -1)
+            $g.DrawLine($pen, 2, -6, 2, -1)
+            $g.DrawLine($pen, -2, -1, -4, 1)
+            $g.DrawLine($pen, 2, -1, 4, 1)
+            $g.DrawLine($pen, -4, 1, 4, 1)
+            $g.DrawLine($pen, 0, 1, 0, 6)
+        }
+        finally { $pen.Dispose(); $g.Restore($saved) }
+    })
 $btnRead = New-Object System.Windows.Forms.Button
 $btnRead.Text = 'すべて既読'
-$btnRead.AutoSize = $true
+foreach ($action in $chkTop, $btnRead) {
+    $action.FlatStyle = 'Flat'
+    $action.FlatAppearance.BorderSize = 0
+    $leftGap = if ($action -eq $chkTop) { 7 } else { 4 }
+    $action.Margin = [Windows.Forms.Padding]::new([int]($leftGap * $scale), [int](3 * $scale), [int](4 * $scale), [int](3 * $scale))
+    $action.Height = $script:VerticalLine + [int](10 * $scale)
+    $extra = if ($action -eq $chkTop) { 24 } else { 12 }
+    $action.Width = [Windows.Forms.TextRenderer]::MeasureText($action.Text, $form.Font).Width + [int]($extra * $scale)
+}
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.AutoSize = $true
-$lblStatus.Margin = New-Object System.Windows.Forms.Padding(6, 8, 3, 3)
+$lblStatus.Margin = [Windows.Forms.Padding]::new([int](7 * $scale), [int](8 * $scale), [int](7 * $scale), 0)
 $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
 $panel.Controls.AddRange(@($chkTop, $btnRead, $lblStatus))
 
@@ -5226,6 +5277,28 @@ catch { }   # 立てられなくても、少しちらつくだけ
 # Fill を先、Top と Bottom を後に追加する（後に追加したものから先に配置される）。横と縦の一覧は、表示している方だけが場所を取る
 $form.Controls.Add($lv)
 $form.Controls.Add($lvV)
+$summaryPanel = New-Object System.Windows.Forms.Panel
+$summaryPanel.Dock = 'Top'
+$summaryPanel.Height = 2 * $script:VerticalLine
+$summaryPanel.Visible = $script:Vertical
+$approvalLabel = New-Object System.Windows.Forms.Label
+$doneLabel = New-Object System.Windows.Forms.Label
+$counterFont = [Drawing.Font]::new($form.Font.FontFamily, 11, [Drawing.FontStyle]::Bold)
+foreach ($counter in $approvalLabel, $doneLabel) {
+    $counter.Font = $counterFont
+    $counter.TextAlign = 'MiddleCenter'
+    $summaryPanel.Controls.Add($counter)
+}
+$approvalLabel.Dock = 'Left'
+$divider = [Windows.Forms.Panel]::new()
+$divider.Width = [Math]::Max(1, [int]$scale)
+$divider.Dock = 'Left'
+$summaryPanel.Controls.Add($divider)
+$divider.BringToFront()
+$doneLabel.Dock = 'Fill'
+$doneLabel.BringToFront()
+$summaryPanel.Add_Resize({ $approvalLabel.Width = [int]($summaryPanel.ClientSize.Width * 0.55) })
+$form.Controls.Add($summaryPanel)
 $form.Controls.Add($panel)
 $form.Controls.Add($limitPanel)
 $form.Controls.Add($btnUpdate)
@@ -5254,6 +5327,21 @@ $script:ThemeApplied = $false
 $script:DarkMenuRenderer = $null
 $script:DarkMenuFailed = $false
 $script:NextThemeCheck = Get-Date
+
+function Get-AccentColor {
+    param([string]$Kind)
+    $dark = $script:Palette.Name -eq 'Dark'
+    $hex = switch ($Kind) {
+        'approval' { if ($dark) { '#FF897F' } else { '#AA2222' } }
+        'done'     { if ($dark) { '#FFDD58' } else { '#775500' } }
+        'seenApproval' { if ($dark) { '#DF9999' } else { '#934545' } }
+        'busy'     { if ($dark) { '#81DB91' } else { '#14753C' } }
+        'Claude'   { if ($dark) { '#FFC09C' } else { '#94431A' } }
+        'Codex'    { if ($dark) { '#9DD9FF' } else { '#126392' } }
+        default    { if ($dark) { '#B2B6BE' } else { '#555962' } }
+    }
+    return [Drawing.ColorTranslator]::FromHtml($hex)
+}
 
 function ConvertTo-ThemeColor {
     param([int[]]$Rgb)
@@ -5368,8 +5456,14 @@ function Update-AndonTheme {
     $dark = $name -eq 'Dark'
     Set-ThemeColors -Control $form -Back $p.Back -Fore $p.Text
     Set-ThemeColors -Control $panel -Back $p.Back -Fore $p.Text
-    Set-ThemeColors -Control $chkTop -Back $p.Back -Fore $p.Text
-    Set-ThemeButton -Button $btnRead -Palette $p
+    Set-ThemeColors -Control $summaryPanel -Back $p.List -Fore $p.ListText
+    $divider.BackColor = ConvertTo-ThemeColor $p.RowLine
+    foreach ($action in $chkTop, $btnRead) {
+        Set-ThemeColors -Control $action -Back $p.Back -Fore $p.Text
+        $action.FlatAppearance.MouseOverBackColor = if ($dark) { [Drawing.Color]::FromArgb(58,62,68) } else { [Drawing.Color]::Gainsboro }
+        $action.FlatAppearance.MouseDownBackColor = if ($dark) { [Drawing.Color]::FromArgb(71,77,85) } else { [Drawing.Color]::Silver }
+    }
+    $chkTop.FlatAppearance.CheckedBackColor = if ($dark) { [Drawing.Color]::FromArgb(39,65,85) } else { [Drawing.Color]::FromArgb(209,233,252) }
     Set-ThemeButton -Button $btnUpdate -Palette $p
     Set-ThemeColors -Control $limitPanel -Back $p.Back -Fore $p.Text
     $limitPanel.Invalidate()
@@ -5423,6 +5517,59 @@ $lv.Add_DrawColumnHeader({
 $lv.Add_DrawItem({ param($source, $e) $e.DrawDefault = $true })
 $lv.Add_DrawSubItem({ param($source, $e) $e.DrawDefault = $true })
 
+function Show-StatusBadge {
+    # 16 単位の正方形に描き、行の文字の高さに合わせる。フォントによらず記号の太さを揃える。
+    param($Graphics, $Bounds, $Color, $Symbol)
+    $saved = $Graphics.Save()
+    $path = [Drawing.Drawing2D.GraphicsPath]::new()
+    $pen = [Drawing.Pen]::new($Color, 1.5)
+    try {
+        $Graphics.SmoothingMode = 'AntiAlias'
+        $Graphics.TranslateTransform($Bounds.X, $Bounds.Y)
+        $Graphics.ScaleTransform($Bounds.Width / 16, $Bounds.Height / 16)
+        $pen.LineJoin = 'Round'
+        $path.AddArc(1, 1, 5, 5, 180, 90)
+        $path.AddArc(10, 1, 5, 5, 270, 90)
+        $path.AddArc(10, 10, 5, 5, 0, 90)
+        $path.AddArc(1, 10, 5, 5, 90, 90)
+        $path.CloseFigure()
+        $Graphics.DrawPath($pen, $path)
+        $pen.StartCap = $pen.EndCap = 'Round'
+        switch ($Symbol) {
+            '▷' {
+                $Graphics.DrawPolygon($pen, [Drawing.Point[]]@([Drawing.Point]::new(6,4), [Drawing.Point]::new(12,8), [Drawing.Point]::new(6,12)))
+            }
+            '>_' {
+                $Graphics.DrawLine($pen, 4, 5, 7, 8)
+                $Graphics.DrawLine($pen, 7, 8, 4, 11)
+                $Graphics.DrawLine($pen, 8, 11, 12, 11)
+            }
+            '✓' {
+                $Graphics.DrawLine($pen, 4, 8, 7, 11)
+                $Graphics.DrawLine($pen, 7, 11, 12, 5)
+            }
+            'Ⅱ' {
+                $Graphics.DrawLine($pen, 6, 5, 6, 11)
+                $Graphics.DrawLine($pen, 10, 5, 10, 11)
+            }
+            '×' {
+                $Graphics.DrawLine($pen, 5, 5, 11, 11)
+                $Graphics.DrawLine($pen, 5, 11, 11, 5)
+            }
+            '?' {
+                $Graphics.DrawArc($pen, 6, 4, 4, 4, 180, 270)
+                $Graphics.DrawLine($pen, 8, 8, 8, 9)
+                $Graphics.DrawLine($pen, 8, 12, 8, 12.1)
+            }
+            default {
+                $Graphics.DrawLine($pen, 8, 4, 8, 9)
+                $Graphics.DrawLine($pen, 8, 12, 8, 12.1)
+            }
+        }
+    }
+    finally { $pen.Dispose(); $path.Dispose(); $Graphics.Restore($saved) }
+}
+
 function Show-VerticalItem {
     <# 縦表示の 1 件を 3 段で描く（D-78、D-79）。上の段に状態と経過（待ちと完了は太字）。中の段にセッション名（入りきらなければ末尾を
        「…」で省略）と、右端に Claude Code か Codex かの印（D-175）、下の段にフォルダ（入りきらなければ途中を「…」で省略して最後のフォルダ名を残す。D-75）。中と下の段は太字にしない。
@@ -5436,17 +5583,56 @@ function Show-VerticalItem {
     $p = $script:Palette
     # 列は一覧の幅に合わせているが、合わせ直す前に描くこともあるので、右端まで塗る
     $rect = New-Object System.Drawing.Rectangle($b.Left, $b.Top, [Math]::Max($b.Width, $lvV.ClientSize.Width - $b.Left), $b.Height)
-    $back = $item.BackColor
-    $fore = $item.ForeColor
+    $entry = $script:State[[string]$item.Tag]
+    $rank = Get-Rank $entry
+    $kind = @('approval','done','busy','idle','idle')[$rank]
+    $symbol = @('!', '✓', '▷', 'Ⅱ', '×')[$rank]
+    if ($rank -eq 2 -and $entry.Status -eq 'shell') { $symbol = '>_' }
+    if ($rank -eq 0 -and $entry.WaitingFor -eq 'input needed') { $symbol = '?' }
+    # 許可待ちは確認前後とも横表示と同じ赤系の背景とホバー色を使う。
+    $permissionStyle = $null
+    if ($rank -eq 0 -and $entry.Status -eq 'waiting' -and $entry.WaitingFor -in 'approval', 'permission prompt') {
+        $permissionStyle = Get-RowStyle -Palette $p -Entry $entry
+        if (Test-EntrySeen $entry) { $kind = 'seenApproval' }
+    }
+    elseif (Test-EntrySeen $entry) { $kind = 'idle' }
+    # 縦表示では淡い背景で状態を区別し、待機と無視は一覧の地色を残す。
+    $dark = $p.Name -eq 'Dark'
+    $back = switch ($kind) {
+        'approval' { if ($dark) { [Drawing.Color]::FromArgb(60,35,36) } else { [Drawing.Color]::MistyRose } }
+        'done'     { if ($dark) { [Drawing.Color]::FromArgb(52,45,25) } else { [Drawing.Color]::FromArgb(255,246,207) } }
+        'busy' {
+            if ($entry.Status -eq 'shell') {
+                if ($dark) { [Drawing.Color]::FromArgb(34,45,42) } else { [Drawing.Color]::FromArgb(232,246,241) }
+            }
+            elseif ($dark) { [Drawing.Color]::FromArgb(23,46,31) }
+            else { [Drawing.Color]::FromArgb(218,244,225) }
+        }
+        default { $lvV.BackColor }
+    }
+    if ($permissionStyle) { $back = ConvertTo-ThemeColor $permissionStyle.Back }
+    $fore = $lvV.ForeColor
+    $iconColor = Get-AccentColor $kind
+    # 状態、セッション名、フォルダの順にコントラストを下げる。
+    $nameColor = if ($p.Name -eq 'Dark') { [Drawing.Color]::FromArgb(207, 211, 218) } else { [Drawing.Color]::FromArgb(54, 59, 66) }
+    $secondary = if ($p.Name -eq 'Dark') { [Drawing.Color]::FromArgb(158, 164, 173) } else { [Drawing.Color]::FromArgb(88, 94, 102) }
+    if ($rank -eq 4) { $fore = $nameColor = $secondary }
     if ($item.Selected -and $lvV.Focused) {
         $back = [System.Drawing.SystemColors]::Highlight
         $fore = [System.Drawing.SystemColors]::HighlightText
+        $iconColor = $nameColor = $secondary = $fore
     }
     elseif ($DrawArgs.ItemIndex -eq $script:VerticalHot) {
-        $style = $p.Rows[3]
-        $entry = $script:State[[string]$item.Tag]
-        if ($entry) { $style = Get-RowStyle -Palette $p -Entry $entry }
-        if ($style.Hover) { $back = ConvertTo-ThemeColor $style.Hover }
+        # マウスを乗せても状態の色を保つ。
+        if ($permissionStyle) {
+            $back = ConvertTo-ThemeColor $permissionStyle.Hover
+            if ($dark) { $secondary = [Drawing.Color]::FromArgb(210,205,205) }
+        }
+        elseif ($dark) {
+            $back = [Drawing.Color]::FromArgb(($back.R + 12), ($back.G + 12), ($back.B + 12))
+            $secondary = [Drawing.Color]::FromArgb(181,187,196)
+        }
+        else { $back = [Drawing.Color]::FromArgb(($back.R - 14), ($back.G - 14), ($back.B - 14)) }
     }
     $brush = New-Object System.Drawing.SolidBrush($back)
     $pen = New-Object System.Drawing.Pen((ConvertTo-ThemeColor $p.RowLine))
@@ -5472,25 +5658,31 @@ function Show-VerticalItem {
         if ($agent) {
             $agentWidth = [System.Windows.Forms.TextRenderer]::MeasureText($g, $agent, $lvV.Font, $unbounded, $flags).Width
         }
-        $layout = Get-VerticalItemLayout -Left $rect.Left -Top $rect.Top -Width $rect.Width -LineHeight $script:VerticalLine `
+        $size = $script:VerticalLine
+        $margin = $script:VerticalPadding + [int](2 * $scale)
+        $inset = $size + $margin + $script:VerticalPadding
+        $badge = [Drawing.Rectangle]::new($rect.Left + $margin, $rect.Top + $margin, $size, $size)
+        Show-StatusBadge $g $badge $iconColor $symbol
+        $layout = Get-VerticalItemLayout -Left ($rect.Left + $inset) -Top $rect.Top -Width ($rect.Width - $inset) -LineHeight $script:VerticalLine `
             -Padding $script:VerticalPadding -ElapsedWidth $elapsedWidth -Gap $script:VerticalGap -AgentWidth $agentWidth
         $toRect = { param($r) New-Object System.Drawing.Rectangle($r.Left, $r.Top, $r.Width, $r.Height) }
-        [System.Windows.Forms.TextRenderer]::DrawText($g, $item.Text, $item.Font, (& $toRect $layout.Status), $fore,
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $item.Text, $boldFont, (& $toRect $layout.Status), $fore,
             ($flags -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
         if ($elapsed) {
             [System.Windows.Forms.TextRenderer]::DrawText($g, $elapsed, $item.Font, (& $toRect $layout.Elapsed), $fore,
                 ($flags -bor [System.Windows.Forms.TextFormatFlags]::Right))
         }
         if ($name) {
-            [System.Windows.Forms.TextRenderer]::DrawText($g, $name, $lvV.Font, (& $toRect $layout.Name), $fore,
+            [System.Windows.Forms.TextRenderer]::DrawText($g, $name, $lvV.Font, (& $toRect $layout.Name), $nameColor,
                 ($flags -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
         }
         if ($agent) {
+            if (-not $item.Selected -and $rank -ne 4) { $fore = Get-AccentColor $agent }
             [System.Windows.Forms.TextRenderer]::DrawText($g, $agent, $lvV.Font, (& $toRect $layout.Agent), $fore,
                 ($flags -bor [System.Windows.Forms.TextFormatFlags]::Right))
         }
         if ($folder) {
-            [System.Windows.Forms.TextRenderer]::DrawText($g, $folder, $lvV.Font, (& $toRect $layout.Folder), $fore,
+            [System.Windows.Forms.TextRenderer]::DrawText($g, $folder, $lvV.Font, (& $toRect $layout.Folder), $secondary,
                 ($flags -bor [System.Windows.Forms.TextFormatFlags]::PathEllipsis))
         }
     }
@@ -5659,7 +5851,7 @@ function Show-HoverTip {
     $text = ''
     if (([string]$script:HoverKey).StartsWith($script:LimitKeyPrefix)) {
         $limit = @($script:LimitStates | Where-Object { $script:LimitKeyPrefix + $_.Agent -ceq $script:HoverKey }) | Select-Object -First 1
-        $text = Get-LimitTipText -State $limit -Now (Get-Date)
+        $text = Get-LimitTipText -State $limit -Now (Get-Date) -Remaining:($script:Vertical -and $miRemaining.Checked)
     }
     else {
         $entry = $null
@@ -5764,6 +5956,15 @@ function Get-LimitKeyAt {
     <# $limitPanel の中の座標 $Point にある行のキー（$script:LimitKeyPrefix と、claude か codex）。行の上でなければ $null #>
     param([System.Drawing.Point]$Point)
     if (-not $limitPanel.Visible -or -not $limitPanel.ClientRectangle.Contains($Point)) { return $null }
+    if ($script:LimitLayout.Compact) {
+        $y = $Point.Y - $script:LimitPadding
+        if ($y -lt 0) { return $null }
+        foreach ($row in $script:LimitLayout.Rows) {
+            $y -= $row.Items.Count * $script:LimitLine
+            if ($y -lt 0) { return $script:LimitKeyPrefix + $row.State.Agent }
+        }
+        return $null
+    }
     $lines = 1
     if ($script:LimitLayout) { $lines = $script:LimitLayout.Lines }
     $index = [int][Math]::Floor(($Point.Y - $script:LimitPadding) / ($script:LimitLine * $lines))
@@ -5788,7 +5989,7 @@ function Update-LimitLayout {
     $rows = @(foreach ($state in $script:LimitStates) {
             $items = @(foreach ($segment in (Get-LimitSegments -State $state -Now $now)) {
                     $item = [pscustomobject]@{
-                        Text = $segment.Text; Level = $segment.Level; Rest = $segment.Rest; Timed = $segment.Timed; Width = (& $measure $segment.Text); RestWidth = 0
+                        Segment = $segment; Text = $segment.Text; Level = $segment.Level; Rest = $segment.Rest; Timed = $segment.Timed; Width = (& $measure $segment.Text); RestWidth = 0
                         Room = (& $measure ($segment.Text -replace ' \d%\z', ' 00%')); RestRoom = 0
                     }
                     if ($segment.Rest) { $item.RestWidth = & $measure $segment.Rest }
@@ -5799,6 +6000,18 @@ function Update-LimitLayout {
             [pscustomobject]@{ State = $state; Items = $items }
         })
     $left = $gap + $nameWidth + $gap
+    if ($script:Vertical) {
+        $count = 0
+        foreach ($row in $rows) { $count += $row.Items.Count }
+        $script:LimitLayout = [pscustomobject]@{
+            Compact = $true; Width = $Width; Rows = $rows; Gap = $gap; NameWidth = $nameWidth; Left = $left
+            LabelWidth = (& $measure 'Fable'); PercentWidth = (& $measure '100%'); TimeWidth = (& $measure '00h00m')
+        }
+        $height = $count * $script:LimitLine + 2 * $script:LimitPadding
+        if ($limitPanel.Height -ne $height) { $limitPanel.Height = $height }
+        $limitPanel.Invalidate()
+        return
+    }
     $choice = Select-LimitLayout -Rows $rows -Left $left -Gap $gap -Width $Width
     $script:LimitLayout = [pscustomobject]@{
         Width = $Width; Lines = $choice.Lines; ShowRest = $choice.ShowRest; Rows = $rows; Gap = $gap; NameWidth = $nameWidth; Left = $left
@@ -5806,6 +6019,78 @@ function Update-LimitLayout {
     $height = $script:LimitLine * $choice.Lines * $rows.Count + 2 * $script:LimitPadding
     if ($limitPanel.Height -ne $height) { $limitPanel.Height = $height }
     $limitPanel.Invalidate()
+}
+
+function Show-CompactLimits {
+    param($Graphics, $Layout)
+    $line = $script:LimitLine
+    $top = $script:LimitPadding
+    $width = $limitPanel.ClientSize.Width - $Layout.Gap
+    $start = $Layout.Left + $Layout.LabelWidth
+    $end = $width - $Layout.PercentWidth
+    $withTime = $end - $start -ge $Layout.TimeWidth
+    if ($withTime) { $end -= $Layout.TimeWidth }
+    $barHeight = [Math]::Max(2, [int]($line / 4)) + [Math]::Max(1, [int]$scale)
+    $drawBar = {
+        param($Brush, [int]$Length)
+        if ($Length -le 0) { return }
+        # 短いバーでも、丸みの分だけ使用率が大きく見えないようにする。
+        $diameter = [Math]::Min($Length, $barHeight)
+        $path = [Drawing.Drawing2D.GraphicsPath]::new()
+        try {
+            $path.AddArc($start, $y, $diameter, $barHeight, 90, 180)
+            $path.AddArc(($start + $Length - $diameter), $y, $diameter, $barHeight, 270, 180)
+            $path.CloseFigure()
+            $Graphics.FillPath($Brush, $path)
+        }
+        finally { $path.Dispose() }
+    }
+    $sub = Get-AccentColor 'idle'
+    $track = if ($script:Palette.Name -eq 'Dark') { [Drawing.Brushes]::DimGray } else { [Drawing.Brushes]::LightGray }
+    $draw = {
+        param($Text, $X, $W, $Color, [switch]$Right)
+        if ($W -le 0 -or -not $Text) { return }
+        $flags = $script:LimitTextFlags -bor [Windows.Forms.TextFormatFlags]::EndEllipsis
+        if ($Right) { $flags = $flags -bor [Windows.Forms.TextFormatFlags]::Right }
+        [Windows.Forms.TextRenderer]::DrawText($Graphics, [string]$Text, $limitPanel.Font,
+            [Drawing.Rectangle]::new($X, $top, $W, $line), $Color, $flags)
+    }
+    foreach ($row in $Layout.Rows) {
+        $agent = Get-AccentColor $row.State.Agent
+        & $draw $row.State.Label $Layout.Gap $Layout.NameWidth $agent
+        foreach ($item in $row.Items) {
+            $segment = $item.Segment
+            if ($null -eq $segment.Used) {
+                & $draw $segment.Text $Layout.Left ($width - $Layout.Left) $sub
+            }
+            else {
+                $value = [Math]::Round([Math]::Max(0.0, [Math]::Min(100.0, [double]$segment.Used)))
+                if ($miRemaining.Checked) { $value = 100 - $value }
+                $color = $agent
+                if ($item.Level -eq 1) { $color = Get-AccentColor 'done' }
+                if ($item.Level -eq 2) { $color = Get-AccentColor 'approval' }
+                if ($row.State.Stale -or $row.State.Failures) { $color = $sub }
+                & $draw $segment.Label $Layout.Left ([Math]::Min($Layout.LabelWidth, $end - $Layout.Left)) $limitPanel.ForeColor
+                if ($end -gt $start) {
+                    $y = $top + [int](($line - $barHeight) / 2)
+                    $brush = [Drawing.SolidBrush]::new($color)
+                    $saved = $Graphics.Save()
+                    try {
+                        $Graphics.SmoothingMode = 'AntiAlias'
+                        $Graphics.PixelOffsetMode = 'Half'
+                        & $drawBar $track ($end - $start)
+                        & $drawBar $brush ([int](($end - $start) * $value / 100))
+                    }
+                    finally { $Graphics.Restore($saved); $brush.Dispose() }
+                }
+                & $draw "$value%" $end $Layout.PercentWidth $color -Right
+                if ($withTime) {
+                    & $draw ($item.Rest -replace '^あと | ', '') ($width - $Layout.TimeWidth) $Layout.TimeWidth $sub -Right
+                }
+            }
+            $top += $line
+        }
+    }
 }
 
 function Show-LimitRows {
@@ -5821,6 +6106,7 @@ function Show-LimitRows {
     try { $Graphics.DrawLine($pen, 0, 0, $limitPanel.Width, 0) } finally { $pen.Dispose() }
     $layout = $script:LimitLayout
     if (-not $layout) { return }
+    if ($layout.Compact) { Show-CompactLimits $Graphics $layout; return }
     $sub = ConvertTo-ThemeColor $p.SubText
     $top = $script:LimitPadding
     foreach ($row in $layout.Rows) {
@@ -5908,6 +6194,12 @@ function Update-ListView {
             @{ Expression = { Get-Rank $_ } }, `
             @{ Expression = { if ($_.Since) { $_.Since } else { [datetime]::MinValue } } })
     Update-CodexNames -Entries $entries
+    $summary = Get-ActionSummary $entries
+    $approvalLabel.Text = "許可待ち $($summary.Approval)"
+    $doneLabel.Text = "完了 $($summary.Done)"
+    $neutral = if ($script:Palette.Name -eq 'Dark') { [Drawing.Color]::White } else { [Drawing.Color]::Black }
+    $approvalLabel.ForeColor = if ($summary.Approval) { Get-AccentColor 'approval' } else { $neutral }
+    $doneLabel.ForeColor = if ($summary.Done) { Get-AccentColor 'done' } else { $neutral }
     $list = Get-ActiveList
     $selectedKey = $null
     if ($list.SelectedItems.Count -gt 0) { $selectedKey = $list.SelectedItems[0].Tag }
@@ -5926,6 +6218,13 @@ function Update-ListView {
             else { $name = Get-HorizontalName -Name $e.Name -Label $label }
             $texts = @((Get-StatusLabel $e), $elapsed, $name, (Get-EntryFolder $e))
             if ($script:Vertical) { $texts += $label }
+            if ($script:Vertical -and $miFolderOnly.Checked) {
+                $leaf = Get-CwdLeaf $e.Cwd
+                if ($leaf) {
+                    $texts[3] = $leaf
+                    if ($e.Remote.EnvName) { $texts[3] = "$($e.Remote.EnvName): $leaf" }
+                }
+            }
             # 行の色はテーマの色の組（Get-ThemePalette）から。実行中は見てほしい行ではないので、太字にしない
             $style = Get-RowStyle -Palette $script:Palette -Entry $e
             $back = [System.Drawing.Color]::Empty
@@ -6013,6 +6312,8 @@ function Update-ListLayout {
     $hide.Visible = $false
     $hide.Items.Clear()
     (Get-ActiveList).Visible = $true
+    $summaryPanel.Visible = $script:Vertical
+    $script:LimitLayout = $null
     Update-ListView
 }
 
@@ -6347,6 +6648,8 @@ $trayMenu.Add_Opening({
         $miLimits.Enabled = $script:LimitsShown -or [bool]$script:ClaudeExe -or [bool](Find-CodexCommand)
         foreach ($mi in $miThemeItems) { $mi.Checked = ([string]$mi.Tag -eq $script:ThemeChoice) }
         $miVertical.Checked = $script:Vertical
+        $miFolderOnly.Enabled = $script:Vertical
+        $miRemaining.Enabled = $script:Vertical
         $miServerIdle.Checked = $script:ServerIdle
         $miDevice.Checked = $script:DeviceExport
         $miServerIdle.Enabled = $script:ShellProbeReady   # 見分けに使う型を作れなければ、選べない
@@ -6426,6 +6729,8 @@ $miDevice.Add_Click({
         try { Sync-DeviceBridge } catch { }
     })
 # 縦表示を切り替えたら、覚えて一覧を入れ替える
+$miFolderOnly.Add_Click({ Update-ListView })
+$miRemaining.Add_Click({ Update-LimitLayout -Width $form.ClientSize.Width })
 $miVertical.Add_Click({
         $script:Vertical = -not $script:Vertical
         try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ Vertical = [int]$script:Vertical }) }
@@ -6744,6 +7049,7 @@ $form.Add_FormClosed({
         # 消さずに終わると、マウスを重ねるまでトレイにアイコンが残る
         $tray.Visible = $false
         $tray.Dispose()
+        $counterFont.Dispose()
         if ($script:AppIcon) { $script:AppIcon.Dispose() }
         if ($script:PollProc -and -not $script:PollProc.HasExited) { try { Stop-ProcessTree -Id $script:PollProc.Id -StartTime $script:PollStartTime } catch { } }
         foreach ($client in @($script:CheckClient, $script:DownloadClient)) { if ($client) { try { $client.Dispose() } catch { } } }

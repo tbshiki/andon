@@ -4,19 +4,59 @@
 
 各色のレンズに猫のシルエットを入れています。赤は毛を逆立てて警戒する猫、黄は軽快に跳ねる猫、緑は丸くなって眠る猫です。
 
-シルエットはレンズの曲面に沿わせ、光沢と各色の透過光を重ねて、レンズに印刷された質感にしています。
+光沢を抑えたチャコールの本体に、赤・黄・ミントグリーンのレンズを重ねています。通知領域では引き続き状態に合わせた色の丸を使います。
 
-- `source/andon.png`: 生成された原画像（1254 × 1254、RGBA）。下の 2 つの元。表示には使わない。
-- `andon-192.png`: README の表示用（192 × 192）。README では幅 96 px で表示し、高 DPI の画面のために 2 倍の大きさにしている。
-- `../andon.ico`: Windows 用。16・20・24・32・40・48・64・96・128・256 px を収録。ウィンドウとショートカットで使用。配るファイルで、`andon.ps1` が同じフォルダから読むので、ルートに置く。
+- `source/andon.png` は透明背景の原画（1254 × 1254、RGBA）です。
+- `andon-192.png` は README 用の画像です。幅 96 px で表示します。
+- `../andon.ico` はウィンドウとショートカット用です。16・20・24・32・40・48・64・96・128・256 px の 10 サイズを 32 ビット DIB で収録しています。
 
-ICO と `andon-192.png` は、原画像を Pillow で縮小して作成しました。通知領域の状態表示には、赤・黄・緑・灰の丸を使います。
-
-`andon-192.png` は、透明な縁に色がにじまないよう、アルファを掛けた状態で縮小しています。作り直すときは、リポジトリのルートで次を実行します。
+原画を差し替えたら、Windows でリポジトリのルートから次のコマンドを実行して両方の画像を再生成します。
 
 ```powershell
-python -c "from PIL import Image; Image.open('assets/source/andon.png').convert('RGBa').resize((192, 192), Image.Resampling.LANCZOS).convert('RGBA').save('assets/andon-192.png', optimize=True)"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\assets\New-AndonIcon.ps1
 ```
+
+## マット仕上げの生成プロンプト
+
+v0.5.0 の `assets/andon-192.png` を参照画像にしました。
+
+```text
+Redesign the attached andon icon as a matte, beautifully simplified Windows desktop utility icon matching a compact dark developer UI. A single centered standalone upright cylindrical industrial stack light, front view. Follow reference composition and preserve exactly the three recognizable dark cat silhouettes printed across the centers: top coral red tier has an alert arched-back bristling cat facing left with raised tail, middle warm golden yellow tier a leaping running cat facing left, bottom soft mint green tier a curled sleeping cat head left. Three thick broad horizontal rounded bands separated by thin charcoal dividers. Make beacon a little broader, about 72 percent of square canvas width, 96 percent height. Softly rounded charcoal graphite top cap, short neck, low wide foot. Flat vector-like graphic with just a hint of matte shading, minimal clean shapes, crisp edges, very readable at small size. Restrained medium-bright colors, not neon. No glossy highlights, no reflections, no inner glow, no chrome, no shine, no white streaks. No text. True transparent background outside silhouette, no floor, no shadow, no tile, no surrounding badge. Square 1:1.
+```
+
+## 台座を外した試作版の生成プロンプト
+
+マット仕上げの画像と、積層灯の参考写真を使いました。緑のレンズの下は本体とほぼ同じ太さの白い筒です。
+
+```text
+Edit image 1, a matte Windows app icon. Use image 2 ONLY to understand the bottom geometry. Keep image 1's charming black silhouettes of three cats, original poses, three broad coral red, amber yellow and mint green bands, matte charcoal rounded top cap and thin dark separators. Replace ALL hardware below the mint band with a smooth matte off-white cylinder AS WIDE AS THE GREEN BAND, continuing the exact vertical sides of the light body straight down to the bottom edge of the square canvas, just like the white cylindrical extension in image 2. This full-width white band is roughly the bottom 20% of the canvas, cropped flush at the bottom. Very thin charcoal seam just under green. No narrow neck, no pole, no foot, no flared base, no box, no cable. Bold compact proportions for a small icon, graphic and clean like Image 1. Transparent background outside the object. Crisp smooth edges. No glow, no text, no shadows outside. Square.
+```
+
+## 黒い筒の現行版の生成プロンプト
+
+最初のマット仕上げの画像を参照し、台座を省いて上下を黒でそろえました。
+
+```text
+Rebuild this Windows application icon as a meticulous clean vector-like matte industrial stack light. Reference for the three black cat poses and colors only. Recompose with corrected geometry. Single centered vertical cylindrical beacon, upright straight-on, precisely symmetrical outer contour, width 61% of square canvas and height 94%, fully visible with transparent air around it. One constant outer diameter all the way down. The top cap AND bottom extension are both the same matte near-black graphite. The bottom is a plain integral black cylinder directly continuing the green lens at full width, about 15% of total height, slightly taller than the top cap (10%). Ends cleanly with gently rounded bottom corners. Absolutely no pedestal, stem, neck, feet, post, flared base, white parts, or mounting hardware. Three equal-height wide lenses with consistent shallow curvature, slim uniform black separators, crisp thin charcoal outer edge. Restrained coral-red, golden amber, soft mint green. No glows, reflections, light spills, loose pixels, or cast shadow. On each lens a carefully designed single dark cat pictogram, centered optically with generous breathing room (at least 12% of the lens height empty above and below each silhouette). Top alert arched cat facing left with one raised bushy tail, middle springing cat facing left with a long curved tail and naturally extended paws, bottom peacefully sleeping curled cat with closed eyes, tucked paws, one tail wrapping around its body. Simple anatomical clean curves, no stray limbs. Keep these three cat poses distinct. No text or branding. Polished matte black hardware with subtle rim for dark-mode legibility. Clean transparent background, crisp single isolated silhouette. Square canvas.
+```
+
+### 下端の調整
+
+黒い筒の底面を見せず、左右の輪郭がそのまま画像の下端まで続くようにしました。
+
+```text
+Precise single change to the supplied icon. The bottom black cylinder must extend OFF the bottom of the canvas, cropped by the frame. Keep the top 88% of this image unchanged. In the last 12%, simply continue the dark graphite cylinder's perfectly vertical left and right edges STRAIGHT DOWN at the SAME FULL WIDTH through the final pixel row. The object continues below the image. Both side walls intersect the canvas bottom vertically. At the very last pixel row the central 52 percent of pixels must still be solid charcoal. Absolutely NO visible base, NO rounded bottom corners, NO bottom curve, NO bottom rim, NO outline across the bottom, NO margin below. Keep the entire left and right margins transparent as in input. Preserve identical scale, alignment, matte black cap, three colored lenses and all three exact cat silhouettes. No pedestal, no narrow pole, no other changes. Transparent background. Square.
+```
+
+### 赤いレンズの上端の調整
+
+赤いレンズの上端も黄・緑と同じように両端が上がる向きにし、弧が浅い案（画像 1）と深い案（画像 2）を参照して仕上げました。
+
+```text
+Make the upper edge of the RED band of the first icon exactly match the shallow curve of the upper edge of the GREEN band in that same icon. This means increase the sag VERY SLIGHTLY from image 1. Image 2 is the overly curved version, do NOT use that much curve. Only interpolate the very narrow black seam above red: target 70 percent of image 1 plus 30 percent of image 2. It dips down in the center with the same subtle shallow elliptical arc as the other two separators, extending to the same depth relative to the ends. The red band begins at y=211 near each edge, y=221 at center. Keep the black cap, colored bands, all cat art, body, framing, scale and transparent background of first image identical. Bottom full-width charcoal extension goes off canvas. One isolated icon, transparent square PNG.
+```
+
+## 旧版の生成記録
 
 ## 生成プロンプト
 

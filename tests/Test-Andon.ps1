@@ -5586,6 +5586,23 @@ Assert-Equal "$(& $lmChoice @((New-TestLimitRow '40,70, 40,70,')) 250),$(& $lmCh
 $lmRowNote = New-TestLimitRow '40,70,a 40,70,b 60,90,n,note'
 Assert-Equal (@(432, 431, 196, 195 | ForEach-Object { & $lmChoice @($lmRowNote) $_ }) -join ',') '1True,2True,2True,1False' 'いつの値かの文は、1 段に入らなければ 2 段にする。2 段で入らなくても、5h と 7d の残り時間は省かない'
 
+Write-Host '== 縦表示の集計'
+$approvalEntry = @{ Status = 'waiting'; WaitingFor = 'approval' }
+$summaryEntries = @(
+    $approvalEntry
+    @{ Kind = 'codex'; Status = 'waiting'; WaitingFor = 'permission prompt' }
+    @{ Status = 'waiting'; WaitingFor = 'input needed' }
+    @{ Status = 'busy' }
+    @{ Status = 'idle'; Unread = $true; Ignored = $true }
+    @{ Status = 'idle'; Unread = $true }
+    @{ Status = 'shell'; Unread = $true }
+)
+$counts = Get-ActionSummary $summaryEntries
+Assert-Equal "$($counts.Approval),$($counts.Done)" '2,2' '許可待ちと未読の完了だけを別々に数える'
+foreach ($entry in $summaryEntries) { Set-EntrySeen $entry }
+$counts = Get-ActionSummary $summaryEntries
+Assert-Equal "$($counts.Approval),$($counts.Done)" '0,0' '確認済みの許可待ちと既読の完了は数えない'
+
 Write-Host '== リミット: 下端の行を描く、つなぎ込み'
 $limitPanel = New-Object System.Windows.Forms.Panel
 try {
@@ -5695,8 +5712,32 @@ try {
     $keys = @(2, 3, 22, 23, 42, 43 | ForEach-Object { [string](Get-LimitKeyAt (New-Object System.Drawing.Point(10, $_))) }) -join ','
     Assert-Equal $keys ',#limit:claude,#limit:claude,#limit:codex,#limit:codex,' 'マウスの場所から、どの行の上かを決める'
     Assert-Equal ([string](Get-LimitKeyAt (New-Object System.Drawing.Point(-1, 10)))) '' '行の外では、何も出さない'
+    foreach ($fn in 'Get-AccentColor', 'Show-CompactLimits') { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
+    $script:Vertical = $true
+    $limitPanel.Width = 273
+    Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' 6 $null), (New-TestWindow '7d' '週' 20 $null), (New-TestWindow 'Fable' 'Fable' 14 $null)) -Now $lmNow
+    $script:LimitStates = @($a, $b)
+    Update-LimitLayout -Width 273
+    Assert-Equal $limitPanel.Height 86 '縦表示はモデル別も含めて枠ごとに 1 行、上下に 3px'
+    Assert-Equal (Get-LimitKeyAt ([Drawing.Point]::new(10, 62))) '#limit:claude' 'モデル別の最終行も Claude'
+    Assert-Equal (Get-LimitKeyAt ([Drawing.Point]::new(10, 63))) '#limit:codex' '次の行から Codex'
+    Assert-True ((Get-LimitTipText $a $lmNow -Remaining).Contains('5 時間: 94%')) '残量表示では詳細も残量にする'
+    $bmp = [Drawing.Bitmap]::new(273, 86)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    try {
+        $miRemaining = @{ Checked = $false }
+        Show-LimitRows $g
+        $mid = [int](($script:LimitLayout.Left + $script:LimitLayout.LabelWidth + 273 - $script:LimitLayout.Gap - $script:LimitLayout.PercentWidth - $script:LimitLayout.TimeWidth) / 2)
+        $usedPixel = $bmp.GetPixel($mid, 13).ToArgb()
+        $miRemaining.Checked = $true
+        Show-LimitRows $g
+        Assert-True ($usedPixel -ne $bmp.GetPixel($mid, 13).ToArgb()) '6% と残量 94% でバー中央の色が変わる'
+    }
+    finally { $g.Dispose(); $bmp.Dispose() }
 }
 finally {
+    $script:Vertical = $false
+    foreach ($fn in 'Get-AccentColor', 'Show-CompactLimits') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
     $limitPanel.Dispose()
     foreach ($fn in 'ConvertTo-ThemeColor', 'Get-LimitKeyAt', 'Update-LimitLayout', 'Show-LimitRows') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
     $script:LimitStates = @()
