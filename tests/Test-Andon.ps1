@@ -3212,7 +3212,15 @@ foreach ($name in 'agent_id', 'agent_type') {
     Assert-Equal "$($childAsk.Status)|$($childAsk.Agent)|$((ConvertTo-CodexSession $childAsk).Agent)" 'waiting|True|True' "サブエージェントの許可要求に印を付ける（$name）"
     Assert-True (-not (ConvertTo-Json $childAsk).Contains('child-secret')) "サブエージェントの ID や種類は書かない（$name）"
 }
-Assert-Equal (Merge-AndonCodexState $childAsk $model 11 $null).Agent $false '親が進んだら、印を外す'
+# サブエージェントのイベントのターンの ID は、親のものと違う。親のターンを残さないと、親が進んでも「許可要求」が消えない
+$childEvent = ConvertFrom-AndonCodexHookEvent (New-HookPayload 'PermissionRequest' -Turn 'child-turn' -Extra @{ agent_id = 'child' })
+$parentBusy = Merge-AndonCodexState $null (New-HookEvent 'UserPromptSubmit') 5 $hostInfo
+$childAsk = Merge-AndonCodexState $parentBusy $childEvent 10 $null
+Assert-Equal "$($childAsk.Status)|$($childAsk.Agent)|$($childAsk.Turn)" 'waiting|True|t1' 'サブエージェントの許可要求で、親のターンの ID を上書きしない'
+$parentNext = Merge-AndonCodexState $childAsk $model 11 $null
+Assert-Equal "$($parentNext.Status)|$($parentNext.Agent)|$($parentNext.Turn)" 'busy|False|t1' '親が進んだら、サブエージェントの許可要求を解き、印を外す'
+Assert-Equal (Merge-AndonCodexState $childAsk (New-HookEvent 'PreModelRequest' 'child-turn') 11 $null) $null 'サブエージェントのターンの ID では解かない'
+Assert-Equal (Merge-AndonCodexState $null $childEvent 10 $hostInfo).Turn '' '親のターンが分からなければ、サブエージェントのものを親のものとして書かない'
 Assert-Equal (ConvertTo-CodexSession ([pscustomobject]@{ SessionId = 's1'; Status = 'waiting'; At = 1 })).Agent $false '印のない記録（前の版の hook が書いたもの）は、親のものとして扱う'
 $finished = Merge-AndonCodexState $wait (New-HookEvent 'Stop') 12 $null
 Assert-Equal (Merge-AndonCodexState $finished $model 13 $null) $null '推論イベントで完了を取り消さない'

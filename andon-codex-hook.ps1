@@ -322,7 +322,8 @@ function Merge-AndonCodexState {
     elseif ($HostInfo) { $hostPid = [int]$HostInfo.Pid; $hostStart = [long]$HostInfo.Start; $hostKind = [string]$HostInfo.Kind }
     $cwd = $Event.Cwd
     if (-not $cwd -and $Current) { $cwd = [string]$Current.Cwd }
-    $turn = $Event.Turn
+    # サブエージェントのイベントのターンの ID は、親のものと違う。書くと、親の次の推論（ModelRequest）が別のターンに見えて、解けなくなる
+    $turn = if ($Event.Agent) { '' } else { $Event.Turn }
     if (-not $turn -and $Current) { $turn = [string]$Current.Turn }
     return [pscustomobject][ordered]@{
         SessionId = $Event.SessionId; Status = $Event.Status; WaitingFor = $Event.WaitingFor; Done = $Event.Done
