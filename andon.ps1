@@ -577,30 +577,62 @@ function Get-AlertLevel {
     return 'none'
 }
 
+function Limit-NoticeText {
+    <# 通知の文を $Max 文字までに縮める。縮めたら、末尾を「…」にする。絵文字など、2 つの char で 1 文字のものは途中で切らない #>
+    param([string]$Text, [int]$Max)
+    if ($Text.Length -le $Max) { return $Text }
+    $keep = $Max - 1
+    if ([char]::IsHighSurrogate($Text[$keep - 1])) { $keep-- }
+    return $Text.Substring(0, $keep) + '…'
+}
+
+function Get-NoticeHeadline {
+    <# 通知に出す、1 件のセッションの状態と名前（「許可待ち · api-refactor」）。状態は一覧と同じ言葉にする。
+       名前がなければ、一覧と同じくフォルダの名前。改行は、行が増えないように空白にする #>
+    param($Entry)
+    $name = Get-VerticalName -Name $Entry.Name -Cwd $Entry.Cwd
+    if (-not $name) { $name = [string]$Entry.Key }
+    return '{0} · {1}' -f (Get-StatusLabel $Entry), ($name -replace '\s+', ' ').Trim()
+}
+
+function Get-NoticeTool {
+    <# 通知に出す、セッションの種類 #>
+    param($Entry)
+    if ((Get-SessionAgent $Entry) -eq 'codex') { return 'Codex' }
+    return 'Claude Code'
+}
+
 function Get-AlertNotice {
     <# 時刻 $Now に新しく待ち・完了になったセッションから、通知の題・本文と、クリックで開くセッションを作る。なければ $null。
+       題は、クリックで開く先頭のセッションの状態と名前。本文は、1 件なら種類とフォルダの名前（題の名前と同じなら種類だけ）、
+       2 件以上なら残りのセッションを $MaxLines 件まで並べる（D-267）。
        $Quiet（キー -> $true）にあるセッションは、通知に載せない（グループの設定が「表示するだけ」のもの。Get-QuietKeys。D-156） #>
     param([object[]]$Entries, [datetime]$Now, [int]$MaxLines = 3, [hashtable]$Quiet = $null)
     $hits = @($Entries | Where-Object { $_.AlertAt -eq $Now -and (Get-Rank $_) -le 1 -and -not ($Quiet -and $Quiet.ContainsKey([string]$_.Key)) } |
             Sort-Object @{ Expression = { Get-Rank $_ } }, @{ Expression = { $_.Key } })
     if ($hits.Count -eq 0) { return $null }
-    $lines = foreach ($e in ($hits | Select-Object -First $MaxLines)) {
-        $title = $e.Name
-        if (-not $title -and $e.Cwd) { $title = Split-Path -Leaf $e.Cwd }
-        if (-not $title) { $title = $e.Key }
-        '{0}: {1}' -f (Get-StatusLabel $e), $title
+    $first = $hits[0]
+    $rest = @($hits | Select-Object -Skip 1)
+    $more = ''
+    if ($rest.Count -eq 0) {
+        $folder = Get-CwdLeaf $first.Cwd
+        if ($folder -eq (Get-VerticalName -Name $first.Name -Cwd $first.Cwd)) { $folder = '' }
+        $text = Get-HorizontalName -Name $folder -Label (Get-NoticeTool $first)
     }
-    if ($hits.Count -gt $MaxLines) { $lines = @($lines) + ('ほか {0} 件' -f ($hits.Count - $MaxLines)) }
-    $text = @($lines) -join "`n"
-    if ($text.Length -gt 250) { $text = $text.Substring(0, 249) + '…' }   # 通知の本文は 255 文字まで
-    # 題は、先頭のセッションで決める（Claude Code か Codex か）
-    $tool = 'Claude Code'
-    if ((Test-CodexKey $hits[0].Key) -or $hits[0].Agent -eq 'codex') { $tool = 'Codex' }
-    $heading = "$tool が完了しました"
-    if ((Get-Rank $hits[0]) -eq 0) { $heading = "$tool が待っています" }
-    if ($hits[0].Kind -eq 'codex' -and $hits[0].WaitingFor -eq 'permission prompt' -and $hits[0].Status -eq 'waiting') { $heading = 'Codex が許可を求めました' }
-    if (Test-EntryError $hits[0]) { $heading = 'Codex でエラーが起きました' }
-    return [pscustomobject]@{ Title = $heading; Text = $text; Key = $hits[0].Key }
+    else {
+        $more = '（ほか {0} 件）' -f $rest.Count
+        $lines = @(foreach ($e in ($rest | Select-Object -First $MaxLines)) {
+                '{0}（{1}）' -f (Limit-NoticeText (Get-NoticeHeadline $e) 60), (Get-NoticeTool $e)
+            })
+        if ($rest.Count -gt $MaxLines) { $lines += '…' }
+        $text = $lines -join "`n"
+    }
+    # Windows の通知は、題が 63 文字、本文が 255 文字まで。題は、名前のほうを縮めて「ほか N 件」を残す
+    return [pscustomobject]@{
+        Title = (Limit-NoticeText (Get-NoticeHeadline $first) (63 - $more.Length)) + $more
+        Text  = Limit-NoticeText $text 250
+        Key   = $first.Key
+    }
 }
 
 function Get-PendingFlashKeys {
