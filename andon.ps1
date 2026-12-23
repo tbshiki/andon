@@ -13,6 +13,9 @@
     ほかの値は使わない。同じ場所にある *.key には触れない。
 
     Codex（OpenAI の Codex CLI）のセッションも出す。Codex の状態は、Codex の hooks で受け取る。トレイのメニューの
+    「Claude の圧縮を「完了」にしない」で、Claude Code の settings.json に andon の hook（andon-claude-hook.ps1）を足したり
+    消したりする（ほかの設定は変えない）。hook は、会話の圧縮の前と後の時刻を %LOCALAPPDATA%\andon\claude に書き、andon は、
+    待機のセッションが圧縮のあいだだけ実行中になっても、完了として知らせない。
     「Codex の状態を出す」で、~/.codex/hooks.json に andon の hook（andon-codex-hook.ps1）を足したり消したりする
     （ほかの hook は変えない）。hook は、セッションごとの状態を %LOCALAPPDATA%\andon\codex に書き、andon は、そのフォルダの
     ファイル名と更新時刻を見て、変わったら読む。andon は Codex のプロセスにも、Codex のサーバー（デーモン）にも繋がない。
@@ -189,6 +192,9 @@ function New-StateEntry {
         # 行の右クリックで「無視する」にしたか（Ignored。戻すか、セッションが終わるまで続く。D-256）と、開くかウィンドウを見るかして
         # 確認した待ち・エラー（Seen。そのときの状態の印（Get-EntryMark）を覚え、状態が変わったら効かなくなる。空は、していない。D-253）
         Ignored = $false; Seen = ''
+        # 最後に、実行中でないと分かった時刻（IdleSeenAt）と、待機か shell から実行中になる前の控え（BusyFrom。Update-SessionState）。
+        # その実行中が会話の圧縮だけだったと分かったら、控えに戻す（D-258）。CompactUsed は、終わったと分かった圧縮の前の時刻（同じ記録を、次の実行中に当てない）
+        IdleSeenAt = $null; BusyFrom = $null; CompactUsed = [long]0
     }
     if ($entry.Unread) { $entry.AlertAt = $Now }
     return $entry
@@ -216,6 +222,44 @@ function Set-EntryStatus {
     $Entry.Since = $Now
     $Entry.Unread = $false   # busy に戻った = 誰かが応答した。waiting -> idle は手元で拒否した場合
     return $false
+}
+
+function Test-CompactionStart {
+    <# 会話の圧縮の記録（$Record。Pre と Post は UTC の Ticks。andon-claude-hook.ps1 が書く）が、$From（実行中になる前の控え）の
+       実行中の始まりに当たるか。圧縮の前の時刻が、最後に実行中でないと分かった時刻（取り直しにかかる分として 5 秒まで前）から、
+       実行中と分かった時刻（2 秒まで後）のあいだにあること。ターンの途中で起きた圧縮と、前の圧縮の記録は当たらない #>
+    param($Record, $From)
+    if (-not $Record -or -not $From -or $null -eq $From.IdleSeenAt) { return $false }
+    $pre = [long]$Record.Pre
+    if ($pre -le 0 -or $pre -le [long]$From.Used) { return $false }
+    return $pre -ge $From.IdleSeenAt.ToUniversalTime().AddSeconds(-5).Ticks -and $pre -le $From.BusySeenAt.ToUniversalTime().AddSeconds(2).Ticks
+}
+
+function Test-CompactionHold {
+    <# 実行中のセッションを、圧縮の途中として、前の状態のまま見せるか。圧縮の後の記録がまだなければ、圧縮の前から 2 分まで（見た圧縮は 35 秒ほど。後の記録が届かないまま利用者のターンが続いているときに、待機のまま見せ続けない）。
+       後の記録があれば、そこから 5 秒まで（それより長く実行中なら、利用者のターンが続いている） #>
+    param($Record, $From, [datetime]$Now)
+    if (-not (Test-CompactionStart $Record $From)) { return $false }
+    $ticks = $Now.ToUniversalTime().Ticks
+    if ([long]$Record.Post -ge [long]$Record.Pre) { return $ticks -le [long]$Record.Post + 5 * [TimeSpan]::TicksPerSecond }
+    return $ticks -le [long]$Record.Pre + 120 * [TimeSpan]::TicksPerSecond
+}
+
+function Test-CompactionDone {
+    <# 実行中でなくなったセッションの、その実行中が、圧縮だけだったか。圧縮の後の記録があり、そこから 5 秒以内に実行中で
+       なくなったときだけ $true。言い切れないとき（後の記録がない、5 秒より後）は $false にして、完了として知らせる（D-258） #>
+    param($Record, $From, [datetime]$Now)
+    if (-not (Test-CompactionStart $Record $From)) { return $false }
+    if ([long]$Record.Post -lt [long]$Record.Pre) { return $false }
+    return $Now.ToUniversalTime().Ticks -le [long]$Record.Post + 5 * [TimeSpan]::TicksPerSecond
+}
+
+function Restore-EntryBusyFrom {
+    <# 実行中になる前の控え（BusyFrom）の状態に戻す。未読の完了は、未読のまま、経過も前から数える #>
+    param($Entry)
+    $from = $Entry.BusyFrom
+    if (-not $from) { return }
+    $Entry.Status = $from.Status; $Entry.Since = $from.Since; $Entry.Unread = $from.Unread; $Entry.AlertAt = $from.AlertAt
 }
 
 function Get-SessionFileStatus {
@@ -273,8 +317,10 @@ function Update-SessionState {
        $SessionsDir（Claude Code の sessions フォルダ）を渡すと、busy のセッションは、そのファイルの status が
        ちょうど shell なら shell にする（Get-SessionFileStatus。D-167）。
        shell だったセッションのファイルが一瞬読めないだけで busy に戻すと、次に読めたときに、同じ完了をもう一度知らせてしまう。
-       そのため、shell だったセッションだけ、20 ミリ秒おきに 3 回まで読み直す。それでも読めなければ busy のままにする（D-235） #>
-    param([object[]]$Sessions, [datetime]$Now, [string]$SessionsDir = '')
+       そのため、shell だったセッションだけ、20 ミリ秒おきに 3 回まで読み直す。それでも読めなければ busy のままにする（D-235）。
+       $Compactions（セッションの ID から、会話の圧縮の記録を引く表。Read-AndonClaudeCompactions）を渡すと、待機か shell の
+       セッションが圧縮のあいだだけ busy になったときに、前の状態のまま見せ、完了として知らせない（D-258） #>
+    param([object[]]$Sessions, [datetime]$Now, [string]$SessionsDir = '', [hashtable]$Compactions = $null)
     $alert = $false
     $alive = @{}
     foreach ($s in $Sessions) {
@@ -301,12 +347,45 @@ function Update-SessionState {
             }
             if ($fileStatus -ceq 'shell') { $status = 'shell' }
         }
+        $raw = $status
+        if ($entry) {
+            $record = $null
+            $sessionId = [string](Get-JsonValue $s 'sessionId')
+            if ($Compactions -and $sessionId -and $Compactions.ContainsKey($sessionId)) { $record = $Compactions[$sessionId] }
+            if ($raw -ceq 'busy') {
+                if (-not $entry.BusyFrom -and ($entry.Status -ceq 'idle' -or $entry.Status -ceq 'shell')) {
+                    $entry.BusyFrom = [pscustomobject]@{
+                        Status = $entry.Status; Since = $entry.Since; Unread = $entry.Unread; AlertAt = $entry.AlertAt
+                        IdleSeenAt = $entry.IdleSeenAt; BusySeenAt = $Now; Used = $entry.CompactUsed
+                    }
+                }
+                # 圧縮の途中なら、前の状態のまま見せる。記録が、実行中と分かったあとに届いたときは、ここで前の状態に戻す。
+                # 前の状態のまま見せているあいだに既読にしたものを、未読に戻さないよう、戻すのは実行中にしていたときだけ
+                if ($entry.BusyFrom -and (Test-CompactionHold $record $entry.BusyFrom $Now)) {
+                    if ($entry.Status -ceq 'busy') { Restore-EntryBusyFrom $entry }
+                    $status = $entry.Status
+                }
+            }
+            else {
+                if ($entry.BusyFrom -and ($raw -ceq 'idle' -or $raw -ceq 'shell')) {
+                    if (Test-CompactionDone $record $entry.BusyFrom $Now) {
+                        if ($entry.Status -ceq 'busy') { Restore-EntryBusyFrom $entry }
+                    }
+                    # 前の状態のまま見せていたが、圧縮だけだったと言い切れない。実行中だったことにして、下で完了として知らせる
+                    elseif ($entry.Status -cne 'busy') { $entry.Status = 'busy' }
+                }
+                $entry.BusyFrom = $null
+                # 終わった圧縮の記録は、使い済みにする（圧縮のすぐあとに送ったプロンプトの実行中に、同じ記録を当てない）
+                if ($record -and [long]$record.Post -ge [long]$record.Pre) { $entry.CompactUsed = [long]$record.Pre }
+            }
+        }
         if (-not $entry) {
             $entry = New-StateEntry -Key $key -Status $status -StartedAt $startedAt -Now $Now
             $script:State[$key] = $entry
             if ($entry.Unread) { $alert = $true }
         }
         elseif (Set-EntryStatus -Entry $entry -Status $status -Now $Now) { $alert = $true }
+        if ($raw -cne 'busy') { $entry.IdleSeenAt = $Now }
         $entry.Cwd = [string](Get-JsonValue $s 'cwd')
         $entry.Name = Get-SessionName -Name ([string](Get-JsonValue $s 'name')) -Cwd $entry.Cwd
         $entry.Kind = [string](Get-JsonValue $s 'kind')
@@ -1402,11 +1481,11 @@ function Get-QuietKeys {
 
 function Clear-GroupUnread {
     <# 「表示しない」から戻したグループ（$Group）の、隠していたあいだに完了したセッションを既読にする（待機として出す。D-161 の 5）。
-       待ちとエラーは今の状態なので、そのまま（赤く出す）。既読にしたものがあれば $true #>
+       待ちとエラーは今の状態なので、そのまま（赤く出す）。無視した行も、そのまま（戻したときに完了として出す）。既読にしたものがあれば $true #>
     param([object[]]$Entries, [string]$Group)
     $changed = $false
     foreach ($e in @($Entries)) {
-        if ($null -eq $e -or (Get-EntryGroup $e) -ne $Group -or (Test-EntryAsking $e) -or -not $e.Unread) { continue }
+        if ($null -eq $e -or (Get-EntryGroup $e) -ne $Group -or (Test-EntryAsking $e) -or (Test-EntryIgnored $e) -or -not $e.Unread) { continue }
         $e.Unread = $false
         $changed = $true
     }
@@ -3187,6 +3266,10 @@ function Update-OrcaRemoteState {
             $entry.AlertAt = $Now
             $alert = $true
         }
+        elseif ($entry.Status -eq 'waiting' -and $s.Status -eq 'waiting' -and $entry.CodexAt -ne $s.At) {
+            # 取りに行く間隔が長いあいだに、答えて、同じ待ちにもう一度なった。前の待ちの確認済みを、次の待ちに持ち越さない
+            $entry.Seen = ''
+        }
         elseif (Set-EntryStatus -Entry $entry -Status $s.Status -Now $Now) {
             # 完了でない idle（中断した done など）に変わったときは、知らせない
             if ($s.Status -eq 'idle' -and -not $s.Done) { $entry.Unread = $false; $entry.AlertAt = $null }
@@ -3541,6 +3624,20 @@ $script:SessionsDir = Join-Path (Get-ClaudeConfigDir) 'sessions'
 # Codex の hook が書く記録のフォルダ。hook のスクリプトがなければ、Codex のセッションを出さない
 $script:CodexStateDir = $null
 if ($script:CodexHookLoaded) { $script:CodexStateDir = Get-AndonCodexStateDir }
+
+# 会話の圧縮の記録（D-258）。Claude Code の settings.json を扱う関数と、記録の場所は、hook のスクリプトにある。
+# 読めなければ、トレイのメニューの項目を出さず、記録も読まない（圧縮は、これまでどおり完了として知らせる）
+$script:ClaudeHookScript = Join-Path $PSScriptRoot 'andon-claude-hook.ps1'
+$script:ClaudeHookLoaded = $false
+$script:ClaudeStateDir = $null
+if (Test-Path -LiteralPath $script:ClaudeHookScript -PathType Leaf) {
+    try {
+        . $script:ClaudeHookScript
+        $script:ClaudeStateDir = Get-AndonClaudeStateDir
+        $script:ClaudeHookLoaded = $true
+    }
+    catch { $script:ClaudeHookLoaded = $false; $script:ClaudeStateDir = $null }
+}
 
 # 通知の送り元を、PowerShell ではなく andon と表示させる。Windows はトレイの通知の送り元を、プロセスのアプリ ID
 # （AppUserModelID）から決める。ID は、andon のウィンドウを作る前に付けなければならない。
@@ -4082,6 +4179,32 @@ function Set-CodexHooksEnabled {
     }
 }
 
+function Get-ClaudeSettingsPath { return Join-Path (Get-AndonClaudeHome) 'settings.json' }
+
+function Set-ClaudeCompactHookEnabled {
+    <# トレイのメニューの「Claude の圧縮を「完了」にしない」。Claude Code の settings.json に andon の hook（会話の圧縮の前と後に
+       動くもの）を足す（$Enabled）か、消す（D-257、D-258）。足す前に、何を書くかを示して確かめる。消したら、hook が書いた記録も消す。
+       settings.json を読めないときなどは、例外 #>
+    param([bool]$Enabled)
+    $path = Get-ClaudeSettingsPath
+    if ($Enabled) {
+        $ask = "Claude Code の設定（$path）に、andon の hook を 2 つ足します（会話の圧縮の前に動く PreCompact と、後に動く PostCompact）。`n`n" +
+        "・待機しているセッションが、会話の圧縮のあいだだけ実行中になっても、「完了」として知らせなくなります。`n" +
+        "・hook は、セッションの ID と、圧縮の前と後の時刻、圧縮のきっかけ（手動か自動か）だけを、$($script:ClaudeStateDir) に書きます。会話の中身は書きません。`n" +
+        "・ほかの設定は変えません。書き換える前の写しを、settings.json.andon-backup に残します。`n" +
+        "・圧縮のたびに、PowerShell が 2 回動きます（1 回 1 秒ほど）。`n`n" +
+        '足しますか？'
+        $answer = [System.Windows.Forms.MessageBox]::Show($ask, 'andon', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        Set-AndonClaudeHooks -Enabled $true -Path $path -ScriptPath $script:ClaudeHookScript
+        return
+    }
+    Set-AndonClaudeHooks -Enabled $false -Path $path
+    if ($script:ClaudeStateDir -and [IO.Directory]::Exists($script:ClaudeStateDir)) {
+        foreach ($f in [IO.Directory]::GetFiles($script:ClaudeStateDir, '*.json')) { try { [IO.File]::Delete($f) } catch { } }
+    }
+}
+
 function Invoke-Alert {
     <# 時刻 $Now に新しく待ち・完了になったセッションを、点滅と通知で知らせる。andon が前面にあれば知らせない。
        Claude と Codex が同じ回に知らせたときは、後の通知が前の通知を置き換え、両方のセッションを載せる。
@@ -4312,6 +4435,9 @@ $sepSettings = New-Object System.Windows.Forms.ToolStripSeparator
 $miLogon = New-Object System.Windows.Forms.ToolStripMenuItem('ログオン時に起動')
 [void]$trayMenu.Items.Add($miLogon)
 # Codex の hooks に andon の hook を入れ外しする（D-110）。hook のスクリプトがなければ出さない。Codex を使っていなければ灰色
+$miCompact = New-Object System.Windows.Forms.ToolStripMenuItem('Claude の圧縮を「完了」にしない')
+$miCompact.Visible = $script:ClaudeHookLoaded
+[void]$trayMenu.Items.Add($miCompact)
 $miCodex = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の状態を出す')
 [void]$trayMenu.Items.Add($miCodex)
 $miRepair = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を修復する')
@@ -5062,7 +5188,12 @@ function Switch-AndonWindow {
 
 function Set-AllRead {
     # 無視した行は、そのまま（戻したときに、無視していたあいだの完了が分かる）。待ち・エラーは、確認済みにする
-    foreach ($e in $script:State.Values) { if (-not (Test-EntryIgnored $e)) { Set-EntrySeen -Entry $e } }
+    # 「表示しない」で隠している待ち・エラーも、そのまま（見えていないものを確認済みにしない。戻したときに赤く出す）
+    foreach ($e in $script:State.Values) {
+        if (Test-EntryIgnored $e) { continue }
+        if ((Test-EntryAsking $e) -and (Get-EntryMode -Entry $e -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode) -le 0) { continue }
+        Set-EntrySeen -Entry $e
+    }
     Update-ListView
 }
 
@@ -5398,6 +5529,13 @@ $trayMenu.Add_Opening({
             $miCodex.Enabled = $codexUsed
             $miCodex.Checked = $codexOn
         }
+        # 圧縮の hook も、settings.json に andon の hook があるかを、そのまま設定として使う
+        if ($script:ClaudeHookLoaded) {
+            $compactOn = $false
+            try { $compactOn = Test-AndonClaudeHooks (Read-AndonClaudeSettingsFile -Path (Get-ClaudeSettingsPath)) }
+            catch { $compactOn = $false }
+            $miCompact.Checked = $compactOn
+        }
         foreach ($mi in $miThemeItems) { $mi.Checked = ([string]$mi.Tag -eq $script:ThemeChoice) }
         $miVertical.Checked = $script:Vertical
         $miServerIdle.Checked = $script:ServerIdle
@@ -5564,6 +5702,17 @@ $miCodex.Add_Click({
             $tray.ShowBalloonTip(10000, $what, $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
         }
     })
+$miCompact.Add_Click({
+        $enable = -not $miCompact.Checked
+        try { Set-ClaudeCompactHookEnabled -Enabled $enable }
+        catch {
+            $what = 'Claude Code の設定から andon の hook を消せませんでした'
+            if ($enable) { $what = 'Claude Code の設定に andon の hook を足せませんでした' }
+            $script:NoticeKey = $null   # この通知のクリックでは、何も開かない
+            $script:NoticeUpdate = $false
+            $tray.ShowBalloonTip(10000, $what, $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
+        }
+    })
 $miExit.Add_Click({
         $script:Exiting = $true
         $form.Close()
@@ -5690,7 +5839,12 @@ $timer.Add_Tick({
                 $script:PollTask = $null
                 $script:PollProc.Dispose()
                 $script:PollProc = $null
-                $alert = Update-SessionState -Sessions (ConvertFrom-SessionJson $json) -Now $now -SessionsDir $script:SessionsDir
+                # 会話の圧縮の記録（andon の hook が書いたもの）。読めなければ、ないものとして続ける
+                $compactions = $null
+                if ($script:ClaudeStateDir) {
+                    try { $compactions = Read-AndonClaudeCompactions -Dir $script:ClaudeStateDir -Now $now } catch { $compactions = $null }
+                }
+                $alert = Update-SessionState -Sessions (ConvertFrom-SessionJson $json) -Now $now -SessionsDir $script:SessionsDir -Compactions $compactions
                 foreach ($e in $script:State.Values) {
                     # 起動引数は変わらないので、新しいセッションだけ 1 回見る。取れなければ普通のセッションとして扱う
                     if ($null -eq $e.Sdk) { $e.Sdk = Test-SdkCommandLine (Get-ProcessCommandLine -Id $e.Key) }
@@ -5714,6 +5868,8 @@ $timer.Add_Tick({
             }
 
             $sig = if ($script:ClaudeExe) { Get-SessionSignature -Path $script:SessionsDir } else { '' }
+            # 圧縮の記録が変わったときも、すぐ取り直す（圧縮の終わりを、5 秒以内に見るため）
+            if ($sig -and $script:ClaudeStateDir) { $sig += '#' + (Get-SessionSignature -Path $script:ClaudeStateDir) }
             if (Test-ClaudePollDue $script:ClaudeExe $sig $script:LastSignature $now $script:NextPoll) {
                 $script:LastSignature = $sig
                 Start-Poll

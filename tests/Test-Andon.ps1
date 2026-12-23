@@ -4765,6 +4765,339 @@ else {
 $ErrorActionPreference = $savedPreference
 
 # ---------------------------------------------------------------------------
+Write-Host '== Claude Code の hook（andon-claude-hook.ps1）: settings.json を、文字のまま書き換える'
+. (Join-Path $root 'andon-claude-hook.ps1')
+$chScript = 'C:\Users\placeholder\日本語\andon\andon-claude-hook.ps1'
+$chPs = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+# ほかのアプリの hook、空の配列とオブジェクト、要素が 1 つの配列、日本語、日付の形の文字、引用符や括弧を含む文字のある設定
+$chUser = @'
+{
+  "model": "x",
+  "note": "日本語 <a> & 'b' 2026-01-02T03:04:05Z",
+  "tricky": "a\\\"}]{[ ,: andon",
+  "empty": [],
+  "none": {},
+  "one": [1],
+  "hooks": {
+    "PostCompact": [
+      {
+        "hooks": [
+          { "type": "command", "command": "other-app post" }
+        ]
+      }
+    ],
+    "Stop": [
+      { "matcher": "", "hooks": [ { "type": "command", "command": "other-app stop", "timeout": 5 } ] }
+    ]
+  },
+  "last": 1.50
+}
+'@ -replace "`r`n", "`n"
+$chAdded = Add-AndonClaudeHooks -Json $chUser -ScriptPath $chScript -PowerShellPath $chPs
+Assert-True ((Remove-AndonClaudeHooks $chAdded) -ceq $chUser) '足して外すと、settings.json は 1 文字も変わらない'
+Assert-True ($chAdded -cne $chUser -and -not $chAdded.Contains("`r")) '足すと変わる。改行は、元の LF に合わせる'
+$chJson = ConvertFrom-Json $chAdded
+$chPre = @($chJson.hooks.PreCompact)
+$chPost = @($chJson.hooks.PostCompact)
+Assert-Equal "$($chPre.Count)|$($chPost.Count)|$(@($chPost[0].hooks)[0].command)" '1|2|other-app post' 'PreCompact は作り、PostCompact は、ほかの hook の後ろに組を足す'
+foreach ($h in @(@($chPre[0].hooks)[0], @($chPost[1].hooks)[0])) {
+    Assert-Equal "$($h.type)|$($h.command)|$($h.args -join ' ')|$($h.timeout)" "command|$chPs|-NoProfile -NonInteractive -ExecutionPolicy Bypass -File $chScript|10" 'hook は、Windows PowerShell をシェルを挟まずに動かす（command と args）'
+}
+Assert-Equal "$(@($chJson.hooks.Stop)[0].hooks[0].command)|$(@($chJson.one).Count)|$($chJson.model)" 'other-app stop|1|x' 'ほかの設定は、足したあとも読める'
+Assert-True ((Add-AndonClaudeHooks -Json $chAdded -ScriptPath $chScript -PowerShellPath $chPs) -ceq $chAdded) '足してあるものに足しても、変わらない'
+Assert-Equal "$(Test-AndonClaudeHooks $chAdded)|$(Test-AndonClaudeHooks $chAdded -ScriptPath $chScript)|$(Test-AndonClaudeHooks $chAdded -ScriptPath 'C:\other\andon-claude-hook.ps1')|$(Test-AndonClaudeHooks $chUser)|$(Test-AndonClaudeHooksAny $chUser)" 'True|True|False|False|False' 'andon の hook があるかを、パスも含めて見分ける（文字列の中の andon という文字は数えない）'
+$chMoved = Add-AndonClaudeHooks -Json $chAdded -ScriptPath 'C:\other\andon-claude-hook.ps1' -PowerShellPath $chPs
+Assert-Equal "$(@(Find-AndonClaudeHandlers $chMoved).Count)|$(Test-AndonClaudeHooks $chMoved -ScriptPath $chScript)|$(Test-AndonClaudeHooks $chMoved -ScriptPath 'C:\other\andon-claude-hook.ps1')" '2|False|True' 'パスが変わったら、前の hook を外して足し直す（2 つずつにならない）'
+Assert-True ((Remove-AndonClaudeHooks $chMoved) -ceq $chUser) '足し直したあとに外しても、元のとおりに戻る'
+$chCrlf = $chUser.Replace("`n", "`r`n")
+$chAddedCrlf = Add-AndonClaudeHooks -Json $chCrlf -ScriptPath $chScript -PowerShellPath $chPs
+Assert-True (-not [regex]::IsMatch($chAddedCrlf, "(?<!`r)`n") -and (Remove-AndonClaudeHooks $chAddedCrlf) -ceq $chCrlf) '改行が CRLF の設定でも、CRLF で足し、外すと元のとおりに戻る'
+$chEmpty = Add-AndonClaudeHooks -Json '' -ScriptPath $chScript -PowerShellPath $chPs
+Assert-Equal "$(Test-AndonClaudeHooks $chEmpty -ScriptPath $chScript)|$(@((ConvertFrom-Json $chEmpty).hooks.PreCompact).Count)" 'True|1' '空の設定には、hooks だけの設定を作る'
+$chLine = Add-AndonClaudeHooks -Json '{"a":1}' -ScriptPath $chScript -PowerShellPath $chPs
+Assert-Equal "$((ConvertFrom-Json $chLine).a)|$(Test-AndonClaudeHooks $chLine)" '1|True' 'hooks のない 1 行の設定にも足せる'
+Assert-Equal (Remove-AndonClaudeHooks $chLine) "{`"a`":1,`n  `"hooks`": {}}" 'hooks のなかった設定から外すと、andon が作った空の hooks だけが残る（ほかの文字は変わらない）'
+# andon の hook が、ほかの hook と同じ組にあるとき、組の先頭にあるとき
+$chShared = '{"hooks":{"PreCompact":[{"hooks":[{"command":"a"},{"command":"x andon-claude-hook.ps1"},{"command":"b"}]}]}}'
+Assert-Equal (Remove-AndonClaudeHooks $chShared) '{"hooks":{"PreCompact":[{"hooks":[{"command":"a"},{"command":"b"}]}]}}' '同じ組にほかの hook があれば、andon の hook だけを外す'
+$chFirst = '{"hooks":{"PreCompact":[{"hooks":[{"args":["andon-claude-hook.ps1"]}]}, {"hooks":[{"command":"b"}]}],"Stop":[]}}'
+Assert-Equal (Remove-AndonClaudeHooks $chFirst) '{"hooks":{"PreCompact":[{"hooks":[{"command":"b"}]}],"Stop":[]}}' '組の先頭にあれば、その組だけを外す'
+$chOnly = '{"hooks":{"PreCompact":[{"hooks":[{"args":["ANDON-CLAUDE-HOOK.PS1"]}]}],"Stop":[]},"z":1}'
+Assert-Equal "$(Remove-AndonClaudeHooks $chOnly)|$(Test-AndonClaudeHooks $chOnly)|$(Test-AndonClaudeHooksAny $chOnly)" '{"hooks":{"Stop":[]},"z":1}|False|True' 'andon の hook だけのイベントは、イベントごと外す。片方のイベントにしかなければ、足してあるとはみなさない'
+foreach ($bad in '{ broken', '[1]', '{"a":1} x', '{"hooks":[]}', '{"hooks":{"PreCompact":{}}}', '{"a":01x}', '{"a":"b}', '{"a":[1,]}', '{"a":1,}', '{"a" 1}', '{"a":1]', '{"a":[1}}', '{"a":1}}', '{,"a":1}', '{"a"::1}') {
+    Assert-Throws { Add-AndonClaudeHooks -Json $bad -ScriptPath $chScript -PowerShellPath $chPs } "読めない設定や、形の違う設定には足さない: $bad"
+}
+Assert-Throws { Remove-AndonClaudeHooks '{ broken' } '読めない設定からは外さない（例外）'
+Assert-Equal (ConvertTo-AndonJsonString "a`"b\c`n日本語") '"a\"b\\c\u000a日本語"' 'JSON の文字列にするとき、引用符と \ と制御文字だけを書き換える'
+
+$chTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-claude-settings-' + [guid]::NewGuid().ToString('N'))
+try {
+    $chPath = Join-Path $chTmp 'claude\settings.json'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $chPath) -Force | Out-Null
+    $chUtf8 = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($chPath, $chUser, $chUtf8)
+    Set-AndonClaudeHooks -Enabled $true -Path $chPath -ScriptPath $chScript -PowerShellPath $chPs
+    $chBytes = [IO.File]::ReadAllBytes($chPath)
+    Assert-Equal "$([IO.File]::ReadAllText($chPath) -ceq $chAdded)|$([IO.File]::ReadAllText("$chPath.andon-backup") -ceq $chUser)|$($chBytes[0])" 'True|True|123' 'settings.json に足し、前の中身を写しに残す。BOM は付けない'
+    Assert-Equal @(Get-ChildItem -LiteralPath (Split-Path -Parent $chPath) -Filter '*.andon-tmp').Count 0 '一時ファイルを残さない'
+    [IO.File]::WriteAllText("$chPath.andon-backup", 'keep')
+    Set-AndonClaudeHooks -Enabled $true -Path $chPath -ScriptPath $chScript -PowerShellPath $chPs
+    Assert-Equal ([IO.File]::ReadAllText("$chPath.andon-backup")) 'keep' '足してあれば、書かない（写しも作り直さない）'
+    Set-AndonClaudeHooks -Enabled $false -Path $chPath
+    Assert-True ([IO.File]::ReadAllText($chPath) -ceq $chUser) '外すと、settings.json は元のとおりに戻る'
+    Set-AndonClaudeHooks -Enabled $false -Path $chPath
+    Assert-True ([IO.File]::ReadAllText($chPath) -ceq $chUser) '足していなければ、外しても変わらない'
+    [IO.File]::WriteAllText($chPath, '{ broken andon-claude-hook.ps1')
+    Assert-Throws { Set-AndonClaudeHooks -Enabled $true -Path $chPath -ScriptPath $chScript -PowerShellPath $chPs } '読めない settings.json には足さない（例外）'
+    Assert-Equal ([IO.File]::ReadAllText($chPath)) '{ broken andon-claude-hook.ps1' '読めない settings.json は書き換えない'
+    $chLines = Remove-AndonClaudeData -HookScript (Join-Path $root 'andon-claude-hook.ps1') -SettingsPath $chPath
+    Assert-True (@($chLines).Count -eq 1 -and @($chLines)[0].StartsWith('注意:') -and [IO.File]::ReadAllText($chPath) -ceq '{ broken andon-claude-hook.ps1') 'アンインストールで、読めない settings.json は書き換えず、手で消すよう知らせる'
+    $chNew = Join-Path $chTmp 'new\settings.json'
+    Set-AndonClaudeHooks -Enabled $true -Path $chNew -ScriptPath $chScript -PowerShellPath $chPs
+    Assert-Equal "$(Test-AndonClaudeHooks ([IO.File]::ReadAllText($chNew)) -ScriptPath $chScript)|$(Test-Path -LiteralPath "$chNew.andon-backup")" 'True|False' 'settings.json がなければ作る（写しは作らない）'
+    Set-AndonClaudeHooks -Enabled $false -Path (Join-Path $chTmp 'none\settings.json')
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $chTmp 'none'))) 'settings.json がなければ、外すときは何も作らない'
+
+    Assert-True ((Get-AndonPayload) -contains 'andon-claude-hook.ps1') '配るファイルに、Claude Code の hook のスクリプトを入れる'
+    [IO.File]::WriteAllText($chPath, $chAdded, $chUtf8)
+    $chLines = Remove-AndonClaudeData -HookScript (Join-Path $root 'andon-claude-hook.ps1') -SettingsPath $chPath
+    Assert-Equal "$(@($chLines).Count)|$([IO.File]::ReadAllText($chPath) -ceq $chUser)" '1|True' 'アンインストールで andon の hook だけを外し、消したことを知らせる'
+    $chLines = Remove-AndonClaudeData -HookScript (Join-Path $root 'andon-claude-hook.ps1') -SettingsPath $chPath
+    Assert-Equal @($chLines).Count 0 '外すものがなければ、何も知らせない'
+    [IO.File]::WriteAllText($chPath, '{ broken')
+    $chLines = Remove-AndonClaudeData -HookScript (Join-Path $root 'andon-claude-hook.ps1') -SettingsPath $chPath
+    Assert-Equal "$(@($chLines).Count)|$([IO.File]::ReadAllText($chPath))" '0|{ broken' 'andon の hook の名前がなければ、読めない settings.json でも何も知らせない'
+    $chLines = Remove-AndonClaudeData -HookScript (Join-Path $chTmp 'missing.ps1') -SettingsPath $chPath
+    Assert-Equal @($chLines).Count 0 'hook のスクリプトがなければ、settings.json に触れない'
+
+    # -----------------------------------------------------------------------
+    Write-Host '== Claude Code の hook（andon-claude-hook.ps1）: 記録を書く'
+    $chState = Join-Path $chTmp 'state'
+    Assert-True ($null -eq (ConvertFrom-AndonClaudeHookEvent ([pscustomobject]@{ session_id = '..\x'; hook_event_name = 'PreCompact' }))) 'ファイル名に使えないセッションの ID は当てない'
+    Assert-True ($null -eq (ConvertFrom-AndonClaudeHookEvent ([pscustomobject]@{ session_id = 's1'; hook_event_name = 'Stop' }))) '使わないイベントは当てない'
+    Assert-Equal (ConvertFrom-AndonClaudeHookEvent ([pscustomobject]@{ session_id = 's1'; hook_event_name = 'PreCompact'; trigger = 'weird text' })).Trigger '' 'きっかけは、manual と auto だけを書く'
+    $chPayload = [pscustomobject]@{ session_id = 's1'; hook_event_name = 'PreCompact'; trigger = 'auto'; transcript_path = 'C:\secret\t.jsonl'; cwd = 'C:\secret'; custom_instructions = 'secret' }
+    Invoke-AndonClaudeHook -Payload $chPayload -StateDir $chState -At 100
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $chState 's1.json'))) '{"SessionId":"s1","Pre":100,"Post":0,"Trigger":"auto"}' '圧縮の前の時刻を書く。会話の記録の場所、作業フォルダ、指示は書かない'
+    $chPayload.hook_event_name = 'PostCompact'
+    Invoke-AndonClaudeHook -Payload $chPayload -StateDir $chState -At 200
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $chState 's1.json'))) '{"SessionId":"s1","Pre":100,"Post":200,"Trigger":"auto"}' '圧縮の後の時刻を、同じ記録に足す'
+    $chPayload.hook_event_name = 'Stop'
+    Invoke-AndonClaudeHook -Payload $chPayload -StateDir $chState -At 300
+    Assert-Equal (Read-AndonClaudeCompaction -Path (Join-Path $chState 's1.json')).Post ([long]200) '使わないイベントでは書かない'
+    [IO.File]::WriteAllText((Join-Path $chState 'broken.json'), '{ broken')
+    [IO.File]::WriteAllText((Join-Path $chState 'old.json'), '{"SessionId":"old","Pre":1,"Post":2}')
+    $chNow = [datetime]::Now
+    [IO.File]::SetLastWriteTimeUtc((Join-Path $chState 'old.json'), $chNow.ToUniversalTime().AddHours(-25))
+    $chTable = Read-AndonClaudeCompactions -Dir $chState -Now $chNow
+    Assert-Equal "$(($chTable.Keys | Sort-Object) -join ',')|$($chTable['s1'].Pre)|$($chTable['s1'].Post)|$(Test-Path -LiteralPath (Join-Path $chState 'old.json'))" 's1|100|200|False' '記録を読む。読めない記録は飛ばし、24 時間より前の記録は消す'
+    Assert-Equal (Read-AndonClaudeCompactions -Dir (Join-Path $chTmp 'nothing') -Now $chNow).Count 0 '記録のフォルダがなければ、空の表'
+    Assert-Equal @(Get-ChildItem -LiteralPath $chState -Filter '*.tmp').Count 0 '一時ファイルを残さない'
+
+    # 本物の子プロセスとして動かす（Claude Code と同じく、標準入力に JSON を渡す）。何も出力せず、終了コード 0 で、記録を書く
+    $savedLocal = $env:LOCALAPPDATA
+    $savedEncoding = $OutputEncoding
+    try {
+        $env:LOCALAPPDATA = $chTmp
+        $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $payloadJson = '{"session_id":"child-1","hook_event_name":"PreCompact","trigger":"manual","cwd":"C:\\work\\日本語","transcript_path":"C:\\secret","custom_instructions":"secret"}'
+        $hookOut = $payloadJson | & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $root 'andon-claude-hook.ps1')
+        $hookExit = $LASTEXITCODE
+        $brokenOut = '{ broken' | & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $root 'andon-claude-hook.ps1')
+        $brokenExit = $LASTEXITCODE
+    }
+    finally { $env:LOCALAPPDATA = $savedLocal; $OutputEncoding = $savedEncoding }
+    $chRaw = [IO.File]::ReadAllText((Join-Path $chTmp 'andon\claude\child-1.json'))
+    Assert-Equal "$hookExit|$(($hookOut -join '').Length)" '0|0' 'hook として動かすと、何も出力せず、終了コード 0（圧縮を止めない）'
+    Assert-True ($chRaw -match '^\{"SessionId":"child-1","Pre":[0-9]{18},"Post":0,"Trigger":"manual"\}\z') 'hook として動かすと、圧縮の前の時刻だけを書く'
+    Assert-Equal "$brokenExit|$(($brokenOut -join '').Length)" '0|0' '読めない入力でも、何も出力せず、終了コード 0'
+}
+finally { Remove-Item -LiteralPath $chTmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ---------------------------------------------------------------------------
+Write-Host '== Update-SessionState: 会話の圧縮だけの実行中は、完了にしない（D-258）'
+$c0 = Get-Date '2026-05-01T10:00:00'
+function Step-Compact {
+    <# $At 秒の時点で、セッション 1（ID は sid-1）が $Status だったとして取り込む。$Pre と $Post は、圧縮の記録の時刻（秒。なければ記録なし）。
+       戻り値は「新しく知らせるか|状態|未読か|経過の起点（秒）」 #>
+    param([double]$At, [string]$Status, $Pre = $null, $Post = $null, [string]$RecordId = 'sid-1')
+    $table = @{}
+    if ($null -ne $Pre) {
+        $postTicks = [long]0
+        if ($null -ne $Post) { $postTicks = Get-TestTicks $c0.AddSeconds($Post) }
+        $table[$RecordId] = [pscustomobject]@{ SessionId = $RecordId; Pre = (Get-TestTicks $c0.AddSeconds($Pre)); Post = $postTicks }
+    }
+    $s = New-Session 1 $Status
+    $s | Add-Member -NotePropertyName sessionId -NotePropertyValue 'sid-1'
+    $alert = Update-SessionState -Sessions @($s) -Now $c0.AddSeconds($At) -Compactions $table
+    $e = $script:State['1']
+    $since = 'null'
+    if ($null -ne $e.Since) { $since = [int]($e.Since - $c0).TotalSeconds }
+    return "$alert|$($e.Status)|$($e.Unread)|$since"
+}
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+Assert-Equal (Step-Compact 10 'busy' -Pre 9) 'False|idle|False|null' '待機のセッションが圧縮で実行中になっても、待機のまま見せる'
+Assert-Equal (Step-Compact 40 'busy' -Pre 9) 'False|idle|False|null' '圧縮のあいだは、待機のまま'
+Assert-Equal (Step-Compact 42 'idle' -Pre 9 -Post 41) 'False|idle|False|null' '圧縮が終わって待機に戻っても、完了として知らせない'
+Assert-Equal (Step-Compact 100 'busy' -Pre 9 -Post 41) 'False|busy|False|100' '前の圧縮の記録が残っていても、次の実行中は実行中として出す'
+Assert-Equal (Step-Compact 120 'idle' -Pre 9 -Post 41) 'True|idle|True|120' '前の圧縮の記録が残っていても、次の完了は知らせる'
+Assert-Equal (Step-Compact 200 'busy' -Pre 199) 'False|idle|True|120' '未読の完了が圧縮されても、完了のまま見せる（経過も前から数える）'
+Assert-Equal (Step-Compact 232 'idle' -Pre 199 -Post 231) 'False|idle|True|120' '未読の完了は、圧縮のあとも未読のまま。もう一度は知らせない'
+
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+Assert-Equal (Step-Compact 10 'busy') 'False|busy|False|10' '記録がまだなければ、実行中として出す'
+Assert-Equal (Step-Compact 12 'busy' -Pre 9) 'False|idle|False|null' '記録があとから届いたら、前の状態に戻す'
+Assert-Equal (Step-Compact 42 'idle' -Pre 9 -Post 41) 'False|idle|False|null' 'あとから届いた記録でも、完了にしない'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 10 'busy')
+Assert-Equal (Step-Compact 42 'idle' -Pre 9 -Post 41) 'False|idle|False|null' '記録が、待機に戻ったときに初めて読めても、完了にしない'
+
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 10 'busy')
+[void](Step-Compact 20 'idle')
+Assert-Equal (Step-Compact 30 'busy') 'False|busy|False|30' '未読の完了のセッションが実行中になる（記録はまだない）'
+Assert-Equal (Step-Compact 32 'busy' -Pre 29) 'False|idle|True|20' '記録があとから届いたら、未読の完了に戻す（経過も前から数える）'
+Assert-Equal (Step-Compact 62 'idle' -Pre 29 -Post 61) 'False|idle|True|20' '未読の完了に戻したあと、圧縮が終わっても、もう一度は知らせない'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 50 'idle' -Pre 9)
+Assert-Equal (Step-Compact 60 'busy' -Pre 9) 'False|busy|False|60' '最後に待機と分かった時より 5 秒より前の圧縮の記録は、後の記録がなくても当てない'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 10 'busy')
+[void](Step-Compact 20 'idle')
+[void](Step-Compact 30 'busy' -Pre 29)
+Set-EntrySeen -Entry $script:State['1']
+Assert-Equal (Step-Compact 40 'busy' -Pre 29) 'False|idle|False|20' '圧縮のあいだに既読にした完了を、次の取り直しで未読に戻さない'
+Assert-Equal (Step-Compact 62 'idle' -Pre 29 -Post 61) 'False|idle|False|20' '圧縮のあいだに既読にした完了は、圧縮が終わっても既読のまま'
+
+# 迷ったら知らせる
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+Assert-Equal (Step-Compact 10 'busy' -Pre 10) 'False|idle|False|null' 'プロンプトを送ってすぐ圧縮が始まったターンも、圧縮のあいだは待機のまま見える'
+Assert-Equal (Step-Compact 30 'busy' -Pre 10 -Post 20) 'False|busy|False|30' '圧縮の終わりから 5 秒より後も実行中なら、利用者のターンとして実行中にする'
+Assert-Equal (Step-Compact 60 'idle' -Pre 10 -Post 20) 'True|idle|True|60' 'そのターンの完了は知らせる'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 10 'busy' -Pre 10)
+Assert-Equal (Step-Compact 60 'idle' -Pre 10 -Post 20) 'True|idle|True|60' '圧縮の終わりから 5 秒より後に待機に戻ったら、あいだを見ていなくても、完了として知らせる'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 10 'busy' -Pre 9)
+Assert-Equal (Step-Compact 25 'idle' -Pre 9 -Post 20) 'False|idle|False|null' '圧縮の終わりからちょうど 5 秒までは、完了にしない'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 10 'busy' -Pre 9)
+Assert-Equal (Step-Compact 42 'idle' -Pre 9) 'True|idle|True|42' '圧縮の後の記録がなければ、完了として知らせる'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 10 'busy' -Pre 9 -Post 5)
+Assert-Equal (Step-Compact 42 'idle' -Pre 9 -Post 5) 'True|idle|True|42' '圧縮の後の記録が、前の圧縮のものなら、完了として知らせる'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 22 'busy' -Pre 21 -Post 20)
+Assert-Equal (Step-Compact 24 'idle' -Pre 21 -Post 20) 'True|idle|True|24' '前の圧縮の終わりから 5 秒以内でも、今の圧縮の後の記録がなければ、完了として知らせる'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+Assert-Equal (Step-Compact 10 'busy') 'False|busy|False|10' 'ターンが始まる'
+Assert-Equal (Step-Compact 100 'busy' -Pre 90) 'False|busy|False|10' 'ターンの途中の圧縮は、実行中のまま'
+Assert-Equal (Step-Compact 130 'idle' -Pre 90 -Post 129) 'True|idle|True|130' 'ターンの途中で圧縮があっても、完了は知らせる'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 10 'busy' -Pre 9)
+Assert-Equal (Step-Compact 129 'busy' -Pre 9) 'False|idle|False|null' '圧縮の後の記録がなくても、2 分までは待機のまま'
+Assert-Equal (Step-Compact 130 'busy' -Pre 9) 'False|busy|False|130' '2 分たっても実行中なら、実行中にする'
+Assert-Equal (Step-Compact 160 'idle' -Pre 9) 'True|idle|True|160' 'そのあとの完了は知らせる'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 50 'idle' -Pre 9 -Post 41)
+Assert-Equal (Step-Compact 60 'busy' -Pre 9 -Post 41) 'False|busy|False|60' '最後に待機と分かった時より 5 秒より前の圧縮の記録は、当てない'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+Assert-Equal (Step-Compact 10 'busy' -Pre 13) 'False|busy|False|10' '実行中と分かった時より 2 秒より後の圧縮の記録は、当てない'
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 10 'busy' -Pre 9 -Post 41 -RecordId 'sid-2')
+Assert-Equal (Step-Compact 42 'idle' -Pre 9 -Post 41 -RecordId 'sid-2') 'True|idle|True|42' 'ほかのセッションの記録は、当てない'
+$script:State = @{}
+$compactSession = New-Session 1 'idle'
+[void](Update-SessionState -Sessions @($compactSession) -Now $c0)
+$compactSession.status = 'busy'
+[void](Update-SessionState -Sessions @($compactSession) -Now $c0.AddSeconds(10))
+$compactSession.status = 'idle'
+Assert-Equal "$(Update-SessionState -Sessions @($compactSession) -Now $c0.AddSeconds(42))|$($script:State['1'].Unread)" 'True|True' '記録を渡さなければ（hook を足していなければ）、これまでどおり完了として知らせる'
+
+# 裏のシェルだけが動いているセッションと、待ちのセッション
+$script:State = @{}
+[void](Step-Compact 0 'shell')
+Assert-Equal (Step-Compact 10 'busy' -Pre 9) 'False|shell|False|null' 'shell のセッションが圧縮されても、shell のまま見せる'
+Assert-Equal (Step-Compact 42 'shell' -Pre 9 -Post 41) 'False|shell|False|null' 'shell に戻っても、完了として知らせない'
+[void](Step-Compact 50 'busy' -Pre 49)
+Assert-Equal (Step-Compact 82 'idle' -Pre 49 -Post 81) 'False|idle|False|82' '圧縮のあいだに裏のシェルが止まっていたら、知らせずに待機にする'
+$script:State = @{}
+[void](Step-Compact 0 'waiting')
+Assert-Equal (Step-Compact 10 'busy' -Pre 9) 'False|busy|False|10' '待ちから実行中になったときは、圧縮の記録があっても実行中にする（利用者が答えた）'
+Assert-Equal (Step-Compact 42 'idle' -Pre 9 -Post 41) 'True|idle|True|42' '待ちから始まった実行中の完了は知らせる'
+$script:State = @{}
+
+Assert-True ((Get-AndonFunctionText 'Set-ClaudeCompactHookEnabled') -match '(?s)MessageBox\]::Show\(\$ask.+DialogResult\]::Yes\) \{ return \}.+Set-AndonClaudeHooks -Enabled \$true') 'メニューで選んだとき、何を書くかを示して確かめてから、settings.json に足す'
+Assert-True ((Get-AndonFunctionText 'Set-ClaudeCompactHookEnabled') -match 'PreCompact.+PostCompact') '確かめる画面に、足す hook を 2 つとも書く'
+$andonText = [IO.File]::ReadAllText((Join-Path $root 'andon.ps1'))
+Assert-True ($andonText.Contains('-SessionsDir $script:SessionsDir -Compactions $compactions')) 'timer は、圧縮の記録を Update-SessionState に渡す'
+Assert-True ($andonText.Contains('$miCompact.Add_Click({') -and $andonText.Contains('$miCompact.Visible = $script:ClaudeHookLoaded')) 'トレイのメニューに項目があり、hook のスクリプトを読めたときだけ出す'
+
+# ---------------------------------------------------------------------------
+Write-Host '== レビューで直した分（2026-12-21）'
+$rvTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-review-' + [guid]::NewGuid().ToString('N'))
+try {
+    New-Item -ItemType Directory -Path $rvTmp -Force | Out-Null
+    $rvPath = Join-Path $rvTmp 'settings.json'
+    $rvBytes = [byte[]](@(0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes($chUser))
+    [IO.File]::WriteAllBytes($rvPath, $rvBytes)
+    Set-AndonClaudeHooks -Enabled $true -Path $rvPath -ScriptPath $chScript -PowerShellPath $chPs
+    $rvAfter = [IO.File]::ReadAllBytes($rvPath)
+    $rvBackup = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$rvPath.andon-backup")) -ceq [Convert]::ToBase64String($rvBytes)
+    Assert-Equal "$(Test-AndonUtf8Bom $rvAfter)|$($rvAfter[3])|$rvBackup|$(Test-AndonClaudeHooks (Read-AndonClaudeSettingsFile -Path $rvPath) -ScriptPath $chScript)" 'True|123|True|True' 'BOM 付きの settings.json は、BOM を 1 つ付けたまま書く。写しは、バイトのまま'
+    Set-AndonClaudeHooks -Enabled $false -Path $rvPath
+    Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($rvPath)) -ceq [Convert]::ToBase64String($rvBytes)) 'BOM 付きの settings.json も、外すと 1 バイトも変わらない'
+    $rvBad = [byte[]]([Text.Encoding]::UTF8.GetBytes('{"a":"') + @(0xFF) + [Text.Encoding]::UTF8.GetBytes('"}'))
+    [IO.File]::WriteAllBytes($rvPath, $rvBad)
+    Assert-Throws { Set-AndonClaudeHooks -Enabled $true -Path $rvPath -ScriptPath $chScript -PowerShellPath $chPs } 'UTF-8 として読めないバイトのある settings.json には足さない（例外）'
+    Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($rvPath)) -ceq [Convert]::ToBase64String($rvBad)) 'UTF-8 として読めないバイトのある settings.json は、書き換えない'
+}
+finally { Remove-Item -LiteralPath $rvTmp -Recurse -Force -ErrorAction SilentlyContinue }
+$rvOther = '{"hooks":{"Stop":[{"hooks":[{"command":"echo see andon-claude-hook.ps1 docs"}]}],"PreCompact":[{"hooks":[{"command":"x","description":"not andon-claude-hook.ps1"}]}]}}'
+Assert-Equal "$(Test-AndonClaudeHooksAny $rvOther)|$((Remove-AndonClaudeHooks $rvOther) -ceq $rvOther)" 'False|True' 'ほかのイベントの hook と、説明に名前を含むだけの hook は、andon の hook とみなさず、外さない'
+$rvOtherAdded = Add-AndonClaudeHooks -Json $rvOther -ScriptPath $chScript -PowerShellPath $chPs
+Assert-Equal "$(@(Find-AndonClaudeHandlers $rvOtherAdded).Count)|$((Remove-AndonClaudeHooks $rvOtherAdded) -ceq $rvOther)" '2|True' '名前を含むほかの hook があっても、足して外すと元のとおりに戻る'
+
+$script:State = @{}
+[void](Step-Compact 0 'idle')
+[void](Step-Compact 1 'busy' -Pre 0.5)
+Assert-Equal (Step-Compact 4 'idle' -Pre 0.5 -Post 3) 'False|idle|False|null' '短い圧縮が終わる'
+Assert-Equal (Step-Compact 6 'busy' -Pre 0.5 -Post 3) 'False|busy|False|6' '圧縮のすぐあとに送ったプロンプトの実行中に、終わった圧縮の記録を当てない'
+Assert-Equal (Step-Compact 8 'idle' -Pre 0.5 -Post 3) 'True|idle|True|8' '圧縮のすぐあとの短いターンの完了は知らせる'
+
+$script:State = @{}
+[void](Update-OrcaRemoteState -Sessions @((New-RemoteSession 'r:1' 'waiting' 1)) -EnvId $envA -EnvName 'Work Laptop' -Now $c0)
+$rvKey = "orca:${envA}:r:1"
+Set-EntrySeen -Entry $script:State[$rvKey]
+[void](Update-OrcaRemoteState -Sessions @((New-RemoteSession 'r:1' 'waiting' 1)) -EnvId $envA -EnvName 'Work Laptop' -Now $c0.AddSeconds(10))
+Assert-Equal (Test-EntrySeen $script:State[$rvKey]) $true 'リモートの同じ待ちは、取り直しても確認済みのまま'
+[void](Update-OrcaRemoteState -Sessions @((New-RemoteSession 'r:1' 'waiting' 2)) -EnvId $envA -EnvName 'Work Laptop' -Now $c0.AddSeconds(20))
+Assert-Equal "$(Test-EntrySeen $script:State[$rvKey])|$(Test-EntryPending $script:State[$rvKey])" 'False|True' 'リモートの待ちの時刻が変わったら（答えて、同じ待ちにもう一度なった）、確認済みを持ち越さない'
+$script:State = @{}
+
+$rvIgnored = New-GroupEntry 'g9' 'orca' 'idle' $true
+$rvIgnored | Add-Member -NotePropertyName Ignored -NotePropertyValue $true
+Assert-Equal "$(Clear-GroupUnread -Entries @($rvIgnored) -Group 'orca')|$($rvIgnored.Unread)" 'False|True' '「表示しない」から戻しても、無視した行の完了は既読にしない'
+Assert-True ((Get-AndonFunctionText 'Set-AllRead') -match 'Test-EntryAsking \$e\) -and \(Get-EntryMode -Entry \$e -LocalMode \$script:LocalMode -OrcaMode \$script:OrcaMode\) -le 0\) \{ continue \}') '「すべて既読」は、「表示しない」で隠している待ちを確認済みにしない'
+Assert-True ((Get-AndonFunctionText 'Set-ClaudeCompactHookEnabled').Contains('圧縮のきっかけ')) '確かめる画面に、きっかけも書くと示す'
+# ---------------------------------------------------------------------------
 $passed = $script:Count - $script:Failures
 Write-Host ''
 Write-Host "$passed / $($script:Count) passed"
