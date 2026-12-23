@@ -72,6 +72,11 @@
       のように出し、アイコンの色と件数に数えない。行や通知から開いたとき、既読にしたときも同じ。
     - 行の右クリックの「無視する」で、そのセッションを無視にできる。戻すか、セッションが終わるまで、一覧の一番下に灰色で
       「無視（待機）」「無視（許可待ち）」のように出し、アイコンの色、件数、点滅、通知、外部デバイスの色と件数に数えない。
+    - トレイのメニューの「Claude と Codex のリミットを出す」（既定はオフ。同じ場所に覚える）で、5 時間や週の使用率を、ウィンドウの下端に
+      1 行ずつ出す。ウィンドウを出しているあいだ、5 分ごとに、claude（get_usage）と codex（app-server の account/rateLimits/read）を短く
+      起動して、標準入力から聞く。プロンプトは送らず、ログイン情報は読まない。残りが 30% を切った枠は黄、10% を切った枠は赤にする。
+      5 時間と週の枠には、リセットまでの残り時間を添える（幅が足りなければ、使用率の下に置く）。マウスを乗せると、リセットの時刻を出す。起動した claude は、一覧から除く（andon が決めたセッションの ID で見分ける）。
+      取れなければ、最後の値に時刻を添えて、間をあけて聞き直す。
     - 行をクリックすると、そのセッションを開く。VS Code の外のターミナル（Windows Terminal、cmd や PowerShell のウィンドウ）で
       動いていれば、そのウィンドウを前面に出す（最小化していれば元に戻す）。どのウィンドウかは、セッションのプロセスから親へたどり、
       コンソールを映しているウィンドウで決める。VS Code の中（統合ターミナル、拡張機能のパネル）のセッションと、ウィンドウが
@@ -1922,7 +1927,7 @@ function Read-AndonSettings {
             if ($names -contains 'OrcaRemote' -and $item.GetValueKind('OrcaRemote') -eq [Microsoft.Win32.RegistryValueKind]::String) {
                 $remoteText = [string]$item.GetValue('OrcaRemote')
             }
-            foreach ($name in 'Left', 'Top', 'Width', 'Height', 'TopMost', 'Theme', 'Vertical', 'OrcaNotify', 'LocalSessions', 'OrcaSessions', 'ServerIdle', 'DeviceExport', 'UseDaemon') {
+            foreach ($name in 'Left', 'Top', 'Width', 'Height', 'TopMost', 'Theme', 'Vertical', 'OrcaNotify', 'LocalSessions', 'OrcaSessions', 'ServerIdle', 'DeviceExport', 'UseDaemon', 'Limits') {
                 if ($names -notcontains $name) { continue }
                 if ($item.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { continue }
                 $raw[$name] = [int]$item.GetValue($name)
@@ -1932,7 +1937,7 @@ function Read-AndonSettings {
     catch { $raw = @{}; $remoteText = $null }
     $s = [pscustomobject]@{
         Left = $null; Top = $null; Width = $null; Height = $null; TopMost = $null; Theme = $null; Vertical = $null; OrcaNotify = $null; OrcaRemote = @()
-        LocalSessions = $null; OrcaSessions = $null; ServerIdle = $null; DeviceExport = $null; UseDaemon = $false
+        LocalSessions = $null; OrcaSessions = $null; ServerIdle = $null; DeviceExport = $null; UseDaemon = $false; Limits = $false
     }
     $s.OrcaRemote = ConvertFrom-OrcaRemoteSetting $remoteText   # 配列で返る（@() で包むと、配列の配列になる）
     if ($raw.ContainsKey('Left') -and $raw.ContainsKey('Top') -and
@@ -1950,6 +1955,8 @@ function Read-AndonSettings {
     # 「dev サーバーは待機として出す」（D-172。既定はオン）
     if ($raw.ContainsKey('ServerIdle') -and ($raw['ServerIdle'] -eq 0 -or $raw['ServerIdle'] -eq 1)) { $s.ServerIdle = ($raw['ServerIdle'] -eq 1) }
     if ($raw.ContainsKey('UseDaemon')) { $s.UseDaemon = $raw['UseDaemon'] -eq 1 }
+    # 「Claude と Codex のリミットを出す」（既定はオフ。D-260）
+    if ($raw.ContainsKey('Limits')) { $s.Limits = $raw['Limits'] -eq 1 }
     # 「外部デバイスに表示する」（既定はオフ）
     if ($raw.ContainsKey('DeviceExport') -and ($raw['DeviceExport'] -eq 0 -or $raw['DeviceExport'] -eq 1)) { $s.DeviceExport = ($raw['DeviceExport'] -eq 1) }
     # グループの扱いは 0（表示しない）、1（表示するだけ）、2（表示して通知する）
@@ -2689,20 +2696,21 @@ function Invoke-CodexMessage {
     return $r
 }
 
-function Start-CodexConnection {
-    <# codex app-server proxy を起動し、Upgrade の要求を送る。起動できなければ例外 #>
-    param([string]$CodexExe, [string]$Version, [datetime]$Now)
+function Start-RedirectedProcess {
+    <# 標準入出力をつないで、ウィンドウを出さずに起動する。
+       .NET Framework は、子の標準入力の先頭に、Console.InputEncoding の BOM を書く。BOM が付くと、相手は 1 行目を読めない。
+       BOM のある符号化のときだけ、起動するあいだ BOM なしの UTF-8 にする #>
+    param([string]$Exe, [string]$Arguments)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $CodexExe
-    $psi.Arguments = 'app-server proxy'
+    $psi.FileName = $Exe
+    $psi.Arguments = $Arguments
     $psi.WorkingDirectory = $env:USERPROFILE
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    # .NET Framework は、子の標準入力の先頭に、Console.InputEncoding の BOM を書く。BOM が付くと、デーモンは要求を読めない。
-    # BOM のある符号化のときだけ、起動するあいだ BOM なしの UTF-8 にする
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
     $saved = $null
     try {
         if ([Console]::InputEncoding.GetPreamble().Length -gt 0) {
@@ -2711,8 +2719,14 @@ function Start-CodexConnection {
         }
     }
     catch { $saved = $null }
-    try { $proc = [Diagnostics.Process]::Start($psi) }
+    try { return [Diagnostics.Process]::Start($psi) }
     finally { if ($saved) { try { [Console]::InputEncoding = $saved } catch { } } }
+}
+
+function Start-CodexConnection {
+    <# codex app-server proxy を起動し、Upgrade の要求を送る。起動できなければ例外 #>
+    param([string]$CodexExe, [string]$Version, [datetime]$Now)
+    $proc = Start-RedirectedProcess -Exe $CodexExe -Arguments 'app-server proxy'
     $startTime = $null
     try { $startTime = $proc.StartTime } catch { }
     [void]$proc.StandardError.ReadToEndAsync()   # 読まずにおくと、proxy の書き込みが詰まりうる
@@ -3597,6 +3611,435 @@ function ConvertFrom-OrcaRemoteSetting {
     return , $ids
 }
 
+# ---------------------------------------------------------------------------
+# リミット（5 時間や週の、使える量の枠。トレイのメニューの「Claude と Codex のリミットを出す」。D-259、D-260）。
+# 公式の claude と codex を 5 分ごとに短く起動し、標準入力から聞いて、使用率とリセットの時刻だけを受け取る。プロンプトは送らない。
+# ログイン情報は、andon では読まない（claude と codex が自分のものを使う）。
+# claude の get_usage は、公式の文書に見当たらない聞き方なので、取れなくなっても、セッションの一覧には影響させない（フェイルソフト）
+# ---------------------------------------------------------------------------
+
+$script:LimitIntervalSec = 300     # 取りに行く間隔
+$script:LimitRetryMaxSec = 1800    # 続けて取れないときに、あける間隔の上限
+$script:LimitTimeoutSec = 20       # 答えを待つ上限
+$script:LimitCloseSec = 5          # 答えを受け取ってから、プロセスが自分で終わるのを待つ上限
+$script:LimitKeyPrefix = '#limit:' # マウスを乗せた行のキー（Get-HoverKey）。セッションのキーと重ならない形
+$script:LimitSessionIds = @()      # リミットを聞くために起動した claude のセッションの ID（新しいものから 4 つ）。一覧から除く
+
+function New-LimitState {
+    <# リミットを聞く相手（claude か codex）ごとの様子。Windows は最後に取れた枠、At は取れた時刻（いつの値か分からなければ $null）、
+       Stale は claude が前に取った値で答えたか（Read-LimitAnswer）、Failures は続けて取れなかった回数、
+       Next はそれより前には聞かない時刻、Poll は聞いている途中のプロセス #>
+    param([string]$Agent, [string]$Label, [string]$Exe)
+    return [pscustomobject]@{
+        Agent = $Agent; Label = $Label; Exe = $Exe; Windows = @(); At = $null; Stale = $false; Failures = 0; Next = [datetime]::MinValue; Poll = $null
+    }
+}
+
+function ConvertTo-LimitTime {
+    <# リセットの時刻を、この PC の時刻にする。epoch の秒（Codex）、ISO 8601 の文字（Claude。Windows PowerShell 5.1）、
+       PowerShell 7 の ConvertFrom-Json が日付にしたもの、のどれか。読めなければ $null #>
+    param($Value)
+    if ($null -eq $Value -or $Value -is [bool]) { return $null }
+    try {
+        if ($Value -is [datetime]) { return $Value.ToLocalTime() }
+        if ($Value -is [string]) {
+            $parsed = [DateTimeOffset]::MinValue
+            if (-not [DateTimeOffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) { return $null }
+            return $parsed.LocalDateTime
+        }
+        if ($Value -isnot [ValueType] -or [long]$Value -le 0) { return $null }
+        return [DateTimeOffset]::FromUnixTimeSeconds([long]$Value).LocalDateTime
+    }
+    catch { return $null }
+}
+
+function New-LimitWindow {
+    <# 枠 1 つ。Label は下端に出す短い名前、Title はマウスを乗せたときの名前、Used は使用率（0〜100）。使用率が数でなければ $null #>
+    param([string]$Label, [string]$Title, $Used, $ResetsAt)
+    if ($null -eq $Used -or $Used -isnot [ValueType] -or $Used -is [bool] -or $Used -is [datetime]) { return $null }
+    return [pscustomobject]@{
+        Label = $Label; Title = $Title; Used = [Math]::Max(0.0, [Math]::Min(100.0, [double]$Used)); ResetsAt = (ConvertTo-LimitTime $ResetsAt)
+    }
+}
+
+function ConvertFrom-ClaudeLimits {
+    <# claude の get_usage の答えの rate_limits を、枠の配列にする。limits（枠の並び）を使い、知らない種類の枠も、名前を付けて残す。
+       claude が前に取った値で答えたときは、limits が入らない（Read-LimitAnswer）。そのときは、five_hour、seven_day、model_scoped から作る #>
+    param($RateLimits)
+    $windows = @()
+    foreach ($l in @(Get-JsonValue $RateLimits 'limits')) {
+        if ($null -eq $l) { continue }
+        $kind = ConvertTo-OrcaText (Get-JsonValue $l 'kind') 20
+        $model = ConvertTo-OrcaText (Get-JsonValue (Get-JsonValue (Get-JsonValue $l 'scope') 'model') 'display_name') 20
+        switch -CaseSensitive ($kind) {
+            'session' { $label = '5h'; $title = '5 時間' }
+            'weekly_all' { $label = '7d'; $title = '週' }
+            default {
+                $label = $model
+                if (-not $label) { $label = $kind }
+                if (-not $label) { $label = '?' }
+                $title = $label
+                if ($kind -ceq 'weekly_scoped') { $title = "週（$label）" }
+            }
+        }
+        $w = New-LimitWindow -Label $label -Title $title -Used (Get-JsonValue $l 'percent') -ResetsAt (Get-JsonValue $l 'resets_at')
+        if ($w) { $windows += $w }
+    }
+    if ($windows.Count -gt 0) { return , $windows }
+    $rows = @(
+        [pscustomobject]@{ Label = '5h'; Title = '5 時間'; Value = (Get-JsonValue $RateLimits 'five_hour') }
+        [pscustomobject]@{ Label = '7d'; Title = '週'; Value = (Get-JsonValue $RateLimits 'seven_day') }
+        foreach ($m in @(Get-JsonValue $RateLimits 'model_scoped')) {
+            $model = ConvertTo-OrcaText (Get-JsonValue $m 'display_name') 20
+            if ($model) { [pscustomobject]@{ Label = $model; Title = "週（$model）"; Value = $m } }
+        }
+    )
+    foreach ($row in $rows) {
+        $w = New-LimitWindow -Label $row.Label -Title $row.Title -Used (Get-JsonValue $row.Value 'utilization') -ResetsAt (Get-JsonValue $row.Value 'resets_at')
+        if ($w) { $windows += $w }
+    }
+    return , $windows
+}
+
+function ConvertFrom-CodexLimits {
+    <# codex の account/rateLimits/read の答えの rateLimits を、枠の配列にする。枠の名前は、枠の長さ（分）から決める #>
+    param($RateLimits)
+    $windows = @()
+    foreach ($name in 'primary', 'secondary') {
+        $l = Get-JsonValue $RateLimits $name
+        if ($null -eq $l) { continue }
+        $minutes = 0
+        try { $minutes = [int](Get-JsonValue $l 'windowDurationMins') } catch { $minutes = 0 }
+        if ($minutes -eq 10080) { $label = '7d'; $title = '週' }
+        elseif ($minutes -le 0) { $label = '?'; $title = '長さの分からない枠' }
+        elseif ($minutes % 1440 -eq 0) { $label = "$($minutes / 1440)d"; $title = "$($minutes / 1440) 日" }
+        elseif ($minutes % 60 -eq 0) { $label = "$($minutes / 60)h"; $title = "$($minutes / 60) 時間" }
+        else { $label = "${minutes}m"; $title = "$minutes 分" }
+        $w = New-LimitWindow -Label $label -Title $title -Used (Get-JsonValue $l 'usedPercent') -ResetsAt (Get-JsonValue $l 'resetsAt')
+        if ($w) { $windows += $w }
+    }
+    return , $windows
+}
+
+function Read-LimitAnswer {
+    <# 標準出力の 1 行を見る。聞いたことの答えでなければ $null。答えなら、取れたか（Ok）と枠（Windows）と、古い値か（Stale）。
+       claude は、サーバーが「回数が多すぎる」（429）と断ると、そのことを知らせずに、前に取っておいた値で答える（何十分も前の値のことがある）。
+       そのときの答えには limits がない（2.1.354 で見た動き）ので、limits がなければ古い値とみなす。
+       ほかの値（契約の種類、アカウントの ID など）は使わない #>
+    param([string]$Agent, [string]$Line)
+    if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
+    try { $o = ConvertFrom-Json -InputObject $Line -ErrorAction Stop } catch { return $null }
+    $failed = [pscustomobject]@{ Ok = $false; Windows = @(); Stale = $false }
+    $stale = $false
+    if ($Agent -eq 'claude') {
+        if ((Get-JsonValue $o 'type') -cne 'control_response') { return $null }
+        $response = Get-JsonValue $o 'response'
+        if ((Get-JsonValue $response 'request_id') -cne 'andon-limits') { return $null }
+        if ((Get-JsonValue $response 'subtype') -cne 'success') { return $failed }
+        $body = Get-JsonValue $response 'response'
+        # API キーで使っているときなど、枠がない
+        if ((Get-JsonValue $body 'rate_limits_available') -eq $false) { return [pscustomobject]@{ Ok = $true; Windows = @(); Stale = $false } }
+        $limits = Get-JsonValue $body 'rate_limits'
+        $windows = ConvertFrom-ClaudeLimits $limits
+        # 空の並び（[]）は、新しい答えとみなす。Get-JsonValue は空の配列を $null にするので、ここでは項目を直接見る
+        if ($null -ne $limits) { $list = $limits.PSObject.Properties['limits']; $stale = -not $list -or $null -eq $list.Value }
+    }
+    else {
+        if ([string](Get-JsonValue $o 'id') -cne '2') { return $null }
+        $limits = Get-JsonValue (Get-JsonValue $o 'result') 'rateLimits'
+        if ($null -eq $limits) { return $failed }
+        $windows = ConvertFrom-CodexLimits $limits
+    }
+    # 枠はあるのに 1 つも読めないのは、形が変わったとき
+    if ($windows.Count -eq 0) { return $failed }
+    return [pscustomobject]@{ Ok = $true; Windows = $windows; Stale = $stale }
+}
+
+function Get-LimitRequest {
+    <# 起動の引数（Arguments）と、標準入力に書く行（Text）。
+       claude: 会話を保存せず、利用者の設定（hook、プラグインなど）と MCP サーバーを読み込ませない。セッションの ID を andon が決めるのは、
+       動いているあいだ claude agents --json に出るので、一覧から除くため（Select-ForeignSession） #>
+    param([string]$Agent, [string]$SessionId = '', [string]$Version = '')
+    if ($Agent -eq 'claude') {
+        return [pscustomobject]@{
+            Arguments = '-p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --no-session-persistence ' +
+            "--session-id $SessionId --setting-sources `"`""
+            Text = '{"type":"control_request","request_id":"andon-limits","request":{"subtype":"get_usage","skip_behaviors":true}}' + "`n"
+        }
+    }
+    $lines = @(
+        (ConvertTo-Json -Compress -Depth 5 -InputObject ([ordered]@{ id = 1; method = 'initialize'; params = [ordered]@{ clientInfo = [ordered]@{ name = 'andon'; title = 'andon'; version = $Version } } }))
+        '{"method":"initialized"}'
+        '{"id":2,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true}}'
+    )
+    return [pscustomobject]@{ Arguments = 'app-server'; Text = ($lines -join "`n") + "`n" }
+}
+
+function Start-LimitPoll {
+    <# リミットを聞くプロセスを起動し、聞く行を書く。標準入力は、答えを受け取るまで閉じない（codex は、閉じると答える前に終わる）。
+       起動できなければ例外 #>
+    param([string]$Agent, [string]$Exe, [datetime]$Now, [string]$Version = '')
+    $sessionId = ''
+    if ($Agent -eq 'claude') {
+        $sessionId = [guid]::NewGuid().ToString()
+        # 起動する前に覚える（起動してすぐの一覧にも出るため）
+        $script:LimitSessionIds = @(@($sessionId) + $script:LimitSessionIds | Select-Object -First 4)
+    }
+    $request = Get-LimitRequest -Agent $Agent -SessionId $sessionId -Version $Version
+    $proc = Start-RedirectedProcess -Exe $Exe -Arguments $request.Arguments
+    $startTime = $null
+    try { $startTime = $proc.StartTime } catch { }
+    $poll = [pscustomobject]@{
+        Agent = $Agent; Process = $proc; StartTime = $startTime; StartedAt = $Now; ClosingAt = $null; ReadTask = $null
+    }
+    try {
+        [void]$proc.StandardError.ReadToEndAsync()   # 読まずにおくと、相手の書き込みが詰まりうる
+        $poll.ReadTask = $proc.StandardOutput.ReadLineAsync()
+        $bytes = [Text.Encoding]::UTF8.GetBytes($request.Text)
+        $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+    }
+    catch {
+        Stop-LimitPoll -Poll $poll
+        throw
+    }
+    return $poll
+}
+
+function Receive-LimitPoll {
+    <# 届いた行を見る。待たない（timer から呼ぶ）。Phase は、running（まだ）、answered（取れた）、failed（答えが取れないと言ったか、
+       答える前に終わった）、timeout（$TimeoutSec 秒たった）。Stale は、取れたが古い値か #>
+    param($Poll, [datetime]$Now, [int]$TimeoutSec = $script:LimitTimeoutSec)
+    $lines = 0
+    while ($Poll.ReadTask.IsCompleted -and $lines -lt 50) {
+        $lines++
+        $line = $null
+        try { $line = $Poll.ReadTask.Result } catch { $line = $null }
+        if ($null -eq $line) { return [pscustomobject]@{ Phase = 'failed'; Windows = @(); Stale = $false } }
+        $answer = Read-LimitAnswer -Agent $Poll.Agent -Line $line
+        if ($answer) {
+            $phase = 'failed'
+            if ($answer.Ok) { $phase = 'answered' }
+            return [pscustomobject]@{ Phase = $phase; Windows = $answer.Windows; Stale = $answer.Stale }
+        }
+        $Poll.ReadTask = $Poll.Process.StandardOutput.ReadLineAsync()
+    }
+    $phase = 'running'
+    if (($Now - $Poll.StartedAt).TotalSeconds -gt $TimeoutSec) { $phase = 'timeout' }
+    return [pscustomobject]@{ Phase = $phase; Windows = @(); Stale = $false }
+}
+
+function Close-LimitPoll {
+    <# 標準入力を閉じて、プロセスが自分で終わるのを待ち始める（待つのは Update-LimitState） #>
+    param($Poll, [datetime]$Now)
+    $Poll.ClosingAt = $Now
+    try { $Poll.Process.StandardInput.Close() } catch { }
+    try { [void]$Poll.Process.StandardOutput.ReadToEndAsync() } catch { }   # 残りの出力で詰まらないようにする
+}
+
+function Stop-LimitPoll {
+    <# プロセスを片付ける。まだ動いていれば、子孫ごと止める（codex.cmd から起動すると cmd、node、codex.exe と続くため） #>
+    param($Poll)
+    if (-not $Poll) { return }
+    try { if (-not $Poll.Process.HasExited) { Stop-ProcessTree -Id $Poll.Process.Id -StartTime $Poll.StartTime } } catch { }
+    try { $Poll.Process.Dispose() } catch { }
+}
+
+function Test-LimitWindowsKnown {
+    <# $Windows の枠が、どれも $Known の中に、同じ使用率と同じリセットの時刻であるか #>
+    param([object[]]$Windows, [object[]]$Known)
+    foreach ($w in $Windows) {
+        $same = @($Known | Where-Object {
+                $_.Label -ceq $w.Label -and [Math]::Round($_.Used) -eq [Math]::Round($w.Used) -and
+                ($null -eq $_.ResetsAt) -eq ($null -eq $w.ResetsAt) -and
+                ($null -eq $w.ResetsAt -or [Math]::Abs(($_.ResetsAt - $w.ResetsAt).TotalSeconds) -lt 60)
+            })
+        if ($same.Count -eq 0) { return $false }
+    }
+    return $true
+}
+
+function Set-LimitResult {
+    <# 聞いた結果を覚え、次に聞く時刻を決める。取れたら 5 分後（それより前に枠がリセットされるなら、その 10 秒後）。
+       取れなければ、前の値を残し、続けて取れないほど間をあける（5、10、20、30 分）。
+       古い値（-Stale）なら、いつ取れた値かを残す。claude は、andon が最後に取れた値か、それより新しい値（ほかの claude が取ったもの）を
+       返すので、覚えている値と違えば入れ替え、いつの値かは分からないことにする。聞き直すのは 5 分後
+       （claude は、断られてから 5 分は、聞いてもサーバーに問い合わせない） #>
+    param($State, [object[]]$Windows = @(), [switch]$Failed, [switch]$Stale, [datetime]$Now)
+    if ($Failed) {
+        $State.Failures++
+        $wait = [Math]::Min($script:LimitRetryMaxSec, $script:LimitIntervalSec * [Math]::Pow(2, [Math]::Min(10, $State.Failures - 1)))
+        $State.Next = $Now.AddSeconds($wait)
+        return
+    }
+    $State.Failures = 0
+    $State.Stale = [bool]$Stale
+    if (-not $Stale) {
+        $State.Windows = @($Windows)
+        $State.At = $Now
+    }
+    elseif (-not (Test-LimitWindowsKnown -Windows $Windows -Known $State.Windows)) {
+        $State.Windows = @($Windows)
+        $State.At = $null
+    }
+    $next = $Now.AddSeconds($script:LimitIntervalSec)
+    foreach ($w in $State.Windows) {
+        if ($null -eq $w.ResetsAt -or $w.ResetsAt -le $Now) { continue }
+        $after = $w.ResetsAt.AddSeconds(10)
+        if ($after -lt $next) { $next = $after }
+    }
+    $State.Next = $next
+}
+
+function Update-LimitState {
+    <# リミットの問い合わせを 1 歩進める。待たない（timer から呼ぶ）。$Wanted が偽なら（andon を隠しているとき）、新しくは聞かない。
+       $Start は、聞くプロセスを起動して返す（Start-LimitPoll）。下端の表示が変わるなら $true #>
+    param($State, [datetime]$Now, [bool]$Wanted, [scriptblock]$Start)
+    $poll = $State.Poll
+    if ($poll -and $poll.ClosingAt) {
+        $exited = $true
+        try { $exited = $poll.Process.HasExited } catch { }
+        if ($exited -or ($Now - $poll.ClosingAt).TotalSeconds -gt $script:LimitCloseSec) {
+            $State.Poll = $null
+            Stop-LimitPoll -Poll $poll
+        }
+        return $false
+    }
+    if ($poll) {
+        $r = Receive-LimitPoll -Poll $poll -Now $Now
+        if ($r.Phase -eq 'running') { return $false }
+        if ($r.Phase -eq 'timeout') { $State.Poll = $null; Stop-LimitPoll -Poll $poll }
+        else { Close-LimitPoll -Poll $poll -Now $Now }
+        Set-LimitResult -State $State -Windows $r.Windows -Failed:($r.Phase -ne 'answered') -Stale:$r.Stale -Now $Now
+        return $true
+    }
+    if (-not $Wanted -or $Now -lt $State.Next) { return $false }
+    try { $State.Poll = & $Start $State }
+    catch {
+        Set-LimitResult -State $State -Failed -Now $Now
+        return $true
+    }
+    return $false
+}
+
+function Select-ForeignSession {
+    <# claude agents --json の一覧から、andon がリミットを聞くために起動した claude を除く。動いているあいだ、待機のセッションとして
+       出るため（Claude Code 2.1.354 で見た動き）。PID ではなく、andon が決めたセッションの ID で見分ける（claude が .cmd のとき、
+       起動したプロセスとセッションのプロセスが違うため） #>
+    param([object[]]$Sessions, [string[]]$OwnIds)
+    return , @($Sessions | Where-Object { -not $OwnIds -or $OwnIds -notcontains [string](Get-JsonValue $_ 'sessionId') })
+}
+
+function Get-LimitLevel {
+    <# 枠の色の段階。残りが 10% を切ったら 2（赤）、30% を切ったら 1（黄）、ほかは 0 #>
+    param([double]$Used)
+    if ($Used -gt 90) { return 2 }
+    if ($Used -gt 70) { return 1 }
+    return 0
+}
+
+function Format-LimitTime {
+    <# 時刻。今日なら 12:30、ほかの日なら 12/28 11:00 #>
+    param([datetime]$At, [datetime]$Now)
+    if ($At.Date -eq $Now.Date) { return $At.ToString('HH:mm') }
+    return $At.ToString('M/d HH:mm')
+}
+
+function Format-LimitRest {
+    <# リセットまでの残り時間。5日22時間、4時間32分、27分。-Short なら、下端の行に出す短い形（5d 22h、4h 32m、27m）。1 分より短ければ 1 分とする #>
+    param([TimeSpan]$Span, [switch]$Short)
+    $days = [int][Math]::Floor($Span.TotalDays)
+    if ($days -gt 0) { $values = $days, $Span.Hours; $units = '日', '時間', 'd', 'h' }
+    elseif ($Span.Hours -gt 0) { $values = $Span.Hours, $Span.Minutes; $units = '時間', '分', 'h', 'm' }
+    else {
+        $minutes = [Math]::Max(1, $Span.Minutes)
+        if ($Short) { return "${minutes}m" }
+        return "${minutes}分"
+    }
+    if ($Short) { return "$($values[0])$($units[2]) $($values[1])$($units[3])" }
+    return "$($values[0])$($units[0])$($values[1])$($units[1])"
+}
+
+function Get-LimitSegments {
+    <# 下端の 1 行に、名前（Claude、Codex）の右へ並べる文（Text）と、色の段階（Level）と、リセットまでの残り時間（Rest）。
+       残り時間は、長さで決まる枠（5h、7d など。Timed）だけに出す。モデル別の枠は、週の枠と同じころにリセットされるので出さない。
+       取れなくなったときと、古い値のときは、いつの値かを添える。モデル別の枠があれば、その枠の Rest に入れる（2 段のときに、
+       使用率の下の空いた場所に出すため）。なければ、枠の後ろに並べる #>
+    param($State, [datetime]$Now)
+    $segments = @(foreach ($w in $State.Windows) {
+            $rest = ''
+            $timed = $w.Label -cmatch '^\d+[mhd]\z'
+            if ($timed -and $w.ResetsAt -and $w.ResetsAt -gt $Now) { $rest = "あと $(Format-LimitRest ($w.ResetsAt - $Now) -Short)" }
+            [pscustomobject]@{ Text = "$($w.Label) $([Math]::Round($w.Used))%"; Level = (Get-LimitLevel $w.Used); Rest = $rest; Timed = $timed }
+        })
+    $text = ''
+    if ($segments.Count -eq 0) {
+        $text = '取得中…'
+        if ($State.Failures -gt 0) { $text = '取得できません' }
+        elseif ($State.At) { $text = 'リミットなし' }
+    }
+    elseif ($State.Failures -gt 0 -or $State.Stale) {
+        $text = '（前の値）'
+        if ($State.At) { $text = "（$(Format-LimitTime $State.At $Now) 時点）" }
+        if (-not $segments[-1].Timed) {
+            $segments[-1].Rest = $text
+            $text = ''
+        }
+    }
+    if ($text) { $segments += [pscustomobject]@{ Text = $text; Level = 0; Rest = ''; Timed = $false } }
+    return , $segments
+}
+
+function Select-LimitLayout {
+    <# 下端の行の並べ方を選ぶ。Lines は、1 つの行（Claude、Codex）に使う段の数。ShowRest は、残り時間を出すか。
+       全部の行が 1 段に入るなら、残り時間を使用率の右に置く。入らなければ、2 段にして、使用率の下に置く。
+       2 段でも残り時間のある枠が入らない幅では、残り時間を省いて 1 段にする。段の数は、Claude と Codex で揃える。
+       $Rows の Items は、枠ごとの、使用率の幅（Room）、残り時間の幅（RestRoom）、残り時間の文（Rest）、5h や 7d の枠か（Timed）。$Left は、枠を並べ始める場所 #>
+    param([object[]]$Rows, [int]$Left, [int]$Gap, [int]$Width)
+    $one = 0
+    $two = 0
+    $hasRest = $false
+    foreach ($row in $Rows) {
+        $x1 = $Left
+        $x2 = $Left
+        foreach ($item in $row.Items) {
+            $x1 += $item.Room + $item.RestRoom + $Gap
+            $x2 += [Math]::Max($item.Room, $item.RestRoom) + $Gap
+            if ($item.Timed) { $two = [Math]::Max($two, $x2 - $Gap) }
+            if ($item.Rest) { $hasRest = $true }
+        }
+        $one = [Math]::Max($one, $x1 - $Gap)
+    }
+    if ($hasRest -and $one -le $Width) { return [pscustomobject]@{ Lines = 1; ShowRest = $true } }
+    if ($hasRest -and $two -le $Width) { return [pscustomobject]@{ Lines = 2; ShowRest = $true } }
+    return [pscustomobject]@{ Lines = 1; ShowRest = $false }
+}
+
+function Get-LimitTipText {
+    <# 下端の行にマウスを乗せたときに出す文。枠ごとの使用率とリセットの時刻と、いつの値か #>
+    param($State, [datetime]$Now)
+    if ($null -eq $State) { return '' }
+    $lines = @("$($State.Label) のリミット（使用率）")
+    foreach ($w in $State.Windows) {
+        $line = "$($w.Title): $([Math]::Round($w.Used))%"
+        if ($w.ResetsAt) {
+            $line += "（$(Format-LimitTime $w.ResetsAt $Now) にリセット"
+            if ($w.ResetsAt -gt $Now) { $line += "、あと $(Format-LimitRest ($w.ResetsAt - $Now))" }
+            $line += '）'
+        }
+        $lines += $line
+    }
+    if ($State.At) {
+        if (@($State.Windows).Count -eq 0) { $lines += '枠がありません（API キーで使っているときなど）' }
+        $lines += "$(Format-LimitTime $State.At $Now) に取得"
+    }
+    if ($State.Failures -gt 0) { $lines += "取得できませんでした。$(Format-LimitTime $State.Next $Now) にもう一度試します" }
+    elseif ($State.Stale) { $lines += "いまの値は取れず、Claude Code が前に取った値を出しています。$(Format-LimitTime $State.Next $Now) にもう一度試します" }
+    elseif (-not $State.At) { $lines += '取得中です' }
+    return ($lines -join "`n")
+}
+
 # ドットソースされたときは関数の定義だけで止める
 if ($MyInvocation.InvocationName -eq '.') { return }
 
@@ -4449,6 +4892,9 @@ $miDaemon = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の共有�
 $miDaemon.Visible = $script:CodexHookLoaded
 $miDaemon.Checked = $script:UseDaemon
 [void]$trayMenu.Items.Add($miDaemon)
+# リミット（5 時間や週の使用率）を、ウィンドウの下端に出す（D-259、D-260）。claude も codex もなければ、選べない（メニューを開いたときに見る）
+$miLimits = New-Object System.Windows.Forms.ToolStripMenuItem('Claude と Codex のリミットを出す')
+[void]$trayMenu.Items.Add($miLimits)
 # セッションのグループごとの扱い（D-156〜D-162）。「テーマ」と同じく、3 つから選ぶ。クリックでどれを選んだかを Tag で見分ける。
 # 「Orca のセッション」は、Orca が動いているときと、初めの値（表示するだけ）から変えたときだけ出す（メニューを開いたときに決める）
 function New-GroupModeMenu {
@@ -4582,10 +5028,24 @@ $btnUpdate.AutoSize = $true
 $btnUpdate.AutoEllipsis = $true
 $btnUpdate.Visible = $false
 
+# リミットの行（D-259、D-260）。下端に、Claude と Codex を 1 行ずつ出す（アップデートのボタンの上）。選んでいなければ、場所を取らない。
+# 枠ごとに色を変えるので、自分で描く（Show-LimitRows）。並べ方と高さは、描く前に決めておく（Update-LimitLayout）
+$script:LimitStates = @()
+$script:LimitLayout = $null
+$script:LimitTextFlags = [System.Windows.Forms.TextFormatFlags]'SingleLine, NoPrefix, VerticalCenter'
+$script:LimitPadding = [int](3 * $scale)
+$script:LimitLine = $script:VerticalLine + [int](2 * $scale)
+$limitPanel = New-Object System.Windows.Forms.Panel
+$limitPanel.Dock = 'Bottom'
+$limitPanel.Visible = $false
+try { $limitPanel.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance, NonPublic').SetValue($limitPanel, $true, $null) }
+catch { }   # 立てられなくても、少しちらつくだけ
+
 # Fill を先、Top と Bottom を後に追加する（後に追加したものから先に配置される）。横と縦の一覧は、表示している方だけが場所を取る
 $form.Controls.Add($lv)
 $form.Controls.Add($lvV)
 $form.Controls.Add($panel)
+$form.Controls.Add($limitPanel)
 $form.Controls.Add($btnUpdate)
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -4729,6 +5189,8 @@ function Update-AndonTheme {
     Set-ThemeColors -Control $chkTop -Back $p.Back -Fore $p.Text
     Set-ThemeButton -Button $btnRead -Palette $p
     Set-ThemeButton -Button $btnUpdate -Palette $p
+    Set-ThemeColors -Control $limitPanel -Back $p.Back -Fore $p.Text
+    $limitPanel.Invalidate()
     $lblStatus.ForeColor = ConvertTo-ThemeColor $p.SubText
     Set-ThemeColors -Control $lv -Back $p.List -Fore $p.ListText
     Set-ThemeColors -Control $lvV -Back $p.List -Fore $p.ListText
@@ -4918,6 +5380,11 @@ $lvV.Add_ClientSizeChanged({
 # ウィンドウの幅を縮めるときは、一覧が縮む前に列を縮める（フォームは、子の大きさを変える前に Layout を出す）。
 # 一覧が先に縮むと、合わせ直すまでの間、列の方が広くて横のスクロールバーが一瞬出る。縦のスクロールバーの有無は、今のままと見なす
 $form.Add_Layout({
+        # 幅が変わったら、リミットの行の並べ方と高さも、子を並べる前に決める（並べている途中で高さを変えると、行が下にはみ出す）
+        $width = $form.ClientSize.Width
+        if ($script:LimitStates.Count -gt 0 -and (-not $script:LimitLayout -or $script:LimitLayout.Width -ne $width)) {
+            try { Update-LimitLayout -Width $width } catch { }
+        }
         if (-not $lvV.Visible -or -not $lvV.IsHandleCreated) { return }
         $target = $form.ClientSize.Width - ($lvV.Width - $lvV.ClientSize.Width)
         if ($target -gt 0 -and $target -lt $lvV.Columns[0].Width) { $lvV.Columns[0].Width = $target }
@@ -4988,8 +5455,10 @@ function Hide-HoverTip {
 }
 
 function Get-HoverKey {
-    <# いま、カーソルの下にある行のセッションのキー。andon を隠しているとき、一覧の行の上にないときは $null #>
+    <# いま、カーソルの下にある行のキー（セッションの行か、下端のリミットの行）。andon を隠しているとき、どちらの上にもないときは $null #>
     if (-not $form.Visible) { return $null }
+    $limitKey = Get-LimitKeyAt $limitPanel.PointToClient([System.Windows.Forms.Cursor]::Position)
+    if ($limitKey) { return $limitKey }
     $list = Get-ActiveList
     $at = $list.PointToClient([System.Windows.Forms.Cursor]::Position)
     if (-not $list.ClientRectangle.Contains($at)) { return $null }
@@ -5005,9 +5474,16 @@ function Show-HoverTip {
     $w = $script:HoverTip
     if (-not $w) { return }
     if ($Refresh -and -not $w.Visible) { return }
-    $entry = $null
-    if ($script:HoverKey) { $entry = $script:State[[string]$script:HoverKey] }
-    $text = Get-HoverTipText -Entry $entry -Now (Get-Date)
+    $text = ''
+    if (([string]$script:HoverKey).StartsWith($script:LimitKeyPrefix)) {
+        $limit = @($script:LimitStates | Where-Object { $script:LimitKeyPrefix + $_.Agent -ceq $script:HoverKey }) | Select-Object -First 1
+        $text = Get-LimitTipText -State $limit -Now (Get-Date)
+    }
+    else {
+        $entry = $null
+        if ($script:HoverKey) { $entry = $script:State[[string]$script:HoverKey] }
+        $text = Get-HoverTipText -Entry $entry -Now (Get-Date)
+    }
     if (-not $text) { Hide-HoverTip; return }
     if ($Refresh -and $text -ceq $script:HoverTipText) { return }
     if (-not $Refresh -or $null -eq $script:HoverCursor) { $script:HoverCursor = [System.Windows.Forms.Cursor]::Position }
@@ -5054,15 +5530,18 @@ function Clear-HoverRow {
 }
 
 function Update-HoverRow {
-    <# 一覧の上でマウスが動いたときに呼ぶ。$Point は、一覧の中の座標 #>
+    <# 一覧か、下端のリミットの行の上でマウスが動いたときに呼ぶ。$Point は、その中の座標 #>
     param($List, [System.Drawing.Point]$Point)
     if (-not $script:HoverTip) { return }
     # 一覧を書き換えたときなどは、マウスが動いていなくても MouseMove が来る。動いていなければ、何もしない
     if ($null -ne $script:HoverPoint -and $script:HoverPoint -eq $Point) { return }
     $script:HoverPoint = $Point
-    $hit = $List.GetItemAt($Point.X, $Point.Y)
     $key = $null
-    if ($hit) { $key = [string]$hit.Tag }
+    if ([object]::ReferenceEquals($List, $limitPanel)) { $key = Get-LimitKeyAt $Point }
+    else {
+        $hit = $List.GetItemAt($Point.X, $Point.Y)
+        if ($hit) { $key = [string]$hit.Tag }
+    }
     if ($key -ne $script:HoverKey) { Set-HoverRow -Key $key; return }
     # 同じ行の中で動いた。まだ出していなければ、止まるまで待ち直す。出していれば、そのまま
     if ($key -and -not $script:HoverTip.Visible) {
@@ -5094,6 +5573,150 @@ $hoverShowTimer.Add_Tick({
         catch { try { Hide-HoverTip } catch { } }   # 出せなくても、andon は動き続ける
     })
 $hoverHideTimer.Add_Tick({ try { Hide-HoverTip } catch { } })
+
+# ---------------------------------------------------------------------------
+# 下端のリミットの行（D-259、D-260）
+# ---------------------------------------------------------------------------
+
+function Get-LimitKeyAt {
+    <# $limitPanel の中の座標 $Point にある行のキー（$script:LimitKeyPrefix と、claude か codex）。行の上でなければ $null #>
+    param([System.Drawing.Point]$Point)
+    if (-not $limitPanel.Visible -or -not $limitPanel.ClientRectangle.Contains($Point)) { return $null }
+    $lines = 1
+    if ($script:LimitLayout) { $lines = $script:LimitLayout.Lines }
+    $index = [int][Math]::Floor(($Point.Y - $script:LimitPadding) / ($script:LimitLine * $lines))
+    if ($index -lt 0 -or $index -ge $script:LimitStates.Count) { return $null }
+    return $script:LimitKeyPrefix + $script:LimitStates[$index].Agent
+}
+
+function Update-LimitLayout {
+    <# リミットの行に出す文と、並べ方（Select-LimitLayout）を決め、行の高さを合わせて、描き直す。$Width は、行の幅（ウィンドウの中の幅）。
+       取れた値、時刻、幅のどれかが変わったら呼ぶ。最小化しているあいだは幅が 0 になるので、前のままにする。
+       並べ方は、残り時間が一番長いとき（00h 00m）と、使用率が 2 桁のときの幅で選ぶ。実際の幅で選ぶと、
+       「10m」が「9m」になるたびに 1 段と 2 段が入れ替わり、一覧の高さが動くため #>
+    param([int]$Width)
+    if ($script:LimitStates.Count -eq 0 -or $Width -le 0) { return }
+    $unbounded = New-Object System.Drawing.Size([int]::MaxValue, [int]::MaxValue)
+    $measure = { param([string]$Text) [System.Windows.Forms.TextRenderer]::MeasureText($Text, $limitPanel.Font, $unbounded, $script:LimitTextFlags).Width }
+    $gap = [int](6 * $scale)
+    $restRoom = & $measure 'あと 00h 00m'
+    $nameWidth = 0
+    foreach ($state in $script:LimitStates) { $nameWidth = [Math]::Max($nameWidth, (& $measure $state.Label)) }
+    $now = Get-Date
+    $rows = @(foreach ($state in $script:LimitStates) {
+            $items = @(foreach ($segment in (Get-LimitSegments -State $state -Now $now)) {
+                    $item = [pscustomobject]@{
+                        Text = $segment.Text; Level = $segment.Level; Rest = $segment.Rest; Timed = $segment.Timed; Width = (& $measure $segment.Text); RestWidth = 0
+                        Room = (& $measure ($segment.Text -replace ' \d%\z', ' 00%')); RestRoom = 0
+                    }
+                    if ($segment.Rest) { $item.RestWidth = & $measure $segment.Rest }
+                    $item.RestRoom = $item.RestWidth
+                    if ($segment.Timed) { $item.RestRoom = $restRoom }
+                    $item
+                })
+            [pscustomobject]@{ State = $state; Items = $items }
+        })
+    $left = $gap + $nameWidth + $gap
+    $choice = Select-LimitLayout -Rows $rows -Left $left -Gap $gap -Width $Width
+    $script:LimitLayout = [pscustomobject]@{
+        Width = $Width; Lines = $choice.Lines; ShowRest = $choice.ShowRest; Rows = $rows; Gap = $gap; NameWidth = $nameWidth; Left = $left
+    }
+    $height = $script:LimitLine * $choice.Lines * $rows.Count + 2 * $script:LimitPadding
+    if ($limitPanel.Height -ne $height) { $limitPanel.Height = $height }
+    $limitPanel.Invalidate()
+}
+
+function Show-LimitRows {
+    <# リミットの行を、Update-LimitLayout が決めた並べ方で描く。左に名前、右へ枠（使用率と、灰色でリセットまでの残り時間）を並べる。
+       2 段のときは、残り時間を使用率の下に置き、枠の左端を Claude と Codex で揃える。
+       残りの少ない枠は、待ち・完了の行と同じ色（赤・黄）を使用率の地に敷く。入りきらない枠からは、「…」だけを出す。
+       途中で切ると、13% が 1 に見えるため（マウスを乗せれば全部出る）。取れなくなったときと、古い値のときは、灰色にする #>
+    param([System.Drawing.Graphics]$Graphics)
+    $p = $script:Palette
+    $flags = $script:LimitTextFlags
+    $line = $script:LimitLine
+    $pen = New-Object System.Drawing.Pen((ConvertTo-ThemeColor $p.RowLine))
+    try { $Graphics.DrawLine($pen, 0, 0, $limitPanel.Width, 0) } finally { $pen.Dispose() }
+    $layout = $script:LimitLayout
+    if (-not $layout) { return }
+    $sub = ConvertTo-ThemeColor $p.SubText
+    $top = $script:LimitPadding
+    foreach ($row in $layout.Rows) {
+        [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $row.State.Label, $limitPanel.Font,
+            (New-Object System.Drawing.Rectangle($layout.Gap, $top, $layout.NameWidth, $line)), $sub, $flags)
+        $x = $layout.Left
+        foreach ($item in $row.Items) {
+            # 残り時間の場所。1 段なら使用率の右、2 段なら使用率の下
+            $restX = $x + $item.Width
+            $restY = $top
+            $width = $item.Width
+            if ($layout.Lines -eq 2) {
+                $restX = $x
+                $restY = $top + $line
+                $width = [Math]::Max($item.Width, $item.RestRoom)
+            }
+            elseif ($layout.ShowRest) { $width += $item.RestWidth }
+            $room = $limitPanel.ClientSize.Width - $x
+            if ($item.Width -gt $room) {
+                [System.Windows.Forms.TextRenderer]::DrawText($Graphics, '…', $limitPanel.Font,
+                    (New-Object System.Drawing.Rectangle($x, $top, [Math]::Max(0, $room), $line)), $sub, $flags)
+                break
+            }
+            $rect = New-Object System.Drawing.Rectangle($x, $top, $item.Width, $line)
+            $fore = $limitPanel.ForeColor
+            if ($row.State.Failures -gt 0 -or $row.State.Stale) { $fore = $sub }
+            if ($item.Level -gt 0) {
+                $style = $p.Rows[2 - $item.Level]   # 赤は待ち（0）、黄は完了（1）の行の色
+                $brush = New-Object System.Drawing.SolidBrush((ConvertTo-ThemeColor $style.Back))
+                try { $Graphics.FillRectangle($brush, $rect) } finally { $brush.Dispose() }
+                if ($style.Fore) { $fore = ConvertTo-ThemeColor $style.Fore }
+            }
+            [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $item.Text, $limitPanel.Font, $rect, $fore, $flags)
+            if ($layout.ShowRest -and $item.Rest -and $restX + $item.RestWidth -le $limitPanel.ClientSize.Width) {
+                [System.Windows.Forms.TextRenderer]::DrawText($Graphics, $item.Rest, $limitPanel.Font,
+                    (New-Object System.Drawing.Rectangle($restX, $restY, $item.RestWidth, $line)), $sub, $flags)
+            }
+            $x += $width + $layout.Gap
+        }
+        $top += $line * $layout.Lines
+    }
+}
+
+function Stop-Limits {
+    <# 聞いている途中のプロセスを片付ける #>
+    foreach ($state in $script:LimitStates) {
+        $poll = $state.Poll
+        $state.Poll = $null
+        Stop-LimitPoll -Poll $poll
+    }
+}
+
+function Set-LimitsShown {
+    <# リミットの行を出す・消す。出すのは、見つかったコマンド（claude、codex）の行だけ。出したら、次の timer で聞く #>
+    param([bool]$Shown)
+    Stop-Limits
+    $script:LimitStates = @()
+    if ($Shown) {
+        if ($script:ClaudeExe) { $script:LimitStates += New-LimitState -Agent 'claude' -Label 'Claude' -Exe $script:ClaudeExe }
+        $codex = Find-CodexCommand
+        if ($codex) { $script:LimitStates += New-LimitState -Agent 'codex' -Label 'Codex' -Exe $codex }
+    }
+    $script:LimitLayout = $null
+    Update-LimitLayout -Width $form.ClientSize.Width
+    $limitPanel.Visible = $script:LimitStates.Count -gt 0
+}
+
+$limitPanel.Add_Paint({
+        param($source, $e)
+        try { Show-LimitRows -Graphics $e.Graphics } catch { }   # 描けなくても、andon は動き続ける
+    })
+$limitPanel.Add_SizeChanged({ $limitPanel.Invalidate() })   # 並べ方は $form の Layout で決める。ここでは描き直すだけ
+$limitPanel.Add_MouseMove({
+        param($source, $mouse)
+        try { Update-HoverRow -List $limitPanel -Point $mouse.Location } catch { }   # 窓を出せなくても、行は見える
+    })
+$limitPanel.Add_MouseLeave({ try { Clear-HoverRow } catch { } })
+$limitPanel.Add_MouseDown({ try { Hide-HoverTip } catch { } })
 
 function Update-ListView {
     $now = Get-Date
@@ -5137,6 +5760,8 @@ function Update-ListView {
         if ($list.TopItem -and $list.TopItem.Index -ne $top) { $list.TopItem = $list.Items[$top] }
     }
     catch { }
+    # リミットの行の、リセットまでの残り時間も進める
+    try { Update-LimitLayout -Width $form.ClientSize.Width } catch { }
     # マウスを乗せた行の中身を出しているなら、書き換えた一覧に合わせる。合わせられなくても、一覧は出す
     try { Sync-HoverTip } catch { }
 
@@ -5536,6 +6161,8 @@ $trayMenu.Add_Opening({
             catch { $compactOn = $false }
             $miCompact.Checked = $compactOn
         }
+        $miLimits.Checked = $script:LimitsShown
+        $miLimits.Enabled = $script:LimitsShown -or [bool]$script:ClaudeExe -or [bool](Find-CodexCommand)
         foreach ($mi in $miThemeItems) { $mi.Checked = ([string]$mi.Tag -eq $script:ThemeChoice) }
         $miVertical.Checked = $script:Vertical
         $miServerIdle.Checked = $script:ServerIdle
@@ -5674,6 +6301,22 @@ $miDaemon.Add_Click({
         $miDaemon.Checked = $enabled
         $script:NextDaemonTry = [datetime]::MinValue
         if (-not $enabled) { Disconnect-CodexDaemon; Update-ListView }
+    })
+# リミットを出すかを切り替えたら、覚えて、下端の行を出す・消す。出す前に、何を動かし、どこへ通信するかを示して確かめる
+$miLimits.Add_Click({
+        $enabled = -not $script:LimitsShown
+        if ($enabled) {
+            $message = "Claude Code と Codex のリミット（5 時間や週の使用率）を、ウィンドウの下端に出します。`n`n" +
+            "・andon のウィンドウを出しているあいだ、5 分ごとに、この PC の claude と codex を短く起動して聞きます（1 回 1〜2 秒）。プロンプトは送りません。`n" +
+            "・claude は Anthropic に、codex は OpenAI に通信します。andon は、ログイン情報を読みません。`n" +
+            "・起動した claude は、動いているあいだ、ほかのアプリのセッションの一覧に出ることがあります（andon の一覧には出しません）。`n`n出しますか？"
+            $answer = [System.Windows.Forms.MessageBox]::Show($message, 'andon', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        }
+        $script:LimitsShown = $enabled
+        try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ Limits = [int]$enabled }) }
+        catch { }   # 覚えられなくても、今の andon の表示は変える
+        try { Set-LimitsShown $enabled } catch { }
     })
 $miDiagnostics.Add_Click({
         $count = @($script:State.Keys | Where-Object { Test-CodexKey $_ }).Count
@@ -5823,6 +6466,17 @@ $timer.Add_Tick({
                 if ($remote.Alert) { Invoke-Alert -Now $now }
             }
             catch { try { Stop-OrcaRemotePoll } catch { } }
+            # リミット。隠しているあいだは聞かず、出したときに聞く。失敗しても、一覧の表示は続ける
+            foreach ($limit in $script:LimitStates) {
+                try {
+                    $changed = Update-LimitState -State $limit -Now $now -Wanted $form.Visible -Start {
+                        param($State)
+                        Start-LimitPoll -Agent $State.Agent -Exe $State.Exe -Now (Get-Date) -Version $script:AndonVersion
+                    }
+                    if ($changed) { Update-LimitLayout -Width $form.ClientSize.Width }
+                }
+                catch { }
+            }
             if ($script:PollTask) {
                 if (-not $script:PollTask.IsCompleted) {
                     if (($now - $script:PollStarted).TotalSeconds -gt 30) {
@@ -5844,7 +6498,7 @@ $timer.Add_Tick({
                 if ($script:ClaudeStateDir) {
                     try { $compactions = Read-AndonClaudeCompactions -Dir $script:ClaudeStateDir -Now $now } catch { $compactions = $null }
                 }
-                $alert = Update-SessionState -Sessions (ConvertFrom-SessionJson $json) -Now $now -SessionsDir $script:SessionsDir -Compactions $compactions
+                $alert = Update-SessionState -Sessions (Select-ForeignSession (ConvertFrom-SessionJson $json) $script:LimitSessionIds) -Now $now -SessionsDir $script:SessionsDir -Compactions $compactions
                 foreach ($e in $script:State.Values) {
                     # 起動引数は変わらないので、新しいセッションだけ 1 回見る。取れなければ普通のセッションとして扱う
                     if ($null -eq $e.Sdk) { $e.Sdk = Test-SdkCommandLine (Get-ProcessCommandLine -Id $e.Key) }
@@ -5898,6 +6552,7 @@ $form.Add_FormClosed({
         $script:OrcaTimer.Stop()
         try { Stop-OrcaTabSwitch } catch { }
         try { Stop-OrcaRemotePoll } catch { }
+        try { Stop-Limits } catch { }
         # 次に起動した andon のブリッジとぶつからないよう、mutex を放す前に止める
         try { Stop-DeviceBridge -Bridge $script:DeviceBridge } catch { }
         # マウスを乗せた行の中身を出す窓も片付ける
@@ -5915,6 +6570,9 @@ $form.Add_FormClosed({
         if ($script:ExitEvent) { $script:ExitEvent.Dispose() }
     })
 
+# リミットの行（既定はオフ）
+$script:LimitsShown = [bool]$script:Settings.Limits
+try { Set-LimitsShown $script:LimitsShown } catch { }
 # 覚えたテーマで塗る。塗れなくても、既定の見た目で動く
 try { Update-AndonTheme -Force } catch { }
 $tray.Visible = $true

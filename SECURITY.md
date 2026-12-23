@@ -26,6 +26,9 @@
 - トレイのメニューの「Codex の状態を出す」か「Codex の連携を修復する」を選んだときだけ、Codex の hooks の設定（`~/.codex/hooks.json`。`CODEX_HOME` があればその下）に、andon の hook（`andon-codex-hook.ps1` を `async: true` で動かすもの）を足す、または消す。ほかの hook は変えない。書き換える前に、`hooks.json.andon-backup` に写しを作る。JSON として読めなければ触らない。Codex の `config.toml` には触らない。メニューを開いたときは、チェックを決めるために `hooks.json` を読む
 - `andon-codex-hook.ps1` は、Codex が hook として動かす。Codex から渡る JSON のうち、セッションの ID、状態、作業フォルダ、ターンの ID と、サブエージェントの許可要求かどうかだけを使い、`%LOCALAPPDATA%\andon\codex\<セッションの ID>.json` に書く（プロンプト、コマンド、返事の中身は書かない）。最初のイベント、前回特定できなかったとき、再開で以前のプロセスが終了していたときに、プロセスの一覧（`Win32_Process` の PID、親の PID、起動時刻、名前、起動引数）を読み、自分の親をたどって Codex のプロセスを探す。何も出力しない。Codex が信頼するのは、このスクリプトを動かすコマンドなので、スクリプトの中身は andon のアップデートで変わる
 - 「Codex の共有デーモンで待ちとエラーを補う」を明示的にオンにした場合だけ、実行中のローカル共有デーモンに `codex app-server proxy` で接続する。hook で把握した対象の ID を渡して `thread/read`（`includeTurns: false`）で状態を確認する。会話履歴を要求せず、応答は保存しない。接続順によってはデーモンの再起動まで、Codex が OpenAI に伝えるアプリ名が andon になることがある
+- トレイのメニューの「Claude と Codex のリミットを出す」を選んだときだけ（選ぶ前に、何を動かし、どこへ通信するかを示して確かめる）、andon のウィンドウを出しているあいだ、5 分ごと（取れないときは、30 分まで間をあける）に、次の 2 つをウィンドウを出さずに起動して、使用率を聞く。プロンプトは送らない。答えのうち使うのは、枠の種類・モデルの名前・使用率・リセットの時刻だけで、ほか（契約の種類やアカウントの ID など）は捨て、保存しない。答えを受け取ったら標準入力を閉じ、5 秒で終わらなければ止める。20 秒答えなければ止める。起動した `claude` と `codex` は、ふだん動かすときと同じく、自分の設定フォルダのログやキャッシュを書き換えることがある
+  - `claude -p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --no-session-persistence --session-id <andon が作った ID> --setting-sources ""` を起動し、標準入力に `get_usage` の問い合わせを書く。`claude` は Anthropic へ通信する。動いているあいだ（1〜2 秒）、この `claude` は `claude agents --json` にセッションとして出るので、ほかのアプリの一覧にも出ることがある。andon の一覧からは、ID で見分けて除く
+  - `codex app-server` を起動し、標準入力に `initialize` と `account/rateLimits/read` を書く。`codex` は OpenAI へ通信する。Codex が OpenAI に伝えるアプリ名は andon になる。共有デーモンにはつながない
 - andon は、`%LOCALAPPDATA%\andon\codex` のファイル名と更新時刻を見て、変わったら中身を読む。Codex のプロセスが終わったセッションと、最後のイベントから 24 時間たったセッションの記録を消す（専用ターミナルのプロセスが生存中なら期限を適用しない）。セッションが終了したあとの記録（ID と時刻だけ）は、5 分たったら消す
 - Claude Code の設定ディレクトリ（既定は `~/.claude`）にある `sessions/*.json` の、ファイル名と更新時刻を見る。`claude agents --json` が `busy` と返したセッションだけ、`sessions/<pid>.json`（名前は PID から作る）を読み、その中の `status` だけを使う（返事が終わって裏のシェルだけが動いているかを見分けるため）。ほかの値は使わず、保存しない。256 KB より大きければ読まない。`*.key` には触れない
 - セッションの作業フォルダとその周辺の `*.code-workspace` を読み、開く対象を VS Code（`Code.exe`）に渡す
@@ -39,7 +42,7 @@
 - 点滅を止めるため、前面のウィンドウを調べ、VS Code のウィンドウなら題名を読む
 - 待ちや完了を知らせているセッションがあるあいだ、利用者がそのウィンドウを見たかを決めるため、同じく前面のウィンドウを調べ、最後にキーかマウスを操作してからの時間を Windows の API（`GetLastInputInfo`）で読む。分かるのは時刻だけで、何を操作したかは読まない。保存しない。知らせたあとに操作があったときは、そのセッションのウィンドウを 1 回だけ調べる（上の、コンソールのウィンドウと Orca のプロセスの調べ方と同じ）
 - 通知の送り元を `andon` と表示させるため、`HKCU\Software\Classes\AppUserModelId\tbshiki.andon` に表示名を書く
-- ウィンドウの位置と大きさ、「常に手前」、テーマ、縦表示、外部デバイスに表示するか、ターミナルのセッションと Orca のセッションの扱い、選んだ Orca のペアリング先の ID を、`HKCU\Software\tbshiki\andon` に書き、起動したときに読む（数値と、ペアリング先の ID の並びだけ。読めない値は使わない）。バージョン 0.3.2 の「Orca のセッションも通知する」の値は、引き継ぐために読む（書かない）
+- ウィンドウの位置と大きさ、「常に手前」、テーマ、縦表示、外部デバイスに表示するか、リミットを出すか、ターミナルのセッションと Orca のセッションの扱い、選んだ Orca のペアリング先の ID を、`HKCU\Software\tbshiki\andon` に書き、起動したときに読む（数値と、ペアリング先の ID の並びだけ。読めない値は使わない）。バージョン 0.3.2 の「Orca のセッションも通知する」の値は、引き継ぐために読む（書かない）
 - テーマを「Windows に合わせる」にしているときは、Windows のアプリ モード（`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` の `AppsUseLightTheme`）を読む（書かない）
 - トレイのメニューの「ログオン時に起動」を選んだときだけ、スタートアップのフォルダに `andon.lnk`（スタートメニューの `andon` のショートカットの写し）を作る、または消す。あわせて、タスク マネージャーの有効・無効の記録（`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder` の値 `andon.lnk`）を消す。インストールした andon だけが行い、clone から動かしている andon は行わない
 - トレイのメニューの「外部デバイスに表示する」を選んだときだけ、表示中のセッションの状態・名前・フォルダ・状態が変わった時刻と、セッションを見分ける ID を、`%LOCALAPPDATA%\andon\device\state.json` に書く（プロンプトや返事の中身は書かない）。状態が変わったときだけ、一時ファイル経由で置き換える。チェックを外したときと、andon を終了するときに、一時ファイルと合わせて消す。ファイルを読む側が開いていて消せなかったときは、読む側が閉じたあとか、次に起動したときに消す。ネットワークには送らない
@@ -52,7 +55,7 @@
 - 起動して少し後と、その後 1 日 1 回、`https://api.github.com/repos/tbshiki/andon/releases/latest` を取得して、新しいバージョンがあるかを確かめる。送るのは普通の HTTP の要求（User-Agent は `andon/<バージョン>`）だけで、セッションやファイルの情報は送らない。`-NoUpdateCheck` を付けたときと、`andon.ps1` の隣に `.git` があるときは確かめない
 - アップデートするかを尋ねる画面（通知のクリックか、ウィンドウの下端かトレイの「アップデート」で出る）で「アップデートする」を選んだときだけ、そのバージョンの `andon-<バージョン>.zip` を、このリポジトリの Release から落とす。使うのは、公開済みで immutable の Release だけ。zip が、Release が示す sha256 と同じかを確かめてから一時フォルダ（`%TEMP%\andon-update-*`）に展開し、新しいバージョンの `install.ps1` を実行するコンソールを開いて、andon は終了する
 
-andon が自分でネットワークに通信するのは、上の GitHub だけです。GitHub にはログインせずに問い合わせ、認証情報は読みません。Orca の CLI は、ふつうは繋ぎ先を指定せずに動かし、CLI の既定（ふつうは同じ PC で動いている Orca）に任せます。「Orca のリモートを出す」でペアリング先を選んだときだけ、そのペアリング先を指定して動かし、CLI がそのマシンへ通信します。
+andon が自分でネットワークに通信するのは、上の GitHub だけです。GitHub にはログインせずに問い合わせ、認証情報は読みません。「Claude と Codex のリミットを出す」を選んだときは、andon が起動した `claude` と `codex` が、それぞれ自分のログイン情報で Anthropic と OpenAI へ通信します。andon は、そのログイン情報を読みません。Orca の CLI は、ふつうは繋ぎ先を指定せずに動かし、CLI の既定（ふつうは同じ PC で動いている Orca）に任せます。「Orca のリモートを出す」でペアリング先を選んだときだけ、そのペアリング先を指定して動かし、CLI がそのマシンへ通信します。
 
 `install.ps1` が行うのは次のことだけです。ネットワークには通信しません。管理者の権限を求めません。
 

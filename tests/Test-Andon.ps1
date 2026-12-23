@@ -1544,6 +1544,15 @@ try {
     New-ItemProperty -LiteralPath $settingsKey -Name 'ServerIdle' -PropertyType String -Value '0' -Force | Out-Null
     Assert-Equal (Read-AndonSettings -Key $settingsKey).ServerIdle $null 'DWORD でない ServerIdle は使わない'
 
+    # 「Claude と Codex のリミットを出す」（D-260）。1 の DWORD だけをオンとみなす
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).Limits $false 'Limits を覚えていなければオフ'
+    Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ Limits = 1 })
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).Limits $true 'Limits が 1 ならオン'
+    Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ Limits = 2 })
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).Limits $false 'Limits が 1 でなければオフ'
+    New-ItemProperty -LiteralPath $settingsKey -Name 'Limits' -PropertyType String -Value '1' -Force | Out-Null
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).Limits $false 'DWORD でない Limits は使わない'
+
     # 選んだ Orca のペアリング先（D-141、D-149）。文字の値で、ID を ; で区切る。形の違うものは使わない
     Assert-Equal @((Read-AndonSettings -Key $settingsKey).OrcaRemote).Count 0 'OrcaRemote を覚えていなければ、どれも選んでいない'
     Write-AndonSettingText -Key $settingsKey -Name 'OrcaRemote' -Value 'env-1;bad id;env-2'
@@ -5097,6 +5106,344 @@ $rvIgnored | Add-Member -NotePropertyName Ignored -NotePropertyValue $true
 Assert-Equal "$(Clear-GroupUnread -Entries @($rvIgnored) -Group 'orca')|$($rvIgnored.Unread)" 'False|True' '「表示しない」から戻しても、無視した行の完了は既読にしない'
 Assert-True ((Get-AndonFunctionText 'Set-AllRead') -match 'Test-EntryAsking \$e\) -and \(Get-EntryMode -Entry \$e -LocalMode \$script:LocalMode -OrcaMode \$script:OrcaMode\) -le 0\) \{ continue \}') '「すべて既読」は、「表示しない」で隠している待ちを確認済みにしない'
 Assert-True ((Get-AndonFunctionText 'Set-ClaudeCompactHookEnabled').Contains('圧縮のきっかけ')) '確かめる画面に、きっかけも書くと示す'
+# ---------------------------------------------------------------------------
+Write-Host '== リミット（D-259、D-260）: 答えを読む'
+# 例の値は作りもの。本物の claude と codex は起動しない
+$lmUtc = [datetime]::SpecifyKind([datetime]'2026-01-05T03:30:00', [DateTimeKind]::Utc)
+$lmLocal = $lmUtc.ToLocalTime()
+$lmEpoch = ([DateTimeOffset]$lmUtc).ToUnixTimeSeconds()
+Assert-Equal (ConvertTo-LimitTime $lmEpoch) $lmLocal 'リセットの時刻: epoch の秒（Codex）を、この PC の時刻にする'
+Assert-Equal (ConvertTo-LimitTime '2026-01-05T03:30:00.000000+00:00') $lmLocal 'リセットの時刻: ISO 8601 の文字（Claude）'
+Assert-Equal (ConvertTo-LimitTime (Get-JsonValue (ConvertFrom-Json '{"t":"2026-01-05T03:30:00+00:00"}') 't')) $lmLocal 'リセットの時刻: ConvertFrom-Json を通した値（PowerShell 7 は日付にする）'
+foreach ($bad in $null, '', 'soon', 0, -1, $true, [long]::MaxValue) { Assert-Equal (ConvertTo-LimitTime $bad) $null "リセットの時刻: 読めない値は `$null（$bad）" }
+
+function New-ClaudeLimitLine {
+    param([string]$Limits, [string]$Id = 'andon-limits', [string]$Subtype = 'success', [string]$Available = 'true')
+    return '{"type":"control_response","response":{"subtype":"' + $Subtype + '","request_id":"' + $Id + '","response":{"subscription_type":"x","rate_limits_available":' + $Available + ',"rate_limits":{"limits":' + $Limits + '}}}}'
+}
+function Format-LimitWindows { param($Windows) return (@($Windows | ForEach-Object { "$($_.Label)/$($_.Title)/$($_.Used)/$(if ($_.ResetsAt) { $_.ResetsAt.ToString('MMddHHmm') })" }) -join ' ') }
+$lmAt = $lmLocal.ToString('MMddHHmm')
+$lmClaude = '[{"kind":"session","percent":9,"resets_at":"2026-01-05T03:30:00+00:00","scope":null},{"kind":"weekly_all","percent":71.5,"resets_at":null},' +
+'{"kind":"weekly_scoped","percent":130,"resets_at":"2026-01-05T03:30:00+00:00","scope":{"model":{"display_name":"Model A"}}},' +
+'{"kind":"new_kind","percent":1},{"kind":"no_number","percent":"12"},{"percent":3},null]'
+$r = Read-LimitAnswer -Agent 'claude' -Line (New-ClaudeLimitLine $lmClaude)
+Assert-Equal "$($r.Ok)|$(Format-LimitWindows $r.Windows)" "True|5h/5 時間/9/$lmAt 7d/週/71.5/ Model A/週（Model A）/100/$lmAt new_kind/new_kind/1/ ?/?/3/" 'Claude: 5 時間、週、モデル別、知らない種類の枠を読む。使用率は 0〜100 に収め、数でなければ使わない'
+Assert-Equal (Format-LimitWindows (Read-LimitAnswer 'claude' (New-ClaudeLimitLine '[{"kind":"session","percent":0}]')).Windows) '5h/5 時間/0/' 'Claude: 枠が 1 つでも、使用率が 0 でも読む'
+Assert-Equal (Format-LimitWindows (Read-LimitAnswer 'claude' (New-ClaudeLimitLine '[{"kind":"weekly_scoped","percent":1,"scope":{"model":{"display_name":"a\nb"}}}]')).Windows) 'a b/週（a b）/1/' 'Claude: モデルの名前の改行は、空白にする'
+foreach ($c in @(
+        @{ Line = '{"type":"system","subtype":"init"}'; Text = 'ほかの種類の行' }, @{ Line = (New-ClaudeLimitLine $lmClaude -Id 'other'); Text = 'ほかの要求の答え' },
+        @{ Line = 'not json'; Text = 'JSON でない行' }, @{ Line = ''; Text = '空の行' }, @{ Line = '[]'; Text = '配列' })) {
+    Assert-Equal (Read-LimitAnswer -Agent 'claude' -Line $c.Line) $null "Claude: $($c.Text)は、答えとみなさない"
+}
+foreach ($c in @(
+        @{ Line = (New-ClaudeLimitLine $lmClaude -Subtype 'error'); Text = 'エラーの答え' }, @{ Line = (New-ClaudeLimitLine 'null'); Text = '枠の並びがない答え' },
+        @{ Line = (New-ClaudeLimitLine '[]'); Text = '枠の並びが空の答え' }, @{ Line = (New-ClaudeLimitLine '[{"name":"x"}]'); Text = '1 つも読めない答え' })) {
+    $r = Read-LimitAnswer -Agent 'claude' -Line $c.Line
+    Assert-Equal "$($null -ne $r)|$($r.Ok)|$(@($r.Windows).Count)" 'True|False|0' "Claude: $($c.Text)は、取れなかったことにする"
+}
+$r = Read-LimitAnswer -Agent 'claude' -Line (New-ClaudeLimitLine 'null' -Available 'false')
+Assert-Equal "$($r.Ok)|$(@($r.Windows).Count)" 'True|0' 'Claude: 枠がない使い方（API キーなど）は、枠なしとして取れたことにする'
+
+$lmFlat = '"five_hour":{"utilization":4,"resets_at":"2026-01-05T03:30:00+00:00"},"seven_day":{"utilization":5,"resets_at":null},"model_scoped":[{"display_name":"Model A","utilization":6,"resets_at":null},{"utilization":7}]'
+$lmStale = @(
+    (New-ClaudeLimitLine '[{"kind":"session","percent":1}]'), (New-ClaudeLimitLine '[]').Replace('"limits":[]', '"limits":[],"seven_day":{"utilization":5}'),
+    (New-ClaudeLimitLine 'null').Replace('"limits":null', $lmFlat), (New-ClaudeLimitLine 'null').Replace('"limits":null', "`"limits`":null,$lmFlat") | ForEach-Object { (Read-LimitAnswer 'claude' $_).Stale }) -join ','
+Assert-Equal $lmStale 'False,False,True,True' 'Claude: 枠の並びがない答えは、claude が前に取っておいた古い値とみなす'
+$r = Read-LimitAnswer 'claude' (New-ClaudeLimitLine 'null').Replace('"limits":null', $lmFlat)
+Assert-Equal "$($r.Ok)|$(Format-LimitWindows $r.Windows)" "True|5h/5 時間/4/$lmAt 7d/週/5/ Model A/週（Model A）/6/" 'Claude: 枠の並び（limits）が入っていなければ、five_hour、seven_day、model_scoped から読む'
+Assert-Equal (Format-LimitWindows (Read-LimitAnswer 'claude' (New-ClaudeLimitLine '[]').Replace('"limits":[]', '"limits":[],"five_hour":null,"seven_day":{"utilization":5}')).Windows) '7d/週/5/' 'Claude: 枠の並びが空のときも同じ。値のない枠は出さない'
+Assert-Equal (Format-LimitWindows (Read-LimitAnswer 'claude' (New-ClaudeLimitLine '[{"kind":"session","percent":1}]').Replace('"limits":', "$lmFlat,`"limits`":")).Windows) '5h/5 時間/1/' 'Claude: 枠の並びがあれば、そちらだけを使う'
+
+function New-CodexLimitLine { param([string]$RateLimits) return '{"id":2,"result":{"accountId":"x","rateLimits":' + $RateLimits + '}}' }
+$r = Read-LimitAnswer -Agent 'codex' -Line (New-CodexLimitLine "{`"primary`":{`"usedPercent`":2,`"windowDurationMins`":300,`"resetsAt`":$lmEpoch},`"secondary`":{`"usedPercent`":95,`"windowDurationMins`":10080,`"resetsAt`":null}}")
+Assert-Equal "$($r.Ok)|$(Format-LimitWindows $r.Windows)" "True|5h/5 時間/2/$lmAt 7d/週/95/" 'Codex: 枠の長さから、5 時間と週を見分ける'
+foreach ($c in @(@{ M = 43200; T = '30d/30 日/1/' }, @{ M = 120; T = '2h/2 時間/1/' }, @{ M = 45; T = '45m/45 分/1/' }, @{ M = 'null'; T = '?/長さの分からない枠/1/' })) {
+    Assert-Equal (Format-LimitWindows (Read-LimitAnswer 'codex' (New-CodexLimitLine "{`"primary`":{`"usedPercent`":1,`"windowDurationMins`":$($c.M)},`"secondary`":null}")).Windows) $c.T "Codex: 枠の長さが $($c.M) 分"
+}
+Assert-Equal (Read-LimitAnswer 'codex' '{"id":1,"result":{"userAgent":"x"}}') $null 'Codex: initialize の答えは、リミットの答えとみなさない'
+Assert-Equal (Read-LimitAnswer 'codex' '{"method":"configWarning","params":{}}') $null 'Codex: 知らせは、答えとみなさない'
+Assert-Equal (Read-LimitAnswer 'codex' '{"id":2,"error":{"code":-1,"message":"x"}}').Ok $false 'Codex: エラー（ログインしていないなど）は、取れなかったことにする'
+
+Write-Host '== リミット: 聞き方と、一覧から除くセッション'
+$lmReq = Get-LimitRequest -Agent 'claude' -SessionId 'abc'
+Assert-True ($lmReq.Arguments.Contains('--session-id abc ') -and $lmReq.Arguments.Contains('--no-session-persistence') -and $lmReq.Arguments.Contains('--strict-mcp-config') -and $lmReq.Arguments.EndsWith('--setting-sources ""')) 'Claude: andon が決めた ID で、会話を保存せず、利用者の設定と MCP サーバーを読まずに起動する'
+Assert-Equal (ConvertFrom-Json $lmReq.Text).request.subtype 'get_usage' 'Claude: 書くのは get_usage の 1 行だけ（プロンプトは送らない）'
+Assert-Equal @($lmReq.Text.TrimEnd("`n").Split("`n")).Count 1 'Claude: 書くのは 1 行'
+$lmReq = Get-LimitRequest -Agent 'codex' -Version '9.9.9'
+$lmLines = @($lmReq.Text.TrimEnd("`n").Split("`n") | ForEach-Object { ConvertFrom-Json $_ })
+Assert-Equal "$($lmReq.Arguments)|$(@($lmLines | ForEach-Object { $_.method }) -join ',')|$($lmLines[0].params.clientInfo.name) $($lmLines[0].params.clientInfo.version)" 'app-server|initialize,initialized,account/rateLimits/read|andon 9.9.9' 'Codex: 共有デーモンにつながず（proxy を付けない）、initialize のあとにリミットだけを聞く'
+
+$lmSessions = @([pscustomobject]@{ pid = 1; sessionId = 'own' }, [pscustomobject]@{ pid = 2; sessionId = 'user' }, [pscustomobject]@{ pid = 3 })
+Assert-Equal (@(Select-ForeignSession $lmSessions @('own', 'old') | ForEach-Object { $_ } | ForEach-Object { $_.pid }) -join ',') '2,3' 'andon が起動した claude だけを、一覧から除く（ID のないセッションは残す）'
+Assert-Equal @(Select-ForeignSession $lmSessions @() | ForEach-Object { $_ }).Count 3 'リミットを聞いていなければ、何も除かない'
+Assert-Equal (Select-ForeignSession @() @('own')).Count 0 'セッションが 0 件でも動く'
+$script:State = @{}
+[void](Update-SessionState -Sessions (Select-ForeignSession (ConvertFrom-SessionJson '[{"pid":7,"sessionId":"own","kind":"interactive","status":"busy","cwd":"C:\\work"}]') @('own')) -Now $t0)
+$lmAlert = Update-SessionState -Sessions (Select-ForeignSession (ConvertFrom-SessionJson '[{"pid":7,"sessionId":"own","kind":"interactive","status":"idle","cwd":"C:\\work"}]') @('own')) -Now $t0.AddSeconds(1)
+Assert-Equal "$($script:State.Count)|$([bool]$lmAlert)" '0|False' 'andon が起動した claude は、一覧に出ず、完了としても知らせない'
+Assert-True ($andonText.Contains('Update-SessionState -Sessions (Select-ForeignSession (ConvertFrom-SessionJson $json) $script:LimitSessionIds)')) '一覧を取り直すときに、除いてから渡す'
+
+Write-Host '== リミット: 表示と、次に聞く時刻'
+Assert-Equal (@(0, 70, 70.5, 90, 90.5, 100 | ForEach-Object { Get-LimitLevel $_ }) -join ',') '0,0,1,1,2,2' '残りが 30% を切ったら黄、10% を切ったら赤'
+$lmNow = [datetime]'2026-01-05T10:00:00'
+function New-TestWindow { param([string]$Label, [string]$Title, [double]$Used, $ResetsAt) return [pscustomobject]@{ Label = $Label; Title = $Title; Used = $Used; ResetsAt = $ResetsAt } }
+function Format-LimitSegments { param($State, $Now = $lmNow) return (@(Get-LimitSegments -State $State -Now $Now | ForEach-Object { $_ } | ForEach-Object { "$($_.Text)/$($_.Level)$(if ($_.Rest) { "[$($_.Rest)]" })" }) -join ' ') }
+$lm = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
+Assert-Equal (Format-LimitSegments $lm) '取得中…/0' 'まだ聞いていなければ、取得中'
+Set-LimitResult -State $lm -Failed -Now $lmNow
+Assert-Equal "$(Format-LimitSegments $lm)|$(($lm.Next - $lmNow).TotalSeconds)" '取得できません/0|300' '一度も取れていなければ、取得できないと出し、5 分後に聞き直す'
+Assert-Equal (@(1..5 | ForEach-Object { Set-LimitResult -State $lm -Failed -Now $lmNow; ($lm.Next - $lmNow).TotalSeconds }) -join ',') '600,1200,1800,1800,1800' '続けて取れなければ、間をあける（30 分まで）'
+$lmWindows = @((New-TestWindow '5h' '5 時間' 9.4 $lmNow.AddMinutes(150)), (New-TestWindow '7d' '週' 95 $lmNow.AddDays(2)))
+Set-LimitResult -State $lm -Windows $lmWindows -Now $lmNow
+Assert-Equal "$(Format-LimitSegments $lm)|$($lm.Failures)|$(($lm.Next - $lmNow).TotalSeconds)" '5h 9%/0[あと 2h 30m] 7d 95%/2[あと 2d 0h]|0|300' '取れたら、使用率、色の段階、リセットまでの残り時間を出し、5 分後に聞く'
+Assert-Equal (Format-LimitSegments $lm $lmNow.AddMinutes(151)) '5h 9%/0 7d 95%/2[あと 1d 21h]' '時間がたつと残り時間が減り、リセットの時刻を過ぎた枠には出さない'
+Assert-Equal (@('5.22:10:00', '1.00:00:00', '23:59:59', '01:00:00', '00:59:59', '00:00:20' | ForEach-Object { "$(Format-LimitRest ([TimeSpan]$_)) $(Format-LimitRest ([TimeSpan]$_) -Short)" }) -join ',') '5日22時間 5d 22h,1日0時間 1d 0h,23時間59分 23h 59m,1時間0分 1h 0m,59分 59m,1分 1m' '残り時間の書き方'
+# 古い値（claude が、サーバーに断られて、前に取っておいた値で答えたとき）
+$lmOld = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
+$lmOldWindows = @((New-TestWindow '5h' '5 時間' 1 $lmNow.AddHours(4)), (New-TestWindow 'Model A' '週（Model A）' 13 $lmNow.AddDays(2)))
+Set-LimitResult -State $lmOld -Windows $lmOldWindows -Stale -Now $lmNow
+Assert-Equal (Format-LimitSegments $lmOld) '5h 1%/0[あと 4h 0m] Model A 13%/0[（前の値）]' '初めから古い値なら、いつの値か分からないと添える'
+Assert-True ((Get-LimitTipText -State $lmOld -Now $lmNow).EndsWith("）`nいまの値は取れず、Claude Code が前に取った値を出しています。10:05 にもう一度試します")) '古い値のときは、そのことと、次に試す時刻を出す（取得した時刻は出さない）'
+Set-LimitResult -State $lmOld -Windows ($lmOldWindows + (New-TestWindow 'x' 'x' 3 $null)) -Now $lmNow
+Assert-Equal (Format-LimitSegments $lmOld) '5h 1%/0[あと 4h 0m] Model A 13%/0 x 3%/0' '新しい値が取れたら、添えない'
+Set-LimitResult -State $lmOld -Windows $lmOldWindows -Stale -Now $lmNow.AddMinutes(5)
+Assert-Equal "$(Format-LimitSegments $lmOld $lmNow.AddMinutes(5))|$(($lmOld.Next - $lmNow).TotalMinutes)" '5h 1%/0[あと 3h 55m] Model A 13%/0 x 3%/0[（10:00 時点）]|10' '覚えている値と同じ古い値なら、取れた時刻を添えて、5 分後に聞き直す'
+Assert-True ((Get-LimitTipText -State $lmOld -Now $lmNow.AddMinutes(5)).Contains("`n10:00 に取得`nいまの値は取れず、")) '取れた時刻が分かるなら、それも出す'
+$lmNewer = @((New-TestWindow '5h' '5 時間' 6 $lmNow.AddHours(4)), (New-TestWindow 'Model A' '週（Model A）' 13 $lmNow.AddDays(2)))
+Set-LimitResult -State $lmOld -Windows $lmNewer -Stale -Now $lmNow.AddMinutes(10)
+Assert-Equal (Format-LimitSegments $lmOld $lmNow.AddMinutes(10)) '5h 6%/0[あと 3h 50m] Model A 13%/0[（前の値）]' '覚えている値と違えば、ほかの claude が取った、もっと新しい値なので入れ替える'
+Set-LimitResult -State $lmOld -Failed -Now $lmNow.AddMinutes(15)
+Assert-Equal (Format-LimitSegments $lmOld $lmNow.AddMinutes(15)) '5h 6%/0[あと 3h 45m] Model A 13%/0[（前の値）]' 'そのあと取れなくなっても、いつの値か分からないまま出す'
+$lmSameReset = @((New-TestWindow '5h' '5 時間' 6 $lmNow.AddHours(9)))
+Assert-Equal "$(Test-LimitWindowsKnown -Windows $lmSameReset -Known $lmNewer)|$(Test-LimitWindowsKnown -Windows @((New-TestWindow '5h' '5 時間' 6 $null)) -Known $lmNewer)" 'False|False' '使用率が同じでも、リセットの時刻が違えば、違う値とみなす'
+$lmModel = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
+Set-LimitResult -State $lmModel -Windows @((New-TestWindow 'Model A' '週（Model A）' 13 $lmNow.AddDays(2)), (New-TestWindow '7d' '週' 1 $null)) -Now $lmNow
+Assert-Equal (Format-LimitSegments $lmModel) 'Model A 13%/0 7d 1%/0' 'モデル別の枠と、リセットの時刻が分からない枠には、残り時間を出さない'
+Assert-Equal (Get-LimitTipText -State $lm -Now $lmNow) "Claude のリミット（使用率）`n5 時間: 9%（12:30 にリセット、あと 2時間30分）`n週: 95%（1/7 10:00 にリセット、あと 2日0時間）`n10:00 に取得" 'マウスを乗せると、リセットの時刻と、いつの値かを出す'
+Set-LimitResult -State $lm -Failed -Now $lmNow.AddMinutes(5)
+Assert-Equal (Format-LimitSegments $lm $lmNow.AddMinutes(5)) '5h 9%/0[あと 2h 25m] 7d 95%/2[あと 1d 23h] （10:00 時点）/0' '取れなくなったら、最後の値に、いつの値かを添える'
+Assert-True ((Get-LimitTipText -State $lm -Now $lmNow.AddMinutes(5)).EndsWith("`n10:00 に取得`n取得できませんでした。10:10 にもう一度試します")) '取れなくなったことと、次に試す時刻を出す'
+Set-LimitResult -State $lm -Windows @() -Now $lmNow
+Assert-Equal "$(Format-LimitSegments $lm)|$((Get-LimitTipText -State $lm -Now $lmNow).Contains('枠がありません'))" 'リミットなし/0|True' '枠がなければ、そう出す'
+Set-LimitResult -State $lm -Windows @((New-TestWindow '5h' '5 時間' 95 $lmNow.AddSeconds(60)), (New-TestWindow '7d' '週' 1 $lmNow.AddSeconds(-5))) -Now $lmNow
+Assert-Equal ($lm.Next - $lmNow).TotalSeconds 70 '5 分より前に枠がリセットされるなら、そのすぐあとに聞く（過ぎた時刻は見ない）'
+Assert-Equal (Get-LimitTipText -State $null -Now $lmNow) '' '行がなければ、何も出さない'
+
+Write-Host '== リミット: 本物のパイプで、起動から片付けまで（偽の claude と codex）'
+$lmDir = Join-Path ([IO.Path]::GetTempPath()) ('andon-limit-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $lmDir
+try {
+    # 1 行読むごとに、決まった行を返す。codex は、標準入力が閉じたら答える前に終わる（本物で見た動き）
+    [IO.File]::WriteAllText((Join-Path $lmDir 'claude.ps1'), (@(
+                '$line = [Console]::In.ReadLine()'
+                'if ($line -cnotmatch "^\{.*get_usage") { [Console]::Out.WriteLine("bad first line"); exit 1 }'
+                '[Console]::Out.WriteLine(''{"type":"system"}'')'
+                "[Console]::Out.WriteLine('$(New-ClaudeLimitLine '[{"kind":"session","percent":42}]')')"
+                '$null = [Console]::In.ReadToEnd()'
+            ) -join "`r`n"), [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $lmDir 'old.ps1'), (@(
+                '$null = [Console]::In.ReadLine()'
+                "[Console]::Out.WriteLine('$((New-ClaudeLimitLine 'null').Replace('"limits":null', $lmFlat).Replace('"2026-01-05T03:30:00+00:00"', 'null'))')"
+                '$null = [Console]::In.ReadToEnd()'
+            ) -join "`r`n"), [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $lmDir 'codex.ps1'), (@(
+                '$in = New-Object IO.StreamReader([Console]::OpenStandardInput())'   # [Console]::In の ReadLineAsync は、待ってしまう
+                'for ($i = 0; $i -lt 3; $i++) { $null = $in.ReadLine() }'
+                '[Console]::Out.WriteLine(''{"id":1,"result":{}}'')'
+                '$rest = $in.ReadLineAsync()'
+                'if ($rest.Wait(300)) { exit 0 }'
+                "[Console]::Out.WriteLine('$(New-CodexLimitLine '{"primary":{"usedPercent":7,"windowDurationMins":300}}')')"
+                '$null = $rest.Wait(20000)'
+            ) -join "`r`n"), [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $lmDir 'quit.ps1'), '$null = [Console]::In.ReadLine(); exit 3', [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $lmDir 'hang.ps1'), 'Start-Sleep -Seconds 60', [Text.Encoding]::ASCII)
+    foreach ($name in 'claude', 'old', 'codex', 'quit', 'hang') {
+        [IO.File]::WriteAllText((Join-Path $lmDir "$name.cmd"), "@powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0$name.ps1`"`r`n", [Text.Encoding]::ASCII)
+    }
+    $lmStart = { param($State) Start-LimitPoll -Agent $State.Agent -Exe $State.Exe -Now (Get-Date) -Version '9.9.9' }
+    $script:LimitSessionIds = @('a', 'b', 'c', 'd')
+    $lmCases = @(
+        @{ Agent = 'claude'; Exe = 'claude.cmd'; Expected = '5h 42%/0'; Text = 'Claude: 起動から値を取るまで通る' }
+        @{ Agent = 'claude'; Exe = 'old.cmd'; Expected = '5h 4%/0 7d 5%/0 Model A 6%/0[（前の値）]'; Text = 'Claude: 古い値で答えたら、古い値として出す' }
+        @{ Agent = 'codex'; Exe = 'codex.cmd'; Expected = '5h 7%/0'; Text = 'Codex: 答えを受け取るまで標準入力を閉じず、値を取るまで通る' }
+        @{ Agent = 'claude'; Exe = 'quit.cmd'; Expected = '取得できません/0'; Text = '答える前に終わったら、取れなかったことにする' }
+    )
+    # 待つ時間が重なるよう、同時に進める
+    foreach ($c in $lmCases) { $c.State = New-LimitState -Agent $c.Agent -Label 'x' -Exe (Join-Path $lmDir $c.Exe) }
+    Assert-Equal "$(Update-LimitState -State $lmCases[0].State -Now (Get-Date) -Wanted $false -Start $lmStart)|$($null -eq $lmCases[0].State.Poll)" 'False|True' '隠しているあいだは、新しくは聞かない'
+    foreach ($c in $lmCases) { [void](Update-LimitState -State $c.State -Now (Get-Date) -Wanted $true -Start $lmStart); $c.Process = $c.State.Poll.Process; $c.Id = $c.Process.Id; $c.Changed = $false }
+    Assert-Equal "$($script:LimitSessionIds.Count)|$($script:LimitSessionIds -contains 'd')|$($script:LimitSessionIds -contains 'a')" '4|False|True' 'claude を起動するたびに ID を覚え、古いものから忘れる（codex では覚えない）'
+    $until = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $until -and @($lmCases | Where-Object { $_.State.Poll }).Count -gt 0) {
+        foreach ($c in $lmCases) { if ($c.State.Poll -and (Update-LimitState -State $c.State -Now (Get-Date) -Wanted $false -Start $lmStart)) { $c.Changed = $true } }
+        Start-Sleep -Milliseconds 50
+    }
+    foreach ($c in $lmCases) {
+        Assert-Equal "$($c.Changed)|$(Format-LimitSegments $c.State)|$($null -eq $c.State.Poll)|$($null -eq (Get-Process -Id $c.Id -ErrorAction SilentlyContinue))" "True|$($c.Expected)|True|True" "$($c.Text)（プロセスは残らない）"
+    }
+    # 答えないプロセス。時間は、渡す時刻で進める
+    $lm = New-LimitState -Agent 'codex' -Label 'x' -Exe (Join-Path $lmDir 'hang.cmd')
+    [void](Update-LimitState -State $lm -Now (Get-Date) -Wanted $true -Start $lmStart)
+    $lmId = $lm.Poll.Process.Id
+    $lmChild = $null
+    $until = (Get-Date).AddSeconds(15)
+    while (-not $lmChild -and (Get-Date) -lt $until) {
+        $lmChild = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$lmId and Name='powershell.exe'") | Select-Object -First 1
+        if (-not $lmChild) { Start-Sleep -Milliseconds 100 }
+    }
+    Assert-Equal "$(Update-LimitState -State $lm -Now (Get-Date) -Wanted $true -Start $lmStart)|$($null -ne $lmChild)" 'False|True' '答えを待っているあいだは、何も変えない'
+    $lmChanged = Update-LimitState -State $lm -Now (Get-Date).AddSeconds(21) -Wanted $true -Start $lmStart
+    $until = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $until -and (Get-Process -Id @($lmId, $lmChild.ProcessId) -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 50 }
+    Assert-Equal "$lmChanged|$(Format-LimitSegments $lm)|$($null -eq $lm.Poll)|$(@(Get-Process -Id @($lmId, $lmChild.ProcessId) -ErrorAction SilentlyContinue).Count)" 'True|取得できません/0|True|0' '20 秒答えなければ、子孫ごと止めて、取れなかったことにする'
+    $lm = New-LimitState -Agent 'codex' -Label 'x' -Exe (Join-Path $lmDir 'missing.exe')
+    Assert-Equal "$(Update-LimitState -State $lm -Now (Get-Date) -Wanted $true -Start $lmStart)|$($lm.Failures)" 'True|1' '起動できなければ、取れなかったことにする'
+}
+finally {
+    $script:LimitSessionIds = @()
+    Remove-Item -LiteralPath $lmDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host '== リミット: 下端の行の並べ方'
+function New-TestLimitRow { param([string]$Items) return [pscustomobject]@{ Items = @($Items -split ' ' | ForEach-Object { $v = $_ -split ','; [pscustomobject]@{ Room = [int]$v[0]; RestRoom = [int]$v[1]; Rest = $v[2]; Timed = $v[3] -ne 'note' -and [int]$v[1] -gt 0 } }) } }
+# 左端 50、すき間 6。1 段に要る幅は 50+40+70+6+40+70+6+60=342、2 段は 50+70+6+70=196（後ろのモデル別の枠は、入らなくてもよい）
+$lmRowA = New-TestLimitRow '40,70,a 40,70,b 60,0,'
+$lmRowB = New-TestLimitRow '40,70,a 40,70,b'
+$lmChoice = { param($Rows, [int]$Width) $r = Select-LimitLayout -Rows $Rows -Left 50 -Gap 6 -Width $Width; "$($r.Lines)$($r.ShowRest)" }
+Assert-Equal (@(342, 341, 196, 195 | ForEach-Object { & $lmChoice @($lmRowA, $lmRowB) $_ }) -join ',') '1True,2True,2True,1False' '1 段に入れば右に、入らなければ 2 段にして下に残り時間を置く。2 段でも入らなければ省く'
+Assert-Equal "$(& $lmChoice @($lmRowB, $lmRowA) 341),$(& $lmChoice @($lmRowB) 341)" '2True,1True' '段の数は、一番長い行に合わせて、全部の行で揃える'
+Assert-Equal "$(& $lmChoice @((New-TestLimitRow '40,70, 40,70,')) 250),$(& $lmChoice @((New-TestLimitRow '40,70, 40,70,b')) 250)" '1False,2True' '残り時間が 1 つもなければ 1 段。1 つでもあれば、ない枠の場所も空けておく（リセットの前後で段の数が動かない）'
+
+$lmRowNote = New-TestLimitRow '40,70,a 40,70,b 60,90,n,note'
+Assert-Equal (@(432, 431, 196, 195 | ForEach-Object { & $lmChoice @($lmRowNote) $_ }) -join ',') '1True,2True,2True,1False' 'いつの値かの文は、1 段に入らなければ 2 段にする。2 段で入らなくても、5h と 7d の残り時間は省かない'
+
+Write-Host '== リミット: 下端の行を描く、つなぎ込み'
+$limitPanel = New-Object System.Windows.Forms.Panel
+try {
+    foreach ($fn in 'ConvertTo-ThemeColor', 'Get-LimitKeyAt', 'Update-LimitLayout', 'Show-LimitRows') { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
+    $scale = 1
+    $script:LimitPadding = 3
+    $script:LimitLine = 20
+    $script:LimitTextFlags = [System.Windows.Forms.TextFormatFlags]'SingleLine, NoPrefix, VerticalCenter'
+    $limitPanel.Size = New-Object System.Drawing.Size(400, 46)
+    $a = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
+    $b = New-LimitState -Agent 'codex' -Label 'Codex' -Exe 'x'
+    Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' 95 $null), (New-TestWindow '7d' '週' 75 $null)) -Now $lmNow
+    Set-LimitResult -State $b -Windows @((New-TestWindow '5h' '5 時間' 10 $null)) -Now $lmNow
+    $script:LimitStates = @($a, $b)
+    foreach ($theme in 'Light', 'Dark') {
+        $script:Palette = Get-ThemePalette -Theme $theme
+        $bmp = New-Object System.Drawing.Bitmap(400, 46)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            Update-LimitLayout -Width 400
+            Show-LimitRows -Graphics $g
+            # 1 行目は、左から 95%、75% の順。2 行目は 10%
+            $order = @{}
+            foreach ($y in 4, 24) { $order[$y] = @(foreach ($x in 0..399) { $bmp.GetPixel($x, $y).ToArgb() }) }
+            $red = (ConvertTo-ThemeColor $script:Palette.Rows[0].Back).ToArgb()
+            $yellow = (ConvertTo-ThemeColor $script:Palette.Rows[1].Back).ToArgb()
+            $redAt = [array]::IndexOf($order[4], $red)
+            Assert-Equal "$($redAt -gt 0 -and [array]::IndexOf($order[4], $yellow) -gt $redAt)|$($order[24] -contains $red -or $order[24] -contains $yellow)" 'True|False' "${theme}: 残りの少ない枠の地を、赤（待ちの行の色）と黄（完了の行の色）にする"
+        }
+        finally { $g.Dispose(); $bmp.Dispose() }
+    }
+    # 2 つめの枠（75%）が入りきらない幅では、その枠の色も数字も出さない
+    $limitPanel.Width = 130
+    $bmp = New-Object System.Drawing.Bitmap(130, 46)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        Update-LimitLayout -Width 130
+        Show-LimitRows -Graphics $g
+        $line = @(foreach ($x in 0..129) { $bmp.GetPixel($x, 4).ToArgb() })
+        Assert-Equal "$($line -contains $red)|$($line -contains $yellow)" 'True|False' '入りきらない枠は、途中で切らずに出さない'
+    }
+    finally { $g.Dispose(); $bmp.Dispose() }
+    # 残り時間を、広ければ使用率の右に、狭ければ下に描き、もっと狭ければ省く。2 行目（枠が 1 つ）の、描いた字の右端と下端で見る。
+    # 1 行目は枠が 2 つなので、260 では 1 段に入らず、200 では 2 段にも入らない
+    $drawn = @{}
+    $lmSoon = (Get-Date).AddHours(3)
+    foreach ($c in @(@{ Name = 'なし'; Width = 400; At = $null }, @{ Name = '広い'; Width = 400; At = $lmSoon }, @{ Name = '狭い'; Width = 260; At = $lmSoon }, @{ Name = 'もっと狭い'; Width = 180; At = $lmSoon })) {
+        Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' 1 $c.At), (New-TestWindow '7d' '週' 1 $c.At)) -Now $lmNow
+        Set-LimitResult -State $b -Windows @((New-TestWindow '5h' '5 時間' 10 $c.At)) -Now $lmNow
+        $limitPanel.Width = $c.Width
+        Update-LimitLayout -Width $c.Width
+        $h = $limitPanel.Height
+        $first = 3 + 20 * $script:LimitLayout.Lines   # 2 行目の始まり
+        $bmp = New-Object System.Drawing.Bitmap($c.Width, $h)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $g.Clear([System.Drawing.Color]::White)
+            Show-LimitRows -Graphics $g
+            $white = [System.Drawing.Color]::White.ToArgb()
+            $ink = @(foreach ($x in 0..($c.Width - 1)) { foreach ($y in $first..($h - 1)) { if ($bmp.GetPixel($x, $y).ToArgb() -ne $white) { [pscustomobject]@{ X = $x; Y = $y } } } })
+            $drawn[$c.Name] = [pscustomobject]@{
+                Height = $h; Lines = $script:LimitLayout.Lines
+                Right = ($ink | Measure-Object X -Maximum).Maximum - $script:LimitLayout.Left; Bottom = ($ink | Measure-Object Y -Maximum).Maximum - $first
+            }
+        }
+        finally { $g.Dispose(); $bmp.Dispose() }
+        if ($c.Name -eq '狭い') {
+            $keys = @(2, 3, 42, 43, 82, 83 | ForEach-Object { [string](Get-LimitKeyAt (New-Object System.Drawing.Point(10, $_))) }) -join ','
+            Assert-Equal $keys ',#limit:claude,#limit:claude,#limit:codex,#limit:codex,' '2 段のときも、マウスの場所から、どの行の上かを決める'
+        }
+    }
+    Assert-Equal (@('なし', '広い', '狭い', 'もっと狭い' | ForEach-Object { "$($drawn[$_].Lines)/$($drawn[$_].Height)" }) -join ' ') '1/46 1/46 2/86 1/46' '幅が足りなければ 2 段にして、行の高さも増やす。2 段でも入らなければ 1 段に戻す'
+    Assert-Equal "$($drawn['広い'].Right -gt $drawn['なし'].Right + 20)|$($drawn['広い'].Bottom -lt 20)" 'True|True' '広ければ、残り時間を使用率の右に描く'
+    Assert-Equal "$($drawn['狭い'].Bottom -gt 20)|$($drawn['狭い'].Right -lt $drawn['広い'].Right)" 'True|True' '狭ければ、残り時間を使用率の下に描く'
+    Assert-Equal "$($drawn['もっと狭い'].Right -eq $drawn['なし'].Right)|$($drawn['もっと狭い'].Bottom -lt 20)" 'True|True' 'もっと狭ければ、残り時間を省いて、使用率だけにする'
+    # 古い値は、灰色で描く（使用率の字の、平均の明るさで比べる。一番濃い点は、縁の色のにじみで決まるので使わない）
+    $ink = @{}
+    foreach ($old in $false, $true) {
+        $script:Palette = Get-ThemePalette -Theme 'Light'
+        $limitPanel.ForeColor = [System.Drawing.Color]::Black
+        Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' 1 $null)) -Stale:$old -Now $lmNow
+        $limitPanel.Width = 400
+        Update-LimitLayout -Width 400
+        $bmp = New-Object System.Drawing.Bitmap(400, 46)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $g.Clear([System.Drawing.Color]::White)
+            Show-LimitRows -Graphics $g
+            $left = $script:LimitLayout.Left
+            $ink[$old] = (@(foreach ($x in $left..($left + $script:LimitLayout.Rows[0].Items[0].Width)) { foreach ($y in 4..21) { $v = $bmp.GetPixel($x, $y).GetBrightness(); if ($v -lt 0.95) { $v } } }) | Measure-Object -Average).Average
+        }
+        finally { $g.Dispose(); $bmp.Dispose() }
+    }
+    Assert-True ($ink[$true] -gt $ink[$false] + 0.1) '古い値は、灰色で描く'
+    # 残り時間や使用率の桁が変わっても、並べ方を選ぶ幅は変わらない
+    $rooms = @(foreach ($c in @(@{ Used = 1; At = (Get-Date).AddMinutes(5.5) }, @{ Used = 88; At = (Get-Date).AddMinutes(1439.5) })) {
+            Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' $c.Used $c.At)) -Now $lmNow
+            Update-LimitLayout -Width 400
+            $item = $script:LimitLayout.Rows[0].Items[0]
+            "$($item.Room - $item.Width -ge 0),$($item.RestRoom - $item.RestWidth -ge 0),$($item.Room)+$($item.RestRoom)"
+        })
+    Assert-True ($rooms[0].StartsWith('True,True,') -and $rooms[0] -eq $rooms[1]) '桁が変わるたびに、1 段と 2 段が入れ替わらない'
+    $lmBefore = $script:LimitLayout
+    Update-LimitLayout -Width 0
+    Assert-True ([object]::ReferenceEquals($script:LimitLayout, $lmBefore)) '最小化して幅が 0 になっても、並べ方を変えない'
+    $limitPanel.Width = 400
+    $keys = @(2, 3, 22, 23, 42, 43 | ForEach-Object { [string](Get-LimitKeyAt (New-Object System.Drawing.Point(10, $_))) }) -join ','
+    Assert-Equal $keys ',#limit:claude,#limit:claude,#limit:codex,#limit:codex,' 'マウスの場所から、どの行の上かを決める'
+    Assert-Equal ([string](Get-LimitKeyAt (New-Object System.Drawing.Point(-1, 10)))) '' '行の外では、何も出さない'
+}
+finally {
+    $limitPanel.Dispose()
+    foreach ($fn in 'ConvertTo-ThemeColor', 'Get-LimitKeyAt', 'Update-LimitLayout', 'Show-LimitRows') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
+    $script:LimitStates = @()
+    $script:LimitLayout = $null
+}
+$lmCall = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-LimitState' }, $true))
+Assert-Equal $lmCall.Count 1 'リミットを進めるのは、timer の 1 か所'
+$lmTick = $andonText.IndexOf('$changed = Update-LimitState')
+$lmPoll = $andonText.IndexOf('            if ($script:PollTask) {')
+Assert-True ($lmTick -gt 0 -and $lmPoll -gt $lmTick) 'リミットは、途中で戻る claude agents --json の処理より前に進める'
+Assert-True ((Get-AndonFunctionText 'Update-ListView').Contains('Update-LimitLayout -Width $form.ClientSize.Width')) '一覧を作り直すたびに、残り時間も描き直す'
+Assert-True ($andonText -match '(?s)\$form\.Add_Layout\(\{.{0,400}?Update-LimitLayout -Width \$width.{0,200}?if \(-not \$lvV\.Visible') '幅が変わったら、子を並べる前に、並べ方と高さを決める'
+Assert-True ($andonText.Contains('-Wanted $form.Visible -Start {')) '聞くのは、ウィンドウを出しているあいだだけ'
+Assert-True ((Get-AndonFunctionText 'Start-LimitPoll') -match '(?s)LimitSessionIds = .*Start-RedirectedProcess') 'claude の ID は、起動する前に覚える'
+Assert-True ($andonText -match '(?s)\$form\.Add_FormClosed\(\{.*?Stop-Limits.*?ReleaseMutex') '終了するときに、聞いている途中のプロセスを片付ける'
+Assert-True ($andonText -match '(?s)\$miLimits\.Add_Click\(\{.*?Anthropic.*?OpenAI.*?MessageBoxButtons\]::YesNo.*?LimitsShown = \$enabled') '出す前に、何を動かし、どこへ通信するかを示して確かめる'
 # ---------------------------------------------------------------------------
 $passed = $script:Count - $script:Failures
 Write-Host ''
