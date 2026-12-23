@@ -64,6 +64,11 @@
     - ウィンドウを表示していれば、タイトルバーも点滅させる。点滅は、andon を前面に出したときのほか、
       きっかけになったセッションのウィンドウを前面に出したときや、そのセッションが待ちでも完了でもなくなったときに止める。
       VS Code のウィンドウは題名のフォルダ名や workspace 名で、VS Code の外のターミナルのウィンドウはウィンドウそのもので見分ける。
+    - 知らせているセッションのウィンドウを、利用者が自分で前面に出してキーかマウスを操作したら、確認済みにする（完了は待機に戻す）。
+      見るのは、前面のウィンドウと、最後に操作した時刻だけ。確認した待ち・エラーは、並びはそのまま、薄い赤で「許可待ち（確認済み）」
+      のように出し、アイコンの色と件数に数えない。行や通知から開いたとき、既読にしたときも同じ。
+    - 行の右クリックの「無視する」で、そのセッションを無視にできる。戻すか、セッションが終わるまで、一覧の一番下に灰色で
+      「無視（待機）」「無視（許可待ち）」のように出し、アイコンの色、件数、点滅、通知、外部デバイスの色と件数に数えない。
     - 行をクリックすると、そのセッションを開く。VS Code の外のターミナル（Windows Terminal、cmd や PowerShell のウィンドウ）で
       動いていれば、そのウィンドウを前面に出す（最小化していれば元に戻す）。どのウィンドウかは、セッションのプロセスから親へたどり、
       コンソールを映しているウィンドウで決める。VS Code の中（統合ターミナル、拡張機能のパネル）のセッションと、ウィンドウが
@@ -181,6 +186,9 @@ function New-StateEntry {
         # 行の右クリックで選んだ「待機として出す」（$null は選んでいない）、その 2 つとトレイのメニューから決めた、確認したあと待機として
         # 出すか（Update-ShellIdle）。D-171、D-172
         Server = $null; ShellOverride = $null; ShellIdle = $false
+        # 行の右クリックで「無視する」にしたか（Ignored。戻すか、セッションが終わるまで続く。D-256）と、開くかウィンドウを見るかして
+        # 確認した待ち・エラー（Seen。そのときの状態の印（Get-EntryMark）を覚え、状態が変わったら効かなくなる。空は、していない。D-253）
+        Ignored = $false; Seen = ''
     }
     if ($entry.Unread) { $entry.AlertAt = $Now }
     return $entry
@@ -317,9 +325,73 @@ function Test-EntryError {
     return $Entry.Kind -eq 'codex' -and $Entry.Status -eq 'error'
 }
 
-function Get-Rank {
+function Test-EntryAsking {
+    <# 利用者の手を待っているセッションか（待ちか、エラーで止まった Codex）。一覧では赤で出す #>
     param($Entry)
-    if ($Entry.Status -eq 'waiting' -or (Test-EntryError $Entry)) { return 0 }
+    return $Entry.Status -eq 'waiting' -or (Test-EntryError $Entry)
+}
+
+function Get-EntryMark {
+    <# 今の状態の印（状態、待っている理由、その状態になった時刻）。確認済みは、この印を覚え、印が変わったら
+       効かなくなる（次に状態が変わるまで。D-253）。答えて同じ待ちにもう一度なったときも、時刻が違うので効かない。
+       Codex の共有デーモンにつなぎ直して同じ待ちを戻したときは、時刻も戻るので、効いたまま。
+       Codex の同じ許可要求は、hook からは permission prompt、共有デーモンからは approval と届くので、同じ理由として扱う
+       （デーモンが確かめたときや、切れて hook の表示に戻ったときに、確認済みを終わらせない） #>
+    param($Entry)
+    $since = ''
+    if ($Entry.Since) { $since = [string]([datetime]$Entry.Since).Ticks }
+    $reason = [string]$Entry.WaitingFor
+    if ($reason -eq 'approval') { $reason = 'permission prompt' }
+    return '{0}|{1}|{2}' -f $Entry.Status, $reason, $since
+}
+
+function Test-EntryIgnored {
+    <# 行の右クリックで「無視する」にしたセッションか（D-252、D-256）。一覧の一番下に灰色で出し、アイコンの色、件数、点滅、通知に
+       数えない。状態が変わっても続き、戻すか、セッションが終わるまで知らせない #>
+    param($Entry)
+    return [bool]$Entry.Ignored
+}
+
+function Test-EntrySeen {
+    <# 確認した待ち・エラーか（行や通知から開いた、そのウィンドウを前面に出して操作した、既読にした。D-253）。
+       並びは待ちのまま、薄い赤で出し、アイコンの色、件数、点滅に数えない。無視した行は、無視として扱う #>
+    param($Entry)
+    if (-not $Entry.Seen -or -not (Test-EntryAsking $Entry) -or (Test-EntryIgnored $Entry)) { return $false }
+    return [string]$Entry.Seen -ceq (Get-EntryMark $Entry)
+}
+
+function Test-EntryPending {
+    <# まだ知らせているセッションか（待ち・エラー・完了のうち、無視も確認もしていないもの）。アイコンの色、「待ち N 件」、点滅に数える #>
+    param($Entry)
+    if ((Get-Rank $Entry) -gt 1) { return $false }
+    return -not (Test-EntrySeen $Entry)
+}
+
+function Set-EntrySeen {
+    <# セッションを確認済みにする。完了は待機に戻し、待ち・エラーは確認済みとして出す（D-253） #>
+    param($Entry)
+    $Entry.Unread = $false
+    if (Test-EntryAsking $Entry) { $Entry.Seen = Get-EntryMark $Entry }
+}
+
+function Set-EntryIgnored {
+    <# セッションを無視にする（$On が偽なら戻す）。どの状態のセッションでもできる（D-256）。
+       無視しているあいだに起きた完了は、既読にしない。戻したときに、完了として出る（通知は出さない） #>
+    param($Entry, [bool]$On)
+    $Entry.Ignored = $On
+}
+
+function Get-Rank {
+    <# 並び順。0: 待ち・エラー、1: 完了、2: 実行中、3: 待機、4: 無視したセッション（一番下。D-252） #>
+    param($Entry)
+    if (Test-EntryIgnored $Entry) { return 4 }
+    return Get-StateRank $Entry
+}
+
+function Get-StateRank {
+    <# セッションの状態そのものの並び順（0〜3。無視を見る前。Get-Rank） #>
+    param($Entry)
+    if (Test-EntryAsking $Entry) { return 0 }
     if (($Entry.Status -eq 'idle' -or $Entry.Status -eq 'shell') -and $Entry.Unread) { return 1 }
     # 確認したあとも裏のシェルが動いていれば、実行中と同じに並べ、トレイでも実行中と数える（D-169）。行の色は Get-RowStyle。
     # 待機として出すもの（dev サーバーなど。ShellIdle。D-171、D-172）は、待機と同じ
@@ -328,6 +400,17 @@ function Get-Rank {
 }
 
 function Get-StatusLabel {
+    <# 一覧と通知に出す状態の文字。無視した行は「無視（許可待ち）」「無視（待機）」、確認した待ちは「許可待ち（確認済み）」のように、
+       本当の状態も出す #>
+    param($Entry)
+    $label = Get-StateLabel $Entry
+    if (Test-EntryIgnored $Entry) { return "無視（$label）" }
+    if (Test-EntrySeen $Entry) { return "$label（確認済み）" }
+    return $label
+}
+
+function Get-StateLabel {
+    <# セッションの状態そのものの文字（無視と確認済みを添える前。Get-StatusLabel） #>
     param($Entry)
     switch ($Entry.Status) {
         'waiting' {
@@ -376,7 +459,7 @@ function Test-SessionVisible {
        拡張機能のパネルのセッションは、パネルを閉じても待機中のまま残るので、待機中（確認済み）なら一覧に出さない #>
     param($Entry, [int]$LocalMode = 2, [int]$OrcaMode = 2)
     if ((Get-EntryMode -Entry $Entry -LocalMode $LocalMode -OrcaMode $OrcaMode) -le 0) { return $false }
-    return -not ($Entry.Sdk -and (Get-Rank $Entry) -eq 3)
+    return -not ($Entry.Sdk -and (Get-StateRank $Entry) -eq 3)   # 無視にしていても、待機なら出さない
 }
 
 function Get-AlertLevel {
@@ -384,7 +467,8 @@ function Get-AlertLevel {
        実行中と待機が混ざるとき、セッションが 0 件のときは none。$Entries には一覧に出すものだけを渡す
        （一覧に出さない拡張機能のパネルの待機は、緑を止めない） #>
     param([object[]]$Entries)
-    $ranks = @(foreach ($e in $Entries) { Get-Rank $e })
+    # 無視した行と、確認した待ち・エラーは、ないものとして決める（緑も止めない。D-252、D-253）
+    $ranks = @(foreach ($e in $Entries) { if (-not (Test-EntryIgnored $e) -and -not (Test-EntrySeen $e)) { Get-Rank $e } })
     if ($ranks -contains 0) { return 'waiting' }
     if ($ranks -contains 1) { return 'done' }
     if ($ranks.Count -gt 0 -and @($ranks | Where-Object { $_ -ne 2 }).Count -eq 0) { return 'busy' }
@@ -427,16 +511,44 @@ function Get-PendingFlashKeys {
     $keep = @{}
     foreach ($k in @($FlashKeys.Keys)) {
         $e = $State[$k]
-        if (-not $e -or (Get-Rank $e) -gt 1) { continue }
+        if (-not $e -or -not (Test-EntryPending $e)) { continue }
         if ((Get-EntryMode -Entry $e -LocalMode $LocalMode -OrcaMode $OrcaMode) -le 0) { continue }
         $mark = $FlashKeys[$k]
-        if ($mark.Window) {
-            if ($ForegroundWindow -ne 0 -and [long]$mark.Window -eq $ForegroundWindow) { continue }
-        }
-        elseif (Test-VSCodeWindowTitle -Title $ForegroundTitle -RootName $mark.RootName) { continue }
+        if (Test-FlashMarkForeground -Mark $mark -ForegroundTitle $ForegroundTitle -ForegroundWindow $ForegroundWindow) { continue }
         $keep[$k] = $mark
     }
     return $keep
+}
+
+function Test-FlashMarkForeground {
+    <# セッションのウィンドウ（$Mark。Get-FlashMark）が、前面にあるか。VS Code の外のターミナルのセッション（Window あり）は
+       前面のウィンドウで、それ以外は前面の VS Code のウィンドウの題名で見分ける #>
+    param($Mark, [string]$ForegroundTitle, [long]$ForegroundWindow = 0)
+    if (-not $Mark) { return $false }
+    if ($Mark.Window) { return $ForegroundWindow -ne 0 -and [long]$Mark.Window -eq $ForegroundWindow }
+    return Test-VSCodeWindowTitle -Title $ForegroundTitle -RootName $Mark.RootName
+}
+
+function Get-SeenKeys {
+    <# まだ知らせているセッション（$Marks。キー -> ウィンドウの見分け方）のうち、利用者が見たとみなすもののキー。
+       そのセッションのウィンドウが前面にあり、知らせたあとにキーかマウスの操作（$LastInput。最後に操作した時刻）があったもの。
+       席を外しているあいだに終わったものは、ウィンドウが前面にあっても、戻って操作するまで残す（D-253）。
+       同じウィンドウのセッションは、どれも見たとみなす（見分けられるのはウィンドウまで）。
+       グループの設定を「表示しない」にしたセッションは、見たことにしない #>
+    param([hashtable]$Marks, [hashtable]$State, [string]$ForegroundTitle, [long]$ForegroundWindow = 0, $LastInput = $null,
+        [int]$LocalMode = 2, [int]$OrcaMode = 2)
+    $keys = @()
+    if ($null -eq $LastInput) { return $keys }
+    foreach ($k in @($Marks.Keys)) {
+        $e = $State[$k]
+        if (-not $e -or -not (Test-EntryPending $e)) { continue }
+        if ((Get-EntryMode -Entry $e -LocalMode $LocalMode -OrcaMode $OrcaMode) -le 0) { continue }
+        $at = $e.AlertAt
+        if (-not $at) { $at = $e.Since }
+        if (-not $at -or [datetime]$LastInput -le [datetime]$at) { continue }
+        if (Test-FlashMarkForeground -Mark $Marks[$k] -ForegroundTitle $ForegroundTitle -ForegroundWindow $ForegroundWindow) { $keys += [string]$k }
+    }
+    return $keys
 }
 
 function Format-Elapsed {
@@ -1294,7 +1406,7 @@ function Clear-GroupUnread {
     param([object[]]$Entries, [string]$Group)
     $changed = $false
     foreach ($e in @($Entries)) {
-        if ($null -eq $e -or (Get-EntryGroup $e) -ne $Group -or (Get-Rank $e) -eq 0 -or -not $e.Unread) { continue }
+        if ($null -eq $e -or (Get-EntryGroup $e) -ne $Group -or (Test-EntryAsking $e) -or -not $e.Unread) { continue }
         $e.Unread = $false
         $changed = $true
     }
@@ -1826,6 +1938,9 @@ function Get-ThemePalette {
                 1 = [pscustomobject]@{ Back = @(105, 85, 20); Fore = @(255, 255, 255); Bold = $true; Hover = @(123, 105, 48) }   # 完了: 暗い黄
                 2 = [pscustomobject]@{ Back = @(30, 64, 38); Fore = @(235, 235, 235); Bold = $false; Hover = @(56, 86, 64) }     # 実行中: 暗い緑
                 3 = [pscustomobject]@{ Back = @(25, 25, 25); Fore = @(140, 140, 140); Bold = $false; Hover = @(37, 37, 37) }     # 待機
+                # 無視したセッション: 待機と同じ灰色（D-252）。確認した待ち・エラー: 待ちの暗い赤を地の色に半分寄せた色で、太字にしない（D-253）
+                ignored = [pscustomobject]@{ Back = @(25, 25, 25); Fore = @(140, 140, 140); Bold = $false; Hover = @(37, 37, 37) }
+                seen = [pscustomobject]@{ Back = @(68, 32, 32); Fore = @(235, 235, 235); Bold = $false; Hover = @(90, 59, 59) }
                 # シェル実行中（確認した shell）: 実行中の暗い緑に白を 15% 混ぜた色（D-170）
                 shell = [pscustomobject]@{ Back = @(64, 93, 71); Fore = @(235, 235, 235); Bold = $false; Hover = @(87, 112, 93) }
             }
@@ -1845,6 +1960,9 @@ function Get-ThemePalette {
             1 = [pscustomobject]@{ Back = @(255, 240, 180); Fore = $null; Bold = $true; Hover = @(237, 223, 167) }
             2 = [pscustomobject]@{ Back = @(228, 248, 230); Fore = $null; Bold = $false; Hover = @(212, 230, 214) }
             3 = [pscustomobject]@{ Back = $null; Fore = @(128, 128, 128); Bold = $false; Hover = @(237, 237, 237) }      # Gray
+            # 無視したセッション: 待機と同じ灰色（D-252）。確認した待ち・エラー: 待ちの薄い赤に白を 55% 混ぜた色で、太字にしない（D-253）
+            ignored = [pscustomobject]@{ Back = $null; Fore = @(128, 128, 128); Bold = $false; Hover = @(237, 237, 237) }
+            seen = [pscustomobject]@{ Back = @(255, 235, 235); Fore = $null; Bold = $false; Hover = @(237, 219, 219) }
             # シェル実行中（確認した shell）: 実行中の薄い緑に白を 40% 混ぜた色（D-170）
             shell = [pscustomobject]@{ Back = @(239, 251, 240); Fore = $null; Bold = $false; Hover = @(222, 233, 223) }
         }
@@ -1855,6 +1973,8 @@ function Get-RowStyle {
     <# 行の色（Get-ThemePalette の Rows の 1 つ）。並び順（Get-Rank）ごとの色で、確認した shell（シェル実行中）だけは、
        並びは実行中と同じまま、実行中より白っぽい色にする（D-170） #>
     param($Palette, $Entry)
+    if (Test-EntryIgnored $Entry) { return $Palette.Rows['ignored'] }
+    if (Test-EntrySeen $Entry) { return $Palette.Rows['seen'] }
     if ($Entry.Status -eq 'shell' -and -not $Entry.Unread -and -not $Entry.ShellIdle) { return $Palette.Rows['shell'] }
     return $Palette.Rows[(Get-Rank $Entry)]
 }
@@ -3175,10 +3295,15 @@ function Get-DeviceStateModel {
     param([object[]]$Entries, [datetime]$Now)
     $rows = @(foreach ($e in $Entries) {
         $style = Get-Rank $e
+        $rank = $style
         if ($e.Status -eq 'shell' -and -not $e.Unread -and -not $e.ShellIdle) { $style = 'shell' }
+        # 無視したセッションと、確認した待ち・エラーは、知らせていないので、rank は待機と同じ 3 にする（端末は rank で点滅と音を決める）。
+        # 色は style で分ける（知らない style を、端末は待機の色で出す。devices/protocol.md）
+        if (Test-EntryIgnored $e) { $style = 'ignored'; $rank = 3 }
+        elseif (Test-EntrySeen $e) { $style = 'seen'; $rank = 3 }
         [ordered]@{
             key    = [string]$e.Key
-            rank   = Get-Rank $e
+            rank   = $rank
             style  = $style
             label  = Get-StatusLabel $e
             agent  = Get-AgentLabel $e
@@ -3192,7 +3317,7 @@ function Get-DeviceStateModel {
         v       = 1
         now     = [long]([DateTimeOffset]$Now).ToUnixTimeSeconds()
         alert   = Get-AlertLevel $Entries
-        pending = @($Entries | Where-Object { (Get-Rank $_) -le 1 }).Count
+        pending = @($Entries | Where-Object { Test-EntryPending $_ }).Count
         rows    = $rows
     }
 }
@@ -3483,6 +3608,16 @@ public static class AndonWindow {
         f.hwnd = hwnd; f.dwFlags = 0; f.uCount = 0; f.dwTimeout = 0;
         FlashWindowEx(ref f);
     }
+    [StructLayout(LayoutKind.Sequential)]
+    struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+    // 最後にキーかマウスを操作してからのミリ秒。分からなければ -1。分かるのは時刻だけで、何を操作したかは分からない
+    public static long GetIdleMilliseconds() {
+        LASTINPUTINFO i = new LASTINPUTINFO();
+        i.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+        if (!GetLastInputInfo(ref i)) return -1;
+        return (long)unchecked((uint)Environment.TickCount - i.dwTime);
+    }
     public static uint GetProcessId(IntPtr hWnd) { uint pid; GetWindowThreadProcessId(hWnd, out pid); return pid; }
     public static string GetTitle(IntPtr hWnd) {
         StringBuilder sb = new StringBuilder(1024);
@@ -3562,7 +3697,7 @@ function Open-OrcaRemoteSession {
             catch { Stop-OrcaTabSwitch }
         }
     }
-    $Entry.Unread = $false
+    Set-EntrySeen -Entry $Entry
 }
 
 function Open-Session {
@@ -3579,17 +3714,17 @@ function Open-Session {
         if ($window.OrcaPath) {
             try { Start-OrcaTabSwitch -OrcaPath $window.OrcaPath -Cwd $Entry.Cwd -Agent (Get-SessionAgent $Entry) } catch { Stop-OrcaTabSwitch }
         }
-        $Entry.Unread = $false
+        Set-EntrySeen -Entry $Entry
         return
     }
     if (-not $script:CodeCmd) {
-        $Entry.Unread = $false
+        Set-EntrySeen -Entry $Entry
         return
     }
     $target = Find-VSCodeTarget -Cwd $Entry.Cwd
     if (-not $target) { return }
     Start-VSCode -Target $target -CodeExe $script:CodeExe -CodeCmd $script:CodeCmd
-    $Entry.Unread = $false
+    Set-EntrySeen -Entry $Entry
 }
 
 function Invoke-OpenSession {
@@ -3979,6 +4114,7 @@ function Invoke-Alert {
 $script:CodeProcessName = 'Code'
 if ($script:CodeExe) { $script:CodeProcessName = [IO.Path]::GetFileNameWithoutExtension($script:CodeExe) }
 $script:FlashKeys = @{}   # 点滅のきっかけになったセッション -> そのウィンドウの見分け方（Get-FlashMark）
+$script:SeenMarks = @{}   # まだ知らせているセッション -> そのウィンドウの見分け方（Get-FlashMark）。Update-SeenByForeground
 
 function Get-ForegroundCodeTitle {
     <# 前面のウィンドウが VS Code なら、その題名。そうでなければ $null #>
@@ -4033,7 +4169,10 @@ function Start-Flash {
     try {
         if ($null -eq $Windows) { throw 'ウィンドウを調べられませんでした' }
         $keys = @{}
-        foreach ($e in $Hits) { $keys[$e.Key] = Get-FlashMark -Entry $e -SessionWindow $Windows[[string]$e.Key] }
+        foreach ($e in $Hits) {
+            $keys[$e.Key] = Get-FlashMark -Entry $e -SessionWindow $Windows[[string]$e.Key]
+            $script:SeenMarks[[string]$e.Key] = $keys[$e.Key]   # 見たかの見張り（Update-SeenByForeground）でも使う
+        }
         $keys = Get-PendingFlashKeys -FlashKeys $keys -State $script:State -ForegroundTitle (Get-ForegroundCodeTitle) `
             -ForegroundWindow ([AndonWindow]::GetForegroundWindow().ToInt64()) -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode
         if ($keys.Count -eq 0) { return }
@@ -4054,6 +4193,43 @@ function Update-Flash {
         if ($script:FlashKeys.Count -eq 0) { [AndonWindow]::StopFlash($form.Handle) }
     }
     catch { $script:FlashKeys = @{} }   # 調べられなければ、andon を前面に出すまで点滅を続ける（これまでと同じ）
+}
+
+function Update-SeenByForeground {
+    <# まだ知らせているセッション（待ち・エラー・完了）のウィンドウを、利用者が自分で前面に出して操作していたら、確認済みにする
+       （完了は待機に、待ち・エラーは確認済みに。D-251、D-253）。確認済みにしたものがあれば $true。
+       見るのは、前面のウィンドウと、最後にキーかマウスを操作した時刻だけ。何を操作したかは見ない。
+       ウィンドウの見分け方は、セッションごとに 1 回だけ調べて覚える（知らせたあとに操作があったときに調べる）。
+       andon が前面にあるあいだは、何もしない #>
+    param([datetime]$Now)
+    $pending = @{}
+    foreach ($e in @($script:State.Values)) {
+        if ((Test-EntryPending $e) -and (Test-SessionVisible $e -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode)) { $pending[[string]$e.Key] = $e }
+    }
+    foreach ($k in @($script:SeenMarks.Keys)) { if (-not $pending.ContainsKey($k)) { $script:SeenMarks.Remove($k) } }
+    if ($pending.Count -eq 0 -or $form.ContainsFocus) { return $false }
+    $idle = [AndonWindow]::GetIdleMilliseconds()
+    if ($idle -lt 0) { return $false }
+    $lastInput = $Now.AddMilliseconds(-$idle)
+    $hwnd = [AndonWindow]::GetForegroundWindow()
+    if ($hwnd -eq [IntPtr]::Zero) { return $false }
+    # 知らせたあとに操作があったセッションだけ、ウィンドウを調べる（席を外しているあいだは、プロセスを調べない）
+    $need = @($pending.Values | Where-Object {
+            $at = $_.AlertAt
+            if (-not $at) { $at = $_.Since }
+            $at -and $lastInput -gt $at -and -not $script:SeenMarks.ContainsKey([string]$_.Key)
+        })
+    if ($need.Count -gt 0) {
+        $windows = Get-AlertWindows -Hits $need
+        foreach ($e in $need) { $script:SeenMarks[[string]$e.Key] = Get-FlashMark -Entry $e -SessionWindow $windows[[string]$e.Key] }
+    }
+    $seen = @(Get-SeenKeys -Marks $script:SeenMarks -State $script:State -ForegroundTitle (Get-ForegroundCodeTitle) `
+            -ForegroundWindow $hwnd.ToInt64() -LastInput $lastInput -LocalMode $script:LocalMode -OrcaMode $script:OrcaMode)
+    foreach ($k in $seen) {
+        Set-EntrySeen -Entry $script:State[$k]
+        $script:SeenMarks.Remove($k)
+    }
+    return $seen.Count -gt 0
 }
 
 [void][AndonNative]::SetProcessDPIAware()
@@ -4289,6 +4465,9 @@ $form.Controls.Add($btnUpdate)
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $miOpen = $menu.Items.Add('開く')
 $miRead = $menu.Items.Add('既読にする')
+# セッションを、戻すか終わるまで無視する（一番下に灰色で出し、アイコンの色や件数に数えず、通知もしない。D-252、D-256）
+$miIgnore = New-Object System.Windows.Forms.ToolStripMenuItem('無視する')
+[void]$menu.Items.Add($miIgnore)
 # 裏のシェルだけが動いているセッションを、確認したあと待機として出すか、そのセッションだけ選ぶ（D-172）
 $miShellIdle = New-Object System.Windows.Forms.ToolStripMenuItem('待機として出す')
 [void]$menu.Items.Add($miShellIdle)
@@ -4835,7 +5014,7 @@ function Update-ListView {
     # マウスを乗せた行の中身を出しているなら、書き換えた一覧に合わせる。合わせられなくても、一覧は出す
     try { Sync-HoverTip } catch { }
 
-    $pending = @($entries | Where-Object { (Get-Rank $_) -le 1 }).Count
+    $pending = @($entries | Where-Object { Test-EntryPending $_ }).Count
     if ($pending -gt 0) { $form.Text = "andon - 待ち $pending 件" } else { $form.Text = 'andon' }
 
     # 変わったときだけ差し替える（毎回差し替えると、トレイのアイコンがちらつく）
@@ -4882,7 +5061,8 @@ function Switch-AndonWindow {
 }
 
 function Set-AllRead {
-    foreach ($e in $script:State.Values) { $e.Unread = $false }
+    # 無視した行は、そのまま（戻したときに、無視していたあいだの完了が分かる）。待ち・エラーは、確認済みにする
+    foreach ($e in $script:State.Values) { if (-not (Test-EntryIgnored $e)) { Set-EntrySeen -Entry $e } }
     Update-ListView
 }
 
@@ -5131,11 +5311,20 @@ $miOpen.Add_Click({
     })
 $miRead.Add_Click({
         $e = Get-SelectedEntry
-        if ($e) { $e.Unread = $false; Clear-ListSelection; Update-ListView }
+        if ($e) { Set-EntrySeen -Entry $e; Clear-ListSelection; Update-ListView }
+    })
+# 「無視する」は、どの行でも選べる。無視した行ではチェックが付き、もう一度選ぶと戻る
+$miIgnore.Add_Click({
+        $e = Get-SelectedEntry
+        if ($e) { Set-EntryIgnored -Entry $e -On (-not (Test-EntryIgnored $e)); Update-Flash }
+        Clear-ListSelection
+        Update-ListView
     })
 # 「待機として出す」は、裏のシェルだけが動いている（shell の）セッションでだけ選べる。チェックは、今そのセッションに当たっているもの
 $menu.Add_Opening({
         $e = Get-SelectedEntry
+        $miIgnore.Enabled = $null -ne $e
+        $miIgnore.Checked = $null -ne $e -and (Test-EntryIgnored $e)
         $isShell = $null -ne $e -and $e.Status -eq 'shell'
         $miShellIdle.Enabled = $isShell
         $miShellIdle.Checked = $isShell -and (Get-ShellIdleChoice -Entry $e -AutoIdle $script:ServerIdle)
@@ -5445,6 +5634,8 @@ $timer.Add_Tick({
         try {
             $now = Get-Date
             Update-Flash
+            # 自分でウィンドウを前面に出して見たセッションを、確認済みにする。失敗しても状態の表示は続ける
+            try { if (Update-SeenByForeground -Now $now) { Update-ListView } } catch { }
             # Codex のセッション。下の claude agents --json の処理は途中で return するので、その前に行う。
             # 失敗しても、Claude のセッションの表示は続ける（次の回に読み直す）
             try {

@@ -54,7 +54,7 @@ Before sending, the bridge checks that state.json is a JSON object without raw c
 | --- | --- |
 | `now` | Unix time when andon wrote the file. It can be old; a device uses it only until the first heartbeat |
 | `alert` | `waiting`, `done`, `busy` or `none` |
-| `pending` | Number of sessions that are waiting or done |
+| `pending` | Number of sessions that are waiting or done. Sessions that the user ignored, and waiting sessions that the user has looked at, are not counted here or in `alert` |
 | `rows` | The sessions, in display order |
 
 Each item of `rows`:
@@ -62,8 +62,8 @@ Each item of `rows`:
 | Field | Meaning |
 | --- | --- |
 | `key` | Identifies the session |
-| `rank` | 0: waiting or stopped on an error, 1: done, 2: busy, 3: idle |
-| `style` | Row color: the number 0 to 3 as in `rank`, or `"shell"` |
+| `rank` | 0: waiting or stopped on an error, 1: done, 2: busy, 3: idle. A session that the user ignored, and a waiting session that the user has looked at, are 3 |
+| `style` | Row color: the number 0 to 3, `"shell"`, `"seen"` (waiting, looked at but not answered) or `"ignored"` (ignored by the user, in any status). It is the same as `rank` except for these three |
 | `label` | Text of the status |
 | `agent` | Text of the agent mark, such as `Claude` or `Codex` |
 | `name` | Name of the session |

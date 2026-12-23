@@ -108,6 +108,14 @@ def test_parse_line():
     assert parse_line(b"\xff\xfe", str_only_loads) == (None, None)  # UTF-8 でないものは捨てる
 
 
+def test_row_colors():
+    from andon_model import row_colors
+    assert row_colors("0")[2] and row_colors(0) == row_colors("0")
+    seen = row_colors("seen")
+    assert seen[0] != row_colors("0")[0] and seen[0][0] > seen[0][1] and not seen[2]  # 確認した待ちは、薄い赤で太字でない
+    assert row_colors("ignored") == row_colors("3") == row_colors("unknown")  # 無視と知らない style は、待機の色
+
+
 def test_state_sounds():
     st = State()
     row = {"key": "a", "rank": 0, "style": "0", "label": "許可待ち", "since": 9900}
