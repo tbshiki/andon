@@ -1,373 +1,117 @@
 # andon
 
-<img src="assets/andon-192.png" alt="警戒・軽快・リラックスの猫を描いた三色の積層灯" width="96">
+<img src="assets/andon-192.png" alt="A stack light with three colored lenses and a cat on each: alert on red, lively on yellow, asleep on green" width="96">
 
-Claude Code や Codex を動かしているときに、**入力を待っているセッションを一覧し、クリック 1 回でそのウィンドウへ移る**ための、Windows 向けの小さなウィンドウです。VS Code の統合ターミナルや拡張機能のパネルのほか、Windows Terminal や cmd、PowerShell のウィンドウで起動したセッションも一覧に出ます。設定すれば、Codex（OpenAI の Codex CLI）のセッションも一覧に出ます（下の「[Codex のセッション](#codex-のセッション)」）。
+A small window for Windows that **lists your Claude Code and Codex sessions, puts the ones waiting for you at the top, and takes you to a session's window with one click**.
 
-全部のウィンドウを巡回して終わったものを目で探す代わりに、許可待ち・質問待ち・完了したセッションが色付きで上に並びます。名前は、工場で各工程の状態を並べて表示し、助けが必要な工程が点灯する表示盤「アンドン」から取りました。
+Instead of checking every window to see what has finished, you see it in one place. andon lists sessions in VS Code (the integrated terminal and the extension panels), Windows Terminal, cmd and PowerShell windows, and [Orca](https://github.com/stablyai/orca). It is named after the andon boards in factories, which light up when a station needs help.
 
-## 表示
+> [!NOTE]
+> andon's window, menus, and notifications are in Japanese only for now. These documents quote on-screen text as it appears, followed by an English translation.
 
-通知領域のアイコンを右クリックすると、「andon を表示」「すべて既読」「終了」を直接選べます。設定は次のメニューにまとめています。
+This README describes the latest version. For an older version, read the README at that version's [tag](https://github.com/tbshiki/andon/tags).
 
-| メニュー | 設定 |
-|---|---|
-| 表示 | テーマ、横並び、フォルダ名のみ表示 |
-| 利用状況 | Claude と Codex のリミット、残量で表示 |
-| セッションと通知 | ターミナル、Orca、dev サーバーの扱い |
-| Claude と Codex | Claude の圧縮、Codex の連携と診断、共有デーモン |
+## What it shows
 
-「フォルダ名のみ表示」は、縦表示のときに使えます。起動時はフォルダ名と使用率を表示します。残量に切り替えるには、先にリミットの表示をオンにします。
-
-ウィンドウとインストール時のショートカットには積層灯のアイコンを使います。通知領域では、状態を色で示します。
-
-| 状態 | 色 | 意味 |
+| Status | Color | Meaning |
 |---|---|---|
-| 許可待ち / 質問待ち | 赤 | Claude（または Codex）があなたの承認や回答を待っている |
-| エラー | 赤 | Codex のセッションが、利用上限などのエラーで止まった（下の「Codex の共有デーモンで待ちとエラーを補う」をオンにしたときだけ） |
-| 完了 | 黄 | 実行中から待機（またはシェル実行中）に変わり、まだ確認していない |
-| 実行中 | 緑 | ツールの実行や応答の生成中 |
-| シェル実行中 | 白っぽい緑 | 返事は終わり、次のプロンプトを待っているが、裏のシェル（ビルドなど）が動いている（確認済み） |
-| 待機 | 灰 | 次のプロンプトを待っている（確認済み）。裏で dev サーバーだけが動いているときは「待機（サーバー）」 |
-| 許可待ち（確認済み）など | 薄い赤 | 待ちやエラーを確認したが、まだ答えていない。並びは待ちのままで、アイコンの色と件数には数えない |
-| 無視（待機）、無視（許可待ち）など | 灰 | 右クリックの「無視する」で無視にしたセッション。一覧の一番下に出し、アイコンの色と件数には数えず、通知もしない |
+| 「許可待ち」 (waiting for permission), 「質問待ち」 (waiting for an answer) | Red | Claude or Codex needs your approval or your answer |
+| 「エラー」 (error) | Red | A Codex session stopped because of an error, such as a usage limit. Shown only with the [shared daemon option](docs/codex.md#shared-daemon) |
+| 「完了」 (finished) | Yellow | The reply is finished and you have not looked at it yet |
+| 「実行中」 (running) | Green | Running a tool or writing a reply |
+| 「シェル実行中」 (shell running) | Pale green | The reply is finished and read, but a background shell, such as a build, is still running |
+| 「待機」 (idle) | Gray | Waiting for your next prompt |
 
-- 一覧の「セッション」の列には、名前の前に、Claude Code のセッションなら「Claude」、Codex のセッションなら「Codex」と出します（「Claude · 名前」。名前がないときは「Claude」か「Codex」だけ）。Orca のリモートのセッションも、Orca が返すエージェントの種類で同じに出します。Windows の通知は、題に状態と名前（「許可待ち · api-refactor」）、本文に「Claude Code」か「Codex」とフォルダの名前（「Claude Code · backend」。名前と同じなら省きます）を出します。同時に 2 件以上あれば、題は先頭のセッションと残りの件数（「許可待ち · api-refactor（ほか 1 件）」）、本文は残りのセッション（3 件まで）です。クリックすると、題に出ているセッションが開きます。
-- Claude Code が自動で付けるセッションの名前は、作業フォルダの名前の英数字から作られるようです。英数字のない（日本語だけなどの）フォルダでは「claude-a1」のような名前になるので、andon は一覧と通知で、代わりにフォルダの名前を出します。自分で付けた名前は、そのまま出します（「claude-」と 16 進の 2 文字だけの名前は、自動で付いた名前とみなします）。
-- 行をクリックすると、そのセッションのウィンドウが前面に出ます。VS Code の中（統合ターミナル、拡張機能のパネル）のセッションは、そのフォルダを開いている VS Code のウィンドウです。VS Code の外（Windows Terminal、cmd や PowerShell のウィンドウ）のセッションは、そのターミナルのウィンドウで、最小化していれば元に戻します。Windows Terminal は、ウィンドウを前面に出すだけで、タブまでは選びません。[Orca](https://github.com/stablyai/orca)（ターミナルの区画で Claude Code や Codex を動かすアプリ）の区画のセッションは、Orca のウィンドウで、Orca の CLI を使って、そのセッションのタブにも切り替えます。同じ worktree で同じ種類のエージェント（Claude Code か Codex）を 2 つ以上動かしているときは、どのタブか分からないので、ウィンドウを前面に出すだけです。右クリックの「開く」も同じです。
-- 黄は、行をクリックする、右クリックの「既読にする」、「すべて既読」、そのセッションで次のプロンプトを送る、のいずれかで消えます。andon を通さずに、そのセッションのウィンドウを自分で前面に出して、キーかマウスを操作したときも消えます。完了したときにそのウィンドウがすでに前面にあっても、操作するまでは残ります（席を外しているあいだの完了を見落とさないため）。
-- 赤（待ちとエラー）は、同じ操作で「許可待ち（確認済み）」のような薄い赤になります。まだ答えていないので並びは上のままですが、アイコンの色、件数、点滅には数えません。答えるなどして状態が変わると、元の出し方に戻ります。ただし、答えたあと、andon が状態を取り直すより早く、同じ理由の待ちにもう一度なったときは、見分けられず「確認済み」のまま残ります。
-- 見分けられるのはウィンドウまでです。同じ VS Code のウィンドウや、同じ Windows Terminal、Orca のウィンドウにあるセッションは、別のタブを見ていても、まとめて確認済みになります。ウィンドウの見分け方は、下の点滅と同じです。ウィンドウを探さないセッション（共有のデーモンで動く Codex など）は、作業フォルダを開いている VS Code のウィンドウで見分けるので、別のターミナルで動かしていても、その VS Code を操作すると確認済みになります。
-- 行を右クリックして「無視する」を選ぶと、そのセッションを一覧の一番下に灰色で「無視（待機）」「無視（許可待ち）」のように、今の状態を添えて出します。無視したセッションは、アイコンの色、件数、点滅、通知、外部デバイスの色と件数に数えません。状態が変わっても無視のままで、待ちや完了になっても知らせないので、戻し忘れに注意してください。もう一度「無視する」を選ぶと戻り、無視していたあいだの完了は「完了」として出ます（通知は出しません）。「すべて既読」では変わりません。セッションが終わるか、andon を終了すると忘れます。Orca のリモートのセッションは、ペアリング先を読めなくなったときや、この PC の Orca を閉じたときにも忘れます。
-- Claude が裏でシェル（dev サーバーなど）を動かしたまま返事を終えたときも、完了として知らせます。確認したあとも裏のシェルが動いていれば、実行中より白っぽい緑で「シェル実行中」と出します（並びは実行中と同じ）。裏のシェルが終わって Claude が続きを始めると、実行中に戻ります。裏のシェルが止まっても Claude が続きを始めないときは、待機になります。Claude が裏のテストやビルドが終わるのを待つために返事を終えたときも、完了になります。
-- 裏のシェルが全部、ポートを開いて待ち受けているもの（dev サーバーなど）なら、確認したあとは、灰色の「待機（サーバー）」と出します。ビルドなど、待ち受けない裏のシェルも動いているあいだは「シェル実行中」です。並びとトレイのアイコンの数え方も、待機と同じです。トレイのメニューの「セッションと通知」→「dev サーバーは待機として出す」で切り替えます（初めはオン）。行を右クリックして「待機として出す」を選ぶと、そのセッションだけ逆にできます。選んだものは、そのセッションが終わるか、andon を終了するまで覚えます。dev サーバーでないシェルを待機にしたときは「待機（シェル）」と出します。返事が終わったときの完了と通知は、どちらでも出ます。
-- Claude Code は、待機しているセッションの会話を、自分で圧縮することがあります（Claude Code の画面には「Compacted while idle」と出ます）。そのあいだセッションは実行中になるので、andon は、終わったときに完了として知らせます。トレイのアイコンを右クリックして「Claude と Codex」→「Claude の圧縮を「完了」にしない」を選ぶと、これを知らせなくなります。
-  - 選ぶと、何を書くかを示して確かめてから、Claude Code の設定（`~/.claude/settings.json`）に、andon の hook を 2 つ足します（会話の圧縮の前に動く `PreCompact` と、後に動く `PostCompact`）。ほかの設定は 1 文字も変えません。書き換える前に、`settings.json.andon-backup` に写しを作ります。もう一度選ぶと、andon の hook だけを外します（設定に `hooks` がなかったときは、andon が作った空の `hooks` が残ります。BOM と、ほかのバイトは変えません。UTF-8 として読めないバイトがあるときは、触りません）。
-  - 待機（か、シェル実行中、完了）のセッションが、圧縮のあいだだけ実行中になったときは、前の状態のまま出し、終わっても知らせません。自分で `/compact` を打ったときも同じです。未読の完了は、未読のまま残ります。
-  - 圧縮だけだったと言い切れないときは、これまでどおり完了として知らせます。逆に、プロンプトを送った直後に圧縮が起き、その終わりから 5 秒以内に返事が終わる短いターンは、圧縮と見分けられず、完了を知らせません。プロンプトを送った直後に圧縮が起きたターンは、圧縮のあいだだけ前の状態のまま見え、圧縮が終わって 5 秒たつと実行中に変わり、返事が終わると完了として知らせます。
-  - インストールした andon と、clone から動かしている andon は、hook のパスが違います。最後にチェックを付けたほうの andon の hook が、設定に残ります。
-- VS Code の Claude Code 拡張機能（パネル）のセッションは、待機中は表示しません。拡張機能は、パネルを閉じても `claude` を終了させずに待機中のまま残すためです。実行中・シェル実行中・待ち・完了のときは表示します。完了は、ターミナルのセッションと同じく、確認するまで残ります。確認したあとの「待機（サーバー）」「待機（シェル）」も、待機と同じく表示しません。
-- andon はタスクバーには出ず、通知領域（タスクトレイ）にアイコンを置きます。アイコンの色は、一覧に出ているセッションから決めます。赤があれば赤、黄があれば黄、全部が実行中（シェル実行中を含む）なら緑、それ以外（実行中と待機が混ざっている、セッションがない、など）は灰になります。赤と黄の件数は、ウィンドウのタイトルとアイコンのツールチップに出ます。
-- 新しく待ちや完了が出たとき、andon が前面になければ Windows の通知を出し、ウィンドウのタイトルバーを点滅させます。通知をクリックすると、行のクリックと同じく、そのセッションのウィンドウが前面に出ます。通知の送り元は `andon` と表示されます（下の「インストール」で作られるショートカットや、「clone して動かす」の方法で起動したとき。対話で使っている PowerShell で直接 `.\andon.ps1` を動かしたときは、andon を終えたあともそのシェルに andon の名前が残らないよう、送り元は PowerShell のままにします）。通知を止めたり、バナーを出さないようにしたりするときは、Windows の「設定 → システム → 通知」で `andon` を選びます。
-- 点滅は、andon を前面に出したときのほか、そのセッションのウィンドウを前面に出したとき（通知のクリックでも、直接でも）や、そのセッションが待ちでも完了でもなくなったとき（答えた、次のプロンプトを送った、既読にした）に止まります。VS Code ウィンドウは、題名に入るフォルダ名や workspace 名で見分けるので、VS Code の設定 `window.title` を変えていると見分けられません。VS Code の外のターミナルは、ウィンドウそのもので見分けます。Windows Terminal と Orca では、そのウィンドウで別のタブを見ていても止まります。そのセッションのウィンドウがすでに前面にあるときは、点滅しません。
-- トレイのアイコンを右クリックして「セッションと通知」を開き、「ターミナルのセッション」と「Orca のセッション」から、それぞれ「表示して通知する」「表示するだけ（通知しない）」「表示しない」を選べます。選んだものは、次に起動したときも同じです。
-  - 「Orca のセッション」は、Orca の区画のセッションと、Orca のリモートのセッション（下の「Orca のリモートのセッション」）です。「ターミナルのセッション」は、それ以外の全部です。VS Code の統合ターミナル、VS Code の拡張機能のパネル、Windows Terminal・cmd・PowerShell のウィンドウ、Codex の VS Code の拡張機能のセッションが入ります。
-  - 「表示するだけ」では、Windows の通知だけを出しません。点滅と、一覧やアイコンの色・件数は変わりません。
-  - 「表示しない」にしたセッションは、一覧、件数、アイコンの色、点滅、通知のどれにも出ません。戻したとき、隠していたあいだに完了したものは「待機」（確認済み）として出ます。
-  - ターミナルのセッションは、初めは「表示して通知する」です。Orca のセッションは、初めは「表示するだけ」です。Orca が自分で通知するので、重ならないようにするためです。バージョン 0.3.2 で「Orca のセッションも通知する」を選んでいたときは、「表示して通知する」から始まります。
-  - 「Orca のセッション」は、Orca が動いているときと、「表示するだけ」から変えたときに出ます。
-- ウィンドウの × や最小化では、終了せずにトレイに隠れます。トレイのアイコンをクリックすると、表示と非表示が切り替わります。終了は、トレイのアイコンの右クリックのメニューから行います。
-- ウィンドウの位置と大きさ、「常に手前」は、次に起動したときに戻ります。モニターを外したなどで画面の外になっていれば、一番近い画面の中に動かします。覚えた値は `HKCU\Software\tbshiki\andon` に置きます。
-- トレイのアイコンを右クリックして「表示」→「テーマ」から、ライト・ダーク・Windows に合わせる（既定）を選べます。Windows に合わせるときは、Windows の「設定 → 個人用設定 → 色」の「既定のアプリ モード」に従い、変えるとすぐに切り替わります。ダークでも、待ちは赤、完了は黄、実行中は緑の、暗い色の行で示します。トレイのアイコンの色は、テーマによらず同じです。
-- 一覧は、初めは縦表示です。1 件を 3 段（上の段に状態と経過、中の段にセッション名、下の段にフォルダ）で出し、一覧の上には、まだ確認していない許可待ちと完了の件数を出します。縦に細長いウィンドウを画面の端に置くのに向いています。セッション名がないときは、中の段にフォルダの名前を出します。「Claude」か「Codex」は、名前の前ではなく、中の段の右端に出します。フォルダが入りきらないときは、途中を「…」で省略して、最後のフォルダ名を残します。
-- トレイのアイコンを右クリックして「表示」→「横並び」にチェックを入れると、1 件を 1 行にして、列に分けて出す横の一覧に変わります。チェックを外すと、縦表示に戻ります。切り替えても、ウィンドウの位置と大きさは変わりません。選んだ表示は、次に起動したときも同じです。
-- 一覧の行にマウスを乗せて止めると、状態と経過を見出しにして、セッション名や作業フォルダのフルパスを表示します。状態を検知した時刻、セッション開始時刻、起動元、Orca の接続先、Codex のセッション ID の末尾最大 8 文字などは、分かるものだけ表示します。シェルが動いていれば、dev サーバーだけと判定できたときにその旨も表示します。縦表示と横並びで共通です。表示には通常の更新ですでに得た情報だけを使い、マウスを乗せたときに追加の通信、ファイルの読み取り、コマンドの実行はしません。マウスを行から外すか、クリックすると消えます。乗せたままでも、10 秒で消えます（同じ行の中でマウスを動かすと、また出ます）。この窓は、andon が前面になくても出て、出しても前面のウィンドウは変わりません。
-- トレイのアイコンを右クリックして「利用状況」→「Claude と Codex のリミットを出す」を選ぶと、5 時間や週のリミットの使用率を、ウィンドウの下端に、バーと数字で出します。5h が 5 時間、7d が週で、使用率の右はリセットまでの残り時間です（4h32m は 4 時間 32 分）。Claude のモデル別のリミットがあれば、モデルの名前で出します。初めはオフです。
-  - 残りが 30% を切ると黄、10% を切ると赤になります。行にマウスを乗せて止めると、リセットの時刻を出します。
-  - 縦表示では、枠ごとに 1 行です。横並びでは、入る幅があれば Claude と Codex を 1 行に並べ、足りなければ 1 行ずつにします。もっと狭ければ、縦表示と同じ形にします。それでも残り時間が入らない幅では、残り時間を省きます。
-  - ウィンドウを出しているあいだ、5 分ごとに、この PC の `claude` と `codex` を短く起動して聞きます。プロンプトは送らず、ログイン情報も読みません。VS Code や拡張機能は要りません。
-  - 取れなくなったら、最後の値を灰色にして「（10:00 時点）」のように添え、間をあけて聞き直します。いつの値か分からないときは「（前の値）」と添えます。セッションの一覧には影響しません。
-- Windows 11 では、新しいアイコンは最初、通知領域の `^` の中に隠れています。常に見えるようにするには、`^` の中からアイコンをタスクバーへドラッグします。
+The icon in the notification area is red if a session you have not looked at yet is waiting, yellow if one has finished, green if every session is running, and gray otherwise. When a session starts waiting or finishes while you are in another window, andon also shows a Windows notification.
 
-## 動作環境
+## Requirements
 
-- Windows 10 / 11
-- Windows PowerShell 5.1 または PowerShell 7
-- Claude Code（Codex だけを使う場合は不要。`claude agents --json` が対話セッションの `status` を返すバージョン。動作確認は 2.1.318）
-- VS Code（なくても動きます。VS Code の中のセッションを開くときに使い、`code` コマンドを手がかりに `Code.exe` を探します。探すのは andon を起動したときだけなので、andon を起動したあとに VS Code をインストールしたときは、andon を起動し直してください）
-- Codex CLI（なくても動きます。Codex のセッションも一覧に出すときに使います。hooks が使えるバージョン。動作確認は 0.167.0）
+- Windows 10 or 11, with Windows PowerShell 5.1 or PowerShell 7
+- Claude Code, Codex CLI, or both. The versions andon was tested with are in [docs/how-it-works.md](docs/how-it-works.md#tested-configurations). Codex sessions appear after a [short setup](docs/codex.md)
+- VS Code is optional. andon uses it to open sessions that run in VS Code
 
-Claude Code は、VS Code の統合ターミナル、Windows Terminal、cmd や PowerShell のウィンドウ、Orca の区画など、どこで普通に `claude` を起動しても対象になります。VS Code 拡張機能のパネルで会話したときも、実行中・待ち（許可・質問）・完了と表示されることを確認しています。VS Code がないときも、一覧と通知は使えます。クリックで開けるのは VS Code の外のターミナルのウィンドウ（Orca を含む）だけで、ウィンドウが分からないセッションは、クリックで既読にするだけです。
+## Install
 
-### Codex のセッション
+You don't need administrator rights.
 
-Codex CLI（`codex`）を使っていれば、Codex のセッションも一覧に出せます。Codex がなくても andon は動きます。Claude Code がなくても起動できます。起動時に `claude` が見つからなければ、Claude Code の監視を省きます。
-
-1. トレイのアイコンを右クリックして、「Claude と Codex」→「Codex の状態を出す」を選びます。Codex の hooks の設定（`~/.codex/hooks.json`）に、andon の hook を足します。ほかの hook は変えません。書き換える前に、`hooks.json.andon-backup` に写しを作ります。
-2. ターミナルで `codex` を起動し、`/hooks` を開いて、andon の hook（`andon-codex-hook.ps1` を動かすもの）を信頼します。Codex は、信頼していない hook を動かしません。
-3. VS Code の Codex 拡張機能で使うときは、VS Code を起動し直します。拡張機能は、起動したときに hooks を読むためです。
-
-出るもの:
-
-- ターミナルの `codex` と、VS Code の Codex 拡張機能のセッションが出ます。
-- 状態は、実行中（プロンプトを送った）、許可要求（Codex が許可を求めた）、完了（返事が終わった）、待機です。質問待ちとエラーを表示するには下の共有デーモン連携が必要です。
-- Codex は、利用上限や通信のエラーで返事が止まったとき、終わりを知らせる hook を動かしません。共有デーモン連携がオフのときと、VS Code 拡張機能、専用ターミナルのセッションでは、次のプロンプトを送るまで「実行中」のまま残ります。
-- 「許可要求」は、許可を求めたことを示します。許可した瞬間は分からないため、コマンドの実行中も赤のままです。同じターンで次のモデル呼び出しが始まると「実行中」に戻ります。次の呼び出しがなければ、完了か中断で表示が変わります。
-- トレイのメニューの「Claude と Codex」に「Codex の連携を修復する」が出たら、選んで不足した hook を追加します。既存の登録とセッション記録を残します。追加した hook は上の手順で信頼してください。実行中への復帰には `PreModelRequest` に対応する Codex が必要です。
-- 「Codex の連携を診断する」で、登録数、不足したイベント、最新の記録時刻、セッション数、読み取りエラー数を確認できます。登録数だけでは hook が信頼されているかは分かりません。
-- 許可の求めを自動のレビューに回す設定（`approvals_reviewer = "auto_review"`）でも、Codex は同じ hook を動かします。hook だけでは見分けられないので、あなたの操作が要らないときにも「許可要求」と出て、通知されます。下の共有デーモン連携をオンにすると、共有デーモン上のセッションでは、あなたを待っているときだけ知らせます。Codex で信頼していないフォルダでは、Codex は許可を求めません。
-- ターミナルの `codex` は、最初のプロンプトを送ったときに一覧に出ます。終了してから 1 分ほどで消えます。
-- VS Code の Codex 拡張機能のセッションは、Claude Code の拡張機能のパネルと同じく、待機中は表示しません。
-- 同じフォルダのセッションが一覧に 2 つ以上出ていれば、フォルダ名に ID 順の番号を添えます（「app #2」など）。数が変わると番号も変わることがあります。行にマウスを乗せると、起動元とセッション ID の末尾最大 8 文字が出ます。
-
-共有デーモンで許可待ち・質問待ちと、エラーで止まったことを確認する場合は、トレイのメニューの「Claude と Codex」→「Codex の共有デーモンで待ちとエラーを補う」をオンにします（既定はオフ）。接続順によっては、デーモンが再起動するまで Codex が OpenAI に伝えるアプリ名が andon になる場合があります。
-
-- hook で把握した共有デーモン上の、実行中・待ちのセッションと、許可を求めたサブエージェントだけが対象です。VS Code 拡張機能と専用ターミナルのセッションは従来の hook 表示を続けます。
-- 許可の求めは、あなたを待っているかをデーモンに確かめてから「許可待ち」と表示し、通知します。確かめるあいだ（最大 5 秒ほど）は「実行中」のままです。自動のレビューに回ったものなど、あなたを待っていないものは知らせません。確かめられなければ、「許可要求」と表示して通知します。
-- サブエージェントの許可の求めも、同じように確かめてから、親のセッションの行に「許可待ち」と表示します。確かめられなければ「許可要求」と表示して通知し、親のセッションの処理が進むまで残ります。
-- 質問は「質問待ち」と表示します。承認や回答の後、処理の再開を確認すると「実行中」に戻ります。
-- デーモンがエラーを返したセッションは「エラー」と表示し、通知します。次のプロンプトを送るまで赤のまま残ります（連携をオフにしても残ります）。返事の途中の割り込みを Codex が断ったときなど、止まっていないのに「エラー」と出ることがまれにあります。そのときは、次に処理が進んだときに「実行中」か「完了」に変わります。
-- 連携には `codex app-server proxy` が使える環境が必要です。「Codex の連携を診断する」で接続状態を確認できます。
-
-クリックしたとき:
-
-- 作業フォルダを開いている VS Code のウィンドウが前面に出ます。
-- ふつうに起動したターミナルの `codex` も、Windows Terminal などのターミナルのウィンドウは前面に出せません。Codex の共有のサーバーの中で動いていて、どのターミナルから動かしているかが分からないためです。
-- 共有のサーバーを使わずにターミナルの中で動いている `codex`（Orca の区画の Codex など）は、Claude Code のセッションと同じく、そのターミナルのウィンドウが前面に出ます。Orca なら、そのタブにも切り替えます。
-
-やめるとき:
-
-- もう一度「Codex の状態を出す」を選んで、チェックを外します。andon の hook だけを消します。
-- Codex は、hook の信頼を、`hooks.json` の中の並びの位置で覚えています。そのため、andon の hook のあとにほかのアプリが足した hook があると、andon の hook を消したとき、それらが前に詰まり、Codex で信頼し直すまで動かなくなります。andon は、外す前にそのことを確かめます。外したあとは、ターミナルで `codex` を起動し、`/hooks` を開いて、確認待ちになった hook を信頼し直してください。アンインストールのときは、確かめずに知らせだけを出します。
-- 逆に、ほかのアプリが自分の hook を消すと、andon の hook が信頼し直しになることがあります。Codex のセッションが出なくなったら、`/hooks` を開いて確かめてください。
-- andon の hook を足し直すとき（andon を別の場所から動かしたときなど）は、今の位置のまま書き換えます。ほかの hook は動かしません。
-- Codex が信頼を覚えた記録（`~/.codex/config.toml` の `[hooks.state.…]`）は残りますが、害はありません。
-- インストールした andon と、clone から動かしている andon は、hook のパスが違います。最後にチェックを付けたほうの andon の hook が、hooks.json に残ります。
-
-### Orca のリモートのセッション
-
-[Orca](https://github.com/stablyai/orca) で、別のマシンの Orca（ペアリングした Orca サーバー）に繋いで動かしている Claude Code と Codex のセッションも、一覧に出せます。初めは出しません。
-
-出すとき:
-
-1. この PC で Orca を起動しておきます。
-2. andon のトレイのアイコンを右クリックして、「セッションと通知」→「Orca のリモートを出す」から、出したいペアリング先を選びます。確かめる画面が出るので、「はい」を選びます。
-
-選ぶと、andon は Orca の CLI（`orca worktree ps --environment <ペアリング先の ID> --limit 500 --json`）を定期的に動かして、そのペアリング先のセッションを読みます。
-
-- CLI は、この PC からペアリング先のマシンへ通信します（Orca がペアリングのときに覚えた繋ぎ先を使います）。
-- 実行中か待ちのセッションがあるあいだは 10 秒ごと、なければ 60 秒ごとに読みます。そのため、待ちや完了に気付くのは、最大 10 秒遅れます。何も動いていないときに始めたセッションは、一覧に出るまで最大 60 秒かかります。
-- この PC で Orca のウィンドウが出ているあいだだけ読みます。Orca を終了したり、トレイにしまったりしているあいだは読まず、リモートのセッションは一覧から消えます。andon が Orca を起動することはありません。
-- 一覧の「セッション」には「プロジェクトの名前 : workspace の名前」を（前に「Claude」か「Codex」が付きます）、「フォルダ」には「ペアリング先の名前: パス」を出します。同じ workspace で 2 つ以上のセッションを動かしているときは、名前の後ろに `(1)`、`(2)` と番号を付けます。番号は Orca の区画の ID の順で、Orca のタブの並びと同じとは限りません。セッションが増えたり減ったりすると、番号が変わることがあります。
-- 行や通知をクリックすると、この PC の Orca のウィンドウが前面に出て、そのセッションのタブに切り替わります。
-- Windows の通知は、「Orca のセッション」で「表示して通知する」を選んでいるときだけ出します。点滅と、一覧やアイコンの色・件数は、「表示するだけ」でも変わります。
-- 「Orca のセッション」で「表示しない」を選んでいるあいだは、リモートのセッションを読みません。選んだペアリング先は覚えたままで、「Orca のリモートを出す」は選べなくなります。
-- CLI が返す内容には、プロンプトや返事の文字も入っています。andon が使うのは、状態、エージェントの種類、区画の ID、プロジェクトと workspace の名前、パス、状態が変わった時刻だけです。ほかは捨て、どこにも保存しません。
-
-やめるときは、同じメニューで、選んだペアリング先のチェックを外します。
-
-### 外部デバイスに表示する（USB の小型画面など）
-
-andon の一覧を、USB で繋いだ小型画面にも出せます。いま対応しているのは M5Stack CoreS3 です。初めは表示しません。
-
-1. CoreS3 に、andon の一覧を表示するプログラムを書き込みます。プログラムは Release の zip には入っていません。手順は [devices/README.md](devices/README.md)（英語）にあります。
-2. トレイのアイコンを右クリックして「外部デバイスに表示する」を選びます。
-
-選んでいるあいだ、andon は次のことをします。
-
-- `%LOCALAPPDATA%\andon\device\state.json` に、表示中のセッションの状態・名前・フォルダ・状態が変わった時刻を JSON（BOM なしの UTF-8）で書きます。状態が変わるたびに書き直します。プロンプトや返事の文字は書きません。
-- 別のプロセス（ブリッジ。`andon-device-bridge.ps1`）を、ウィンドウを出さずに動かします。ブリッジは、Espressif の USB 機器（CoreS3 など、ESP32 のボード）の COM ポートを開いて名乗りを求め、andon の端末だと答えた機器にだけ、`state.json` の中身を USB で送ります。ネットワークには送りません。
-
-やめるときは、同じメニューでチェックを外します。ブリッジは、チェックを外したときと andon を終了したときに止まります。
-
-- ブリッジは、8 秒のあいだに答えなかったボードの COM ポートを閉じ、挿し直すまでは 5 分に 1 回だけ試します。ほかの ESP32 のボードに書き込むときなど、COM ポートを使う作業のあいだは、チェックを外してください。
-- うまく表示されないときは、ブリッジの記録（`%LOCALAPPDATA%\andon\device\bridge.log`）を見てください。
-- `state.json` には、ファイルを読む側のために、全体の状態（待ち・完了・実行中・なし）と、待ち・完了の件数も書きます。行の色は、並び順の番号（0: 待ち、1: 完了、2: 実行中、3: 待機）と、確認したシェル実行中の `shell` で渡します。
-- 経過は書きません。状態が変わった時刻（Unix 秒）を書くので、読む側で数えます。
-- 書き出しをやめるときは、同じメニューのチェックを外します。ファイルは消えます。andon を終了するときも消します。ファイルを読む側が開いたままにしていて消せなかったときは、読む側が閉じたあとに消します。andon を終了するときに消せなかった分は、次に起動したときに消します。
-
-## インストール
-
-管理者の権限は要りません。
-
-1. [Releases](https://github.com/tbshiki/andon/releases) の最新のバージョンから `andon-<バージョン>.zip` を落とします。andon は、このリポジトリの Release からだけ落としてください。ダブルクリックでインストールできるので、ほかの場所から落とした偽物の zip でも動いてしまいます。
-2. 展開する前に、落とした zip が Release のものと同じかを、[GitHub CLI](https://cli.github.com/) で確かめられます。Release は、公開したあとに中身を変えられない設定（immutable releases）にしています。
+1. Download `andon-<version>.zip` from the [latest release](https://github.com/tbshiki/andon/releases/latest). Only download andon from the Releases page of this repository: the installer runs with a double-click, so a fake zip from somewhere else would run just as easily.
+2. Optional: before you extract the zip, check with the [GitHub CLI](https://cli.github.com/) that it is the one from the release.
 
    ```powershell
-   gh release verify-asset v<バージョン> .\andon-<バージョン>.zip -R tbshiki/andon
+   gh release verify-asset v<version> .\andon-<version>.zip -R tbshiki/andon
    ```
 
-3. zip を右クリックして「すべて展開」を選び、展開します。
-4. 展開したフォルダの `install.cmd` をダブルクリックします。「開いているファイル - セキュリティの警告」が出たら、「実行」を押します（インターネットから落としたファイルを開くときに、Windows が出す確認です）。
+3. Right-click the zip, choose "Extract All", and extract it.
+4. Double-click `install.cmd` in the extracted folder. If an "Open File - Security Warning" dialog appears, click "Run".
 
-andon が起動すれば、インストールできています。失敗したときは、コンソールに理由が出て、キーを押すまで閉じません。展開したフォルダと zip は、インストールしたあと消してかまいません。andon は、インストールした場所（`%LOCALAPPDATA%\Programs\andon`）から動きます。zip には、インストール・アップデートの手順を短くまとめた `README.txt` も入っています。
+andon opens at the bottom right of the screen and puts an icon in the notification area. You can then delete the zip and the extracted folder. If the install fails, the console shows why and stays open until you press a key.
 
-`install.cmd` は、同じフォルダの `install.ps1` を Windows PowerShell 5.1 で実行するだけです。PowerShell からインストールするときは、次を実行します。
+To install from PowerShell instead, run:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<展開したフォルダ>\install.ps1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<extracted folder>\install.ps1"
 ```
 
-`install.ps1` は次のことをします。ネットワークからは何も落としません。
+What the installer does, startup options, and running from a clone are in [docs/install.md](docs/install.md).
 
-- andon を `%LOCALAPPDATA%\Programs\andon` に置き、ダウンロードした印（Mark of the Web）を外す
-- スタートメニューに `andon` のショートカットを作る。スタートアップ（ログオン時に起動）には作らない（下の「ログオン時に起動」）。アップデートのときは、スタートアップのショートカットがあれば書き直し、なければ作らない
-- Windows の「インストールされているアプリ」に andon を登録する（`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\tbshiki.andon`）
-- andon を起動する
+## Everyday use
 
-`install.ps1` を、エクスプローラーの右クリックの「PowerShell で実行」で動かさないでください。実行ポリシーを指定せずに PowerShell を起動するので、ダウンロードした印の付いた `install.ps1` は止められることがあります。`install.cmd` と上のコマンドの `-ExecutionPolicy Bypass` は、その PowerShell のプロセスにだけ効き、PC の実行ポリシーは変えません。andon のショートカットも、同じく andon のプロセスにだけ `Bypass` を付けて起動します。
+- **Go to a session:** click its row, or click the notification. The session's window comes to the front.
+- **Clear yellow and red:** clicking a row marks it as read. So does using the session's window yourself. A finished session becomes idle, and a waiting one turns a paler red until you answer it. 「すべて既読」 ("Mark all as read") marks every row.
+- **Ignore a session:** right-click its row and choose 「無視する」 ("Ignore"). It moves to the bottom in gray and no longer notifies you.
+- **Hide or show the window:** closing or minimizing the window hides it. Click the icon in the notification area to bring it back. To quit andon, right-click the icon and choose 「終了」 ("Exit").
+- **Keep the icon visible:** Windows 11 hides new icons behind `^` at first. Drag the icon from there to the taskbar.
 
-起動すると、画面の右下に、常に手前に表示されるウィンドウが開き、通知領域にアイコンが出ます。二重に起動しても 2 つ目はすぐ終了します（トレイに隠れているときは、トレイのアイコンから表示します）。トレイから「終了」したあとは、スタートメニューの「andon」で起動します。トレイのメニューの先頭に、インストールされているバージョンが出ます。
+Right-click the icon in the notification area to change settings.
 
-ログオンしたときにも起動するには、トレイのアイコンを右クリックして「ログオン時に起動」を選びます。チェックが付き、スタートアップに `andon` のショートカットができます。もう一度選ぶとチェックが外れ、ショートカットを消します。どちらも、アップデートしても引き継ぎます。
+| Menu | What you can set |
+|---|---|
+| 「表示」 ("View") | Theme, horizontal layout, folder name only |
+| 「利用状況」 ("Usage") | Show Claude and Codex limits, show remaining |
+| 「セッションと通知」 ("Sessions and notifications") | Which sessions to show and notify for, Orca remotes, dev servers |
+| 「Claude と Codex」 ("Claude and Codex") | Claude's compaction, Codex sessions, the shared daemon |
+| 「外部デバイスに表示する」 ("Show on an external device") | Show the list on a [small USB screen](devices/README.md) |
+| 「ログオン時に起動」 ("Start at logon") | Start andon when you sign in to Windows |
 
-タスク マネージャーの「スタートアップ アプリ」では、andon は `conhost.exe`（発行元は Microsoft Corporation）という名前で出ます。タスク マネージャーは、ショートカットの名前ではなく、ショートカットが起動するプログラムから名前を取るためです。andon は PowerShell のスクリプトなので、起動するのは Windows の `conhost.exe` です。タスク マネージャーで無効にしたときも、「ログオン時に起動」のチェックは外れます。そこでもう一度「ログオン時に起動」を選ぶと、有効に戻ります。PowerShell から `install.ps1` に `-NoStartup` を付けて実行しても、スタートアップのショートカットを消します。
+Each setting is explained in [docs/usage.md](docs/usage.md).
 
-`-FallbackSec` で、変化がなくても状態を取り直す間隔（既定 30 秒）を変えられます。`-ScanMs` で、変化を見る間隔（既定 1000 ミリ秒、200〜5000）を変えられます。長くすると、待ちに気付くのが遅れます。使うときは、ショートカットのプロパティで、リンク先の末尾に `-ScanMs 500` のように付けます。スタートメニューとスタートアップ（ログオン時に起動）のショートカットは別々なので、ログオンしたときにも使うときは、スタートアップの方にも付けます（「ログオン時に起動」で作るショートカットは、スタートメニューのショートカットの写しです）。アップデートしても、それぞれのショートカットに付けた引数を引き継ぎます。
+## Update
 
-### アップデート
+andon checks GitHub for a new version once a day and tells you when there is one. Click the notification or 「アップデート（v<version>）」 ("Update (v<version>)") in the window or the tray menu, then choose 「アップデートする」 ("Update"). andon never updates without asking.
 
-新しいバージョンが出ると、andon が知らせます。andon は、起動して少し後と、その後 1 日 1 回、GitHub の最新の Release を確かめます。新しいバージョンがあれば、andon のウィンドウの下端と、トレイのメニューに「アップデート（v<バージョン>）」を出し、通知を 1 回出します（andon を起動し直すと、アップデートするまでまた 1 回出します）。
+You can also update by hand: download the new zip and double-click its `install.cmd`. Version 0.1.0 can only be updated this way.
 
-通知をクリックするか、ウィンドウの下端かトレイのメニューの「アップデート（v<バージョン>）」を押すと、アップデートするかを尋ねる画面が出ます。「しない」を選んでも、ウィンドウの下端とメニューの「アップデート」は残るので、あとでアップデートできます。自動ではアップデートしません。
+## Uninstall
 
-「アップデートする」を選ぶと、andon は次のことをして終了します。
-
-1. そのバージョンの zip を落とし、Release が示す sha256 と同じかを確かめる
-2. 一時フォルダに展開する
-3. 新しいバージョンの `install.ps1` を実行するコンソールを開く
-
-`install.ps1` は、手でアップデートするときと同じく andon を置き換えて、起動し直します。失敗したときは、コンソールに理由を出し、Enter キーを押すまで閉じません。andon は終了しているので、閉じたあとは、スタートメニューの「andon」で起動し直します。
-
-手でアップデートするときは、新しいバージョンの zip を落として、同じ手順で `install.cmd` をダブルクリックします（または `install.ps1` を実行します）。動いている andon を終了してからファイルを置き換え、起動し直します。スタートアップのショートカットを消していれば、作り直しません。0.1.0 には新しいバージョンを確かめる機能がないので、0.1.0 からは手でアップデートします。
-
-新しいバージョンを確かめないようにするには、ショートカットのプロパティで、リンク先の末尾に `-NoUpdateCheck` を付けます。アップデートしても引き継ぎます。clone から動かしている andon（`andon.ps1` の隣に `.git` がある）は確かめません。
-
-### アンインストール
-
-Windows の「設定」→「アプリ」→「インストールされているアプリ」（Windows 10 では「アプリと機能」）で andon を選び、「アンインストール」を押します。失敗したときは、コンソールに理由が出て、Enter キーを押すまで閉じません。
-
-PowerShell から消すときは、次を実行します。
+In Windows, open Settings → Apps → Installed apps ("Apps & features" on Windows 10), choose andon, and click "Uninstall". From PowerShell, run:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\andon\install.ps1" -Uninstall
 ```
 
-どちらも、動いている andon を終了して、次のものを消します。
+This also removes andon's settings and the hooks it added to Claude Code and Codex. The full list is in [docs/install.md](docs/install.md#uninstall).
 
-- スタートメニューとスタートアップの `andon` のショートカット
-- `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\tbshiki.andon`（「インストールされているアプリ」への登録）
-- `%LOCALAPPDATA%\Programs\andon`
-- `HKCU\Software\tbshiki\andon`（andon が覚えた、ウィンドウの位置と大きさ、「常に手前」、テーマ、縦表示か横並びか、ターミナルのセッションと Orca のセッションの扱い、バージョン 0.3.2 の「Orca のセッションも通知する」、選んだ Orca のペアリング先の ID）。`HKCU\Software\tbshiki` は、ほかに何もなければ消す
-- `HKCU\Software\Classes\AppUserModelId\tbshiki.andon`（andon が、通知の送り元に `andon` の名前とアイコンを出すため、起動のたびに表示名とアイコンの場所を書くキー）
-- `HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\tbshiki.andon`（最初の通知で Windows が作る、通知の設定）
-- `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder` の値 `andon.lnk`（Windows がショートカットの名前で記録する、スタートアップの有効・無効。残すと、インストールし直したときに前の状態を引き継ぐ）
-- Codex の `~/.codex/hooks.json` の、andon の hook（ほかの hook は残す）
-- Claude Code の `~/.claude/settings.json` の、andon の hook（ほかの設定は変えない）
-- `%LOCALAPPDATA%\andon`（andon の hook が書いた、Codex のセッションの記録と、Claude Code の会話の圧縮の時刻の記録）
+## Limitations
 
-Windows がトレイのアイコンについて覚えている設定（`HKCU\Control Panel\NotifyIconSettings` の `powershell.exe` の項目）は消しません。Windows が管理している場所で、ほかの PowerShell のスクリプトのアイコンと見分けにくいためです。
+- andon brings a window to the front, but it cannot choose a terminal tab inside it. Orca is the exception: andon also switches to the tab when it can tell which one it is.
+- Clicking a Codex session usually opens the VS Code window for its folder, not the terminal that `codex` was started from.
+- Very short replies can finish between two checks, and andon then misses that they finished.
+- andon does not run where Group Policy requires signed scripts (`AllSigned`) or blocks scripts (`Restricted`), or where PowerShell runs in Constrained Language Mode.
 
-### 動かないとき
+More are listed in [docs/how-it-works.md](docs/how-it-works.md#limitations).
 
-- グループ ポリシーで実行ポリシーが `AllSigned` か `Restricted` に決められている PC では、署名のない andon は動きません。`install.ps1` は、これを見つけると何もせずに終わります。
-- App Control などで、PowerShell が制限された言語モード（Constrained Language Mode）で動く PC では、andon は動きません。`install.ps1` は、これを見つけると何もせずに終わります。
+## More documentation
 
-## clone して動かす（開発）
+- [docs/usage.md](docs/usage.md): the list, notifications, and every setting
+- [docs/install.md](docs/install.md): installing, startup options, uninstalling, and running from a clone
+- [docs/codex.md](docs/codex.md): Codex sessions
+- [docs/orca.md](docs/orca.md): Orca sessions, on this PC and on paired servers
+- [docs/how-it-works.md](docs/how-it-works.md): how andon finds out what it shows, and its limitations
+- [devices/README.md](devices/README.md): showing the list on a small USB screen
 
-```powershell
-git clone https://github.com/tbshiki/andon.git
-Start-Process conhost.exe '--headless powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\andon\andon.ps1'
-```
+## Security
 
-`conhost.exe --headless` は、PowerShell のコンソールをウィンドウなしで動かします。Windows 11 では既定のターミナルが Windows Terminal なので、`powershell.exe -WindowStyle Hidden` で起動すると、コンソールが Windows Terminal に引き渡されて隠れず、andon とは別にタスクバーに残ります。
-
-clone から直接動かしている andon には、トレイのメニューの「ログオン時に起動」は出ません。ログオン時に自動で起動するには、`Win + R` で `shell:startup` を開き、次のショートカットを置きます。インストールした andon と両方を置くと、どちらが起動するか決まらないので、どちらか一方にします。
-
-- リンク先: `conhost.exe --headless powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "<clone した場所>\andon.ps1"`
-
-clone で `install.ps1` を実行すると、clone の `andon.ps1` を `%LOCALAPPDATA%\Programs\andon` にインストールします。clone で `install.ps1 -Uninstall` を実行すると、レジストリのキーと、インストールした andon（あれば）を消します。手で置いたショートカットは、名前が `andon` で `andon.ps1` を起動するものなら消します。clone そのものは消しません。
-
-## 仕組み
-
-- **状態:** 公式の `claude agents --json` から読みます。対話セッションごとに `status`（`busy` / `waiting` / `idle`）と、`waiting` の理由（`waitingFor`）が返ります。
-- **変化の検知:** `claude agents --json` は 1 回で CPU を 0.3 秒ほど使うので、短い間隔で呼び続けません。Claude Code は状態が変わるたびに `~/.claude/sessions/<pid>.json` を書き換えるので、1 秒ごと（`-ScanMs`）にそのファイル名と更新時刻だけを見て、変化があったときに呼びます。同じ場所にある `*.key` には触れません。`CLAUDE_CONFIG_DIR` を設定していればその下を見ます。
-- **シェル実行中:** 返事が終わっても裏のシェルが動いていると、`claude agents --json` は `busy` を返します。一方、Claude Code はセッションのファイル（`~/.claude/sessions/<pid>.json`）の `status` に `shell` と書きます（Claude Code 2.1.332 で確かめた動きで、文書にはありません）。そこで、`claude agents --json` が `busy` と返したセッションだけ、そのファイルを読みます。`status` がちょうど `shell` ならシェル実行中として扱います。ファイルの中身のうち使うのは `status` だけです。読めないときや、ほかの値のときは、`claude agents --json` のとおり実行中にします。
-- **dev サーバーの見分け:** シェル実行中のセッションがあるときだけ、`claude agents --json` を呼ぶたびに、プロセスの一覧（PID、親の PID、名前、起動時刻）と、TCP で待ち受けているポートの持ち主の PID を、Windows の API で読みます。セッションのプロセスの直下の裏のシェル（`bash.exe`、`sh.exe`、`pwsh.exe`、`powershell.exe` と、下で `pwsh.exe` か `powershell.exe` が動いている `cmd.exe`）が 1 つ以上あり、その全部の下に待ち受けているプロセスがあれば、dev サーバーだけが動いているとみなします。下で `node` などが動いている `cmd.exe`（`cmd /c npx …` で起動した MCP サーバーなど）は、裏のシェルと数えません。親より前に起動したプロセスは、PID の使い回しとして、子として扱いません。ポートの番号やアドレス、プロセスの起動引数は使いません。
-- **拡張機能のパネルの区別:** `claude agents --json` は、ターミナルのセッションも拡張機能のパネルのセッションも `kind: interactive` として返します。新しいセッションが出たときに一度だけ、そのプロセスの起動引数に `--input-format stream-json` があるかを見て区別します。
-- **ターミナルのウィンドウの特定:** セッションのプロセス（`claude agents --json` の `pid`）から親のプロセスへたどり、最初にコンソールのウィンドウを持つプロセスで決めます（Windows は、コンソールのウィンドウを、そのコンソールを作ったプロセスのものとして返します）。conhost が描くコンソールはそのウィンドウ、Windows Terminal や VS Code の統合ターミナルは、コンソールの隠れたウィンドウの持ち主（コンソールを映しているウィンドウ）です。それが VS Code のウィンドウでなければ、前面に出します。background のセッション（`kind` が `interactive` でないもの）は探しません。Codex のセッションは、記録した Codex のプロセスがターミナルの中の `codex.exe` のとき（共有のサーバーでも VS Code の拡張機能でもないとき）だけ、そのプロセスからたどります。起動時刻が記録と違えば、PID の使い回しとして探しません。
-  - 親のプロセスだけでは決めません。VS Code のターミナルから別のウィンドウ（Windows Terminal など）で開いたシェルは、親をたどると VS Code に着きますが、映しているのはそのウィンドウだからです。
-  - 親は、子より前に起動したものだけをたどります。終わった親の PID がほかのプロセスに使い回されていても、無関係なウィンドウを選ばないためです。たどる途中で VS Code に着いたら（拡張機能のパネルなど）、VS Code のセッションとして扱います。
-  - Orca の区画のコンソールは、隠れたウィンドウに持ち主がありません。そのときは、さらに親へたどり、見えるウィンドウを持つ `Orca.exe` に着けば、その Orca のウィンドウを前面に出します。区画を動かす Orca のプロセスはウィンドウを持たないので、その親（Orca の本体）まで、たどります。Orca に着かなければ、ウィンドウが分からないセッションとして扱います。
-  - andon が前面にないとき（通知のクリックなど）は、Windows がほかのウィンドウを前面に出すことを断る場合があるので、前面のウィンドウの入力に一時的につないでから、もう一度試します。
-- **Orca のタブ:** Orca のウィンドウを前面に出したあと、その `Orca.exe` と同じフォルダの Orca の CLI（`resources\bin\orca.exe`。PATH は見ません）で `orca terminal list --json` を取ります。セッションの作業フォルダを含む worktree（最も深いもの）に、同じ種類のエージェント（`agentIdentity` が `claude` か `codex`）のターミナルが 1 つだけなら、`orca terminal switch` でそのタブに切り替えます。
-  - andon の画面を止めないよう、CLI の終わりは timer で待ちます。5 秒たっても終わらなければ止めて、ウィンドウを前面に出しただけにします。
-  - CLI の一覧が切れている（`truncated`）ときと、タブの handle が英数字と `_`・`.`・`:`・`-` だけの形でないときも、タブは選びません。
-  - CLI には、`ORCA_` で始まる環境変数を渡しません。andon を Orca の区画から起動したときに、区画の値が CLI に効かないようにするためです。
-  - Orca の内部のファイルは読みません。
-- **Orca のリモートのセッション:** 選んだペアリング先ごとに、Orca の CLI で `orca worktree ps --environment <ID> --json` を、画面を止めないよう裏で動かして読みます。
-  - 状態は、Orca がエージェントの行に付ける `state` から決めます。`working` は実行中、`waiting` は待ち（Orca が止まっていると見ていれば許可待ち）、`done` は完了、`idle` は待機です。知らない状態は、その名前のまま一覧に出し、知らせません。
-  - 出すのは、エージェントの種類が `claude` と `codex` の行だけです。ほかのセッションから起動された行は出しません。
-  - 完了は、状態が変わった時刻が前と違えば、新しい完了として知らせます。読む間隔のあいだに始まって終わった作業を、見落とさないためです。この時刻はペアリング先の時計のものなので、変わったかを見るためだけに使い、「経過」は andon が変化に気付いた時刻から数えます。
-  - andon を起動したときにすでに完了していたセッションは、いつ終わったか分からないので、既読（待機）で出します。
-  - CLI が 15 秒返らなければ止め、次は 60 秒あけます。3 回続けて読めなければ、そのペアリング先のセッションを一覧から消します。読めるようになれば、また出ます。
-  - ペアリング先の ID、区画の ID、ターミナルの handle は、英数字と `_` `.` `:` `-` だけのものに限って使います。名前とパスは、制御文字を除いて 1 行にします。
-  - タブは、エージェントの行の区画（`paneKey`）と、`orca terminal list --environment <ID> --json` の行の `tabId`・`leafId` を照らして選び、`orca terminal switch --terminal <handle> --environment <ID>` で切り替えます。
-  - ペアリング先の一覧（メニューに出す名前）は、`orca environment list --json` で取ります。Orca が保存しているペアリング先を読むコマンドで、ペアリング先へ通信しない見込みです（ペアリング先に繋がらない状態では、まだ確かめていません）。
-- **VS Code のウィンドウの特定:** VS Code の中のセッションと、ターミナルのウィンドウが分からないセッションは、作業フォルダから、次の順に開く対象を決めて VS Code に渡します。VS Code は、その workspace やフォルダを開いているウィンドウがあれば、新しく開かずにそのウィンドウを前面に出します。`code` コマンド（`code.cmd`）は cmd.exe を通り、パスの `%VAR%` が展開されてしまうので、隣にある `Code.exe` に直接渡します（`Code.exe` が見つからなければ `code.cmd` を使います）。VS Code が見つからなければ、VS Code のウィンドウもそのまま前面に出し、ウィンドウが分からないセッションは既読にするだけです。
-  1. 作業フォルダから repository の root まで遡り、`*.code-workspace` があれば最も近いもの
-  2. repository の親フォルダと、その隣のフォルダにある `*.code-workspace` のうち、`folders` に repository（または作業フォルダを含む、その中のフォルダ）を挙げているもの（multi-root workspace）。複数あれば、作業フォルダに最も近いフォルダを挙げているもの
-  3. どちらもなければ repository の root（git の外なら作業フォルダ）
-- 無関係な workspace を開かないよう、repository の root より上の階層の `*.code-workspace` は、`folders` で repository を挙げていない限り使いません。`folders` に親フォルダ全体（`..` など）を挙げているだけの workspace も使いません。
-- Claude Code が作る worktree（`<repo>\.claude\worktrees\<name>`）は、元の repository として扱います。
-- **会話の圧縮:** 圧縮のあいだ、`claude agents --json` は、ほかの実行中と同じ `busy` を返します。そのため、「Claude の圧縮を「完了」にしない」を選んだときだけ、Claude Code の hook で見分けます。andon の hook（`andon-claude-hook.ps1`）は、`PreCompact` と `PostCompact` で動き、セッションの ID、圧縮の前と後の時刻、きっかけ（`manual` か `auto`）だけを `%LOCALAPPDATA%\andon\claude\<セッションの ID>.json` に書きます。会話の中身、会話の記録の場所、作業フォルダは書きません。何も出力せず、終了コードはいつも 0 です（圧縮を止めません）。
-  - andon は、待機かシェル実行中のセッションが実行中になったとき、その前の状態を覚えます。圧縮の前の時刻が、その変わり目（最後に実行中でないと分かった時の 5 秒前から、実行中と分かった時の 2 秒後まで）にあれば、圧縮の途中として、前の状態のまま出します。
-  - 圧縮の後の時刻から 5 秒以内に実行中でなくなったときだけ、圧縮だけだったとして、前の状態に戻し、知らせません。圧縮の後の記録がないとき、5 秒より後のとき、記録を読めないときは、完了として知らせます。圧縮の後の記録が届かないまま実行中が続くときは、圧縮の前から 2 分で、実行中として出します。
-  - セッションと記録は、`claude agents --json` の `sessionId` で突き合わせます。記録は、書かれてから 24 時間たつと andon が消します。
-  - `settings.json` は、JSON として読んで書き直すことをせず、文字のまま、andon の hook のところだけを差し込み、外します。JSON として読めないときと、書き換えの途中でほかのものが書き換えたときは、触りません。
-- **Codex のセッション:** Codex は、hooks に書いたコマンドを、イベントのたびに動かします。andon の hook（`andon-codex-hook.ps1`）は、次のイベントで動き、セッションごとの状態を `%LOCALAPPDATA%\andon\codex\<セッションの ID>.json` に書きます。andon は、そのフォルダのファイル名と更新時刻を 1 秒ごとに見て、変わったら読みます。
-  - `SessionStart` は待機、`UserPromptSubmit` は実行中、`PermissionRequest` は許可要求、同じターンの親の `PreModelRequest` は許可要求から実行中に戻し、`Stop` は完了、`Interrupt`（中断）は既読の待機です。`SessionEnd` で、記録を「終了」の印（ID と時刻だけ）に置き換え、一覧から消します。ツールを使うたびのイベント（`PreToolUse`、`PostToolUse`）は使いません。
-  - hook は `async: true`（裏で動かす）で足します。Codex は hook の終わりを待たず（`SessionEnd` だけは、最大 3 秒待ちます）、hook は許可などの判断に関われません。hook は何も出力しません。
-  - 書くのは、セッションの ID、状態、作業フォルダ、ターンの ID、時刻、許可を求めたサブエージェントの ID とその時刻（新しいものから 8 つまで。親のターンが終わると消します）、セッションを動かしている Codex のプロセス（PID、起動時刻、VS Code の拡張機能か）だけです。プロンプト、コマンド、返事の中身は書きません。Codex のプロセスは、最初のイベントや再開時に hook のプロセスから親へたどって調べます。特定できなければ次のイベントで再試行します。
-  - hook は裏で動くので、届く順が入れ替わることがあります。記録のほうが新しければ書きません。「終了」の印があれば、それより古いイベントでは、セッションを一覧に戻しません（完了・許可待ち・中断は、終了から 2 秒以内のものも戻しません）。andon は、印を 5 分たったら消します。最初のプロンプトのときの `SessionStart` は、記録がまだないときだけ使います。
-  - Codex のプロセスが終わったセッション（PID が使い回されていても、起動時刻で見分けます）と、最後のイベントから 24 時間たったセッションは、記録を消します。専用ターミナルの Codex プロセスが生きている場合は 24 時間を過ぎても残します。`SessionEnd` が来ないまま終わったときのためです。
-  - 共有デーモン連携をオンにした場合だけ、`codex app-server proxy` から `thread/read`（`includeTurns: false`）で、セッションと、許可を求めたサブエージェントの状態を読みます。状態変更の通知を受けたときと 30 秒ごとに確認します。接続が切れたら hook の表示に戻し（エラーは残します）、対象が残っていれば再接続を試みます。状態が `systemError` ならエラーとし、次の hook が届くまで残します。
-- **リミット:** 「Claude と Codex のリミットを出す」を選んだときだけ、`claude` と `codex` を起動し、標準入力から聞いて、使用率とリセットの時刻だけを使います。答えを受け取ったら標準入力を閉じて終わらせ、20 秒答えなければ止めます。
-  - Claude Code には、`claude -p --input-format stream-json --output-format stream-json` の標準入力に、`get_usage` という問い合わせを 1 行書きます（動作確認は 2.1.354）。会話を保存せず（`--no-session-persistence`）、利用者の設定（hook やプラグインなど）と MCP サーバーを読み込ませません（`--setting-sources ""`、`--strict-mcp-config`）。
-  - 起動した `claude` は、動いているあいだ（1〜2 秒）、`claude agents --json` に待機のセッションとして出ます。andon は、自分で決めたセッションの ID（`--session-id`）で見分けて、一覧から除きます。
-  - Codex には、`codex app-server` の標準入力に、`initialize` と `account/rateLimits/read` を書きます（動作確認は 0.177.4）。共有デーモンにはつなぎません。
-  - 取れたら 5 分後（それより前にリミットがリセットされるなら、そのすぐあと）に、取れなければ 5 分から 30 分まで間をあけて、もう一度聞きます。
-- **ログオン時に起動:** スタートアップに andon のショートカット（`andon.ps1` を起動するもの）があり、タスク マネージャーで無効にしていなければ、チェックを付けます。チェックを付けるときは、スタートメニューの `andon` のショートカットをスタートアップに写し、Windows が残しているタスク マネージャーの有効・無効の記録（`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder` の値 `andon.lnk`）を消して、有効に戻します。外すときは、ショートカットと記録の両方を消します。Windows は、ショートカットを消しても記録を残すので、消さないと、入れ直したときに前の「無効」がまた効いてしまいます。
-- **アップデートと削除の前の終了:** `install.ps1` は、名前付きのイベント `Local\andon-exit` で andon に終了するよう合図し、二重起動を防ぐ mutex `Local\andon` が消えるのを待ってから、ファイルを置き換えます。待たずに起動し直すと、新しい andon が二重起動と判断して終了してしまうためです。合図を受けられない古いバージョンは、`andon.ps1` を `-File` で動かしている PowerShell のプロセスを止めます（トレイのアイコンは、マウスを重ねるまで残ります）。
-- **新しいバージョンの確認:** GitHub の API（`releases/latest`）を、`claude agents --json` と同じく待たずに取得します（timer で、終わったかだけを見ます）。確かめられなければ 1 時間後に、確かめられれば 1 日後に、もう一度確かめます。次の Release は使いません。
-  - 下書き
-  - pre-release
-  - immutable でない Release（公開したあとに asset と tag を変えられるもの）
-- **zip の確かめ方:** 落とすのは `andon-<バージョン>.zip` だけで、このリポジトリのその tag の Release から落とします。
-  - Release が示す sha256 と同じかを確かめます。
-  - zip の直下に `andon.ps1` と `install.ps1` があるか、フォルダやパスを含む項目がないかを確かめます。
-  - 配るファイルの一覧とは照らしません。配るファイルを足したバージョンにも、アップデートできるようにするためです。余分なファイルがあっても、新しい `install.ps1` は自分の一覧にあるものしか置きません。
-
-- **外部デバイスに表示する状態の書き出し:** トレイのメニューの「外部デバイスに表示する」を選んだときだけ、一覧に出しているセッションの写し（状態の文、並び順、名前、フォルダ、状態が変わった時刻）を `%LOCALAPPDATA%\andon\device\state.json` に書きます。一覧を作るたびに中身を比べ、変わったときだけ、一時ファイル経由で置き換えます。ファイルを読む側が開いていて置き換えられなかったときは、次に一覧を作るときにもう一度書きます。起動したときに、前回の残り（状態のファイルと一時ファイル）を消します。ネットワークには送りません。
-- **外部デバイスへの送り方:** ブリッジ（`andon-device-bridge.ps1`）を Windows PowerShell 5.1 の別のプロセスで動かし、andon の画面が送信を待たないようにしています。送り方は [devices/protocol.md](devices/protocol.md)（英語）にあります。
-  - ブリッジが落ちたら、5 秒から 5 分の間を空けて起動し直します。
-  - 止めるときは、名前付きのイベントで合図し、5 秒（andon を終了するときは 2 秒）で終わらなければプロセスを止めます。ブリッジは、andon のプロセスが終わったときも自分で終わります。
-
-## 制約
-
-- 前面に出せるのはウィンドウまでです。どのターミナルのタブかまでは選べません（Orca だけは、見分けられるときにタブも選びます）。
-- Orca のセッションとタブは、作業フォルダとエージェントの種類で結び付けます。同じ worktree で同じ種類のエージェントを 2 つ以上動かしていると、どのタブか分からないので、ウィンドウを前面に出すだけです。Orca のウィンドウが 2 つあるときは、どちらか一方が前面に出ます。Orca がエージェントをチャットの形で動かしているもの（ターミナルでない区画）は、Orca のウィンドウを前面に出すだけで、タブは選びません。タブの切り替えは Orca の CLI の出力（`--json`）に頼るので、Orca のアップデートで変わったときは、ウィンドウを前面に出すだけになります。
-- Orca の区画のセッションかどうかは、セッションが初めて一覧に出るときに 1 回だけ、セッションのプロセスから親へたどり、VS Code より先に Orca（`Orca.exe`）に着くかで見分けます。Orca のウィンドウが見えなくても見分けられます。Orca の区画から起動した VS Code の中のセッションは、ターミナルのセッションです。
-- 見分けられないセッションは、「ターミナルのセッション」と「Orca のセッション」の設定によらず、表示して通知します。プロセスを調べられなかったとき（次に一覧を作るときに、もう一度調べます）、セッションのプロセスが見つからないとき、Codex のプロセスの種類が分からないときです。
-- Orca のリモートのセッションは、トレイのメニューの「セッションと通知」→「Orca のリモートを出す」で選んだペアリング先（ペアリングした Orca サーバー）のものだけを出します。Orca が SSH で開いた別のマシンのセッションは出しません。Orca の CLI の出力（`--json`）に頼るので、Orca のアップデートで形が変わったときは、リモートのセッションが出なくなります（ほかのセッションの表示には響きません）。1 回に読む workspace は 500 個までで、ペアリング先にそれより多くあるときも、リモートのセッションは出ません。許可待ちでない待ち（質問待ちなど）は、「待ち」とだけ出します。
-- VS Code の外のターミナルのウィンドウは、コンソールの隠れたウィンドウの持ち主で見分けます。持ち主を決めないターミナルでは見分けられないので、VS Code で開きます（VS Code がなければ、既読にするだけです）。
-- workspace がないとき、repository のサブフォルダを直接開いているウィンドウや、repository より広いフォルダ（親フォルダ全体など）を開いているウィンドウは特定できません。repository の root が新しいウィンドウで開きます。
-- andon を起動した時点で待機中のセッションは、いつ終わったか分からないので「待機」（確認済み）として表示します。
-- 変化を見る間隔（`-ScanMs`）に `claude agents --json` の実行時間を足したくらいより短いやり取りは、「完了」を取りこぼすことがあります。
-- `~/.claude/sessions` は Claude Code の内部のディレクトリなので、書き方が変わるかもしれません。その場合も `-FallbackSec` ごとの取得で状態には追従します。`status` の `shell` がなくなったり意味が変わったりしたときは、シェル実行中が出なくなり、裏のシェルが動いているあいだは実行中のままになります（これまでと同じ）。
-- dev サーバーの見分けは、ポートを開いて待ち受けているかだけで決めます。テストのツールなど、dev サーバーでないものがポートを開いていても「待機（サーバー）」になり、ポートを開かない dev サーバーは「シェル実行中」のままです。MCP サーバーを `bash.exe` などのシェルから起動していると、それも裏のシェルと数えます。違っていたら、行を右クリックして「待機として出す」で直してください。
-- Claude Code にリミットを聞く方法（`get_usage`）は、公式の文書に見当たらないものです。Claude Code のアップデートで、取れなくなることがあります。そのときは、下端の行が「取得できません」になるか、古い値のまま灰色になり、ほかの表示は変わりません。Codex の `app-server` も、CLI のヘルプでは experimental です。
-- Claude のリミットは、続けて聞くと、サーバーに断られることがあります（ほかのアプリや拡張機能が聞いた回数も関わるようです）。そのとき `claude` は、前に取った値を返します。andon はそれを見分けて、灰色で出します。
-- リミットは、`claude` と `codex` にログインしているアカウントのものです。Claude Code の `settings.json` の `env` で通信の設定（プロキシなど）をしているときは、その設定を読み込まないので、取れないことがあります。
-- 新しいバージョンを確かめるには、`api.github.com` と `github.com` に接続できる必要があります。接続できなくても、andon のほかの動きは変わりません。
-- background セッション（`claude --bg` など）も一覧に出ますが、クリックで開けるのは作業フォルダの VS Code ウィンドウです（VS Code がなければ、既読にするだけです）。会話そのものは `claude agents` で開いてください。
-- Codex のセッションは、andon の hook を足して信頼したあとに始めたイベントから出ます。hooks の仕組みやイベントが Codex のアップデートで変わったときは、Codex のセッションが出なくなるか、状態がずれることがあります。Claude Code のセッションの表示は変わりません。
-- 動作確認は Windows で、VS Code、Windows Terminal の PowerShell、cmd のウィンドウで起動したセッションについて行っています。VS Code が見つからない状態でも、起動してウィンドウを前面に出せることを確かめています。Codex のセッションは、Codex CLI 0.167.0 と VS Code の Codex 拡張機能で、ターミナルの `codex` と拡張機能のチャットについて、実行中・完了・中断・終了・クリックで VS Code を開くことを確かめています。許可待ちは、許可をユーザーに尋ねる設定（`approvals_reviewer = "user"`）で確かめています。ほかのアプリ（Orca 1.4.254）が足した hook と同じ `hooks.json` に並べて、両方が動くことと、そのアプリを起動し直しても andon の hook が信頼し直しにならないことを確かめています。Orca 1.4.254 の区画で起動した Claude Code と Codex（Codex CLI 0.167.0）について、クリックで Orca のウィンドウが前面に出て（最小化していても）、そのセッションのタブに切り替わること、同じ worktree に Claude Code が 2 つあるときはタブを切り替えないこと、通知のクリックと、点滅が止まることを確かめています。
-
-## 開発
-
-GUI に依存しない部分のテストを、Windows PowerShell 5.1 と PowerShell 7 の両方で実行します。`install.ps1` は、実際の場所（`%LOCALAPPDATA%`、スタートメニュー、スタートアップ、`HKCU`）に書き込み、動いている andon を終了するので、テストでは、場所を引数で変えられる部分だけを確かめます。
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Andon.ps1
-pwsh -NoProfile -File .\tests\Test-Andon.ps1
-```
-
-`*.ps1` は UTF-8 BOM 付き・CRLF で保存します。BOM がないと、Windows PowerShell 5.1 が日本語を読み違えます。AI で開発するときの規約は [`AGENTS.md`](AGENTS.md) にあります。
-
-## セキュリティ
-
-脆弱性は公開の Issue に書かず、[SECURITY.md](SECURITY.md) の手順で非公開で報告してください。
+[SECURITY.md](SECURITY.md) lists everything andon reads, writes, starts, and sends. Please report vulnerabilities privately as described there, not in a public issue.
 
 ## License
 
