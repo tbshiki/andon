@@ -128,7 +128,7 @@ param(
 )
 
 # The version (MAJOR.MINOR.PATCH). The same as the tag of the release (v<version>). install.ps1 reads the version from this line
-$script:AndonVersion = '0.6.1'
+$script:AndonVersion = '0.7.0'
 # The GitHub repository to check for a new version
 $script:AndonRepository = 'tbshiki/andon'
 
