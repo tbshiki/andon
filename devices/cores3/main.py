@@ -1,13 +1,13 @@
-"""andon の表示（CoreS3、UIFlow2 の MicroPython）。
+"""andon's display (CoreS3, MicroPython of UIFlow2).
 
-ブリッジ（andon の andon-device-bridge.ps1）から、USB シリアルで改行区切りの JSON を受ける（devices/protocol.md）。
-  {"t":"state","state":{...}} と、2 秒ごとの {"t":"hb","now":<Unix 秒>}
-ネットワークは使わない。最後に受け取ってから 6 秒で「接続待ち」になる。
-例外が続いたら、受けた状態を捨てて「接続待ち」に戻す（古い一覧のまま固まらないため）。
+Receives JSON separated by newlines over USB serial from the bridge (andon-device-bridge.ps1 of andon) (devices/protocol.md):
+  {"t":"state","state":{...}}, and {"t":"hb","now":<Unix seconds>} every 2 seconds
+It does not use the network. 6 seconds after the last data, it shows that it is waiting for a connection.
+After repeated exceptions, it drops the received state and shows that too (so that an old list does not stay on the screen).
 
-MicroPython の対話の画面（REPL）も同じ USB シリアルを使う。ブリッジと繋ぐときは、このファイルを
-/flash/main.py に置き、UIFlow2 の起動の設定を「main.py を直接動かす」にする。
-/flash/demo というファイルがあれば、作り物の行を出す（日本語と色の確かめ用）。
+The interactive prompt (REPL) of MicroPython uses the same USB serial. To connect with the bridge, put this file at
+/flash/main.py, and set UIFlow2 to run main.py directly at startup.
+If there is a file /flash/demo, it shows made-up rows (to check Japanese text and the colors).
 """
 import gc
 import sys
@@ -29,13 +29,13 @@ from andon_model import LineBuffer, State, hello_line, parse_line
 from ja_font import JaFont
 from screen import Screen
 
-# USB から Ctrl+C（0x03）が届くと、MicroPython はプログラムを止める。この扱いは切らない
-# （micropython.kbd_intr(-1) にしない）。切ると、mpremote でファイルを書き換えるときにも止められなくなる。
-# JSON の中の制御文字は \u0003 のようにエスケープされるので、ブリッジの行に 0x03 は入らない。
+# When Ctrl+C (0x03) arrives over USB, MicroPython stops the program. Do not turn this off
+# (with micropython.kbd_intr(-1)), or mpremote could not stop it to replace files either.
+# Control characters in JSON are escaped, as in \u0003, so the lines of the bridge never contain 0x03.
 
 LCD = M5.Lcd
-DEVICE = "cores3"  # 名乗りの名前（protocol.md）
-MAX_ERRORS = 5  # 描けないまま、この回数だけ例外が出たら、受けた状態を捨てる（描くのは 0.5 秒ごと）
+DEVICE = "cores3"  # the name with which it identifies itself (protocol.md)
+MAX_ERRORS = 5  # after this many exceptions without drawing, drop the received state (it draws every 0.5 seconds)
 
 
 def _try(fn):
@@ -64,7 +64,7 @@ class App:
             LCD.setRotation(config.ROTATION)
         self.w = LCD.width()
         self.h = LCD.height()
-        # 裏の画面（canvas）に描いて一度に出すと、ちらつかない。使えなければ直接描く。
+        # Drawing on a canvas in the background and showing it at once avoids flicker. If that is not possible, draw directly.
         self.canvas = _try(lambda: LCD.newCanvas(self.w, self.h, 16, True))
         gfx = self.canvas if self.canvas is not None else LCD
         self.screen = Screen(gfx, JaFont(_path("ja16.bin")), JaFont(_path("ja24.bin")), self.w, self.h)
@@ -78,14 +78,14 @@ class App:
         self.touch_start = 0
         self.touch_handled = False
         self.lines = LineBuffer(16384)
-        self.errors = 0  # 最後に描けてから出た例外の数
+        self.errors = 0  # the number of exceptions since it last drew
         self.error_total = 0
         self.demo = _exists(_path("demo"))
         self.poll = select.poll()
         self.poll.register(sys.stdin, select.POLLIN)
         self.stdin = getattr(sys.stdin, "buffer", sys.stdin)
 
-    # 受け取り ------------------------------------------------------------
+    # Receiving ------------------------------------------------------------
 
     def read_serial(self, limit=2048):
         n = 0
@@ -101,8 +101,8 @@ class App:
                 if line is not None:
                     self.handle_line(line)
         self.rx_bytes += n
-        # 一度繋がったあとは、行の途中でも届いていれば繋がっているとみなす。
-        # セッションが多いと状態の 1 行を送るのに数秒かかり、そのあいだ行がそろわないため
+        # Once connected, data that arrives also counts as connected in the middle of a line.
+        # With many sessions, sending the line with the state takes several seconds, and no line is complete during that time
         if n and self.received:
             self.last_msg = time.ticks_ms()
 
@@ -110,7 +110,7 @@ class App:
         kind, payload = parse_line(line, json.loads)
         if kind is None:
             return
-        if kind == "who":  # 名乗る。ブリッジは、名乗った端末にだけ状態を送る
+        if kind == "who":  # identify itself. The bridge sends the state only to a device that did
             sys.stdout.write(hello_line(DEVICE) + "\n")
             return
         self.last_msg = time.ticks_ms()
@@ -124,7 +124,7 @@ class App:
         elif kind == "hb":
             self.state.set_clock(payload, ticks)
 
-    # 音と描画 ------------------------------------------------------------
+    # Sound and drawing ------------------------------------------------------------
 
     def beep(self, kind):
         if self.muted:
@@ -160,9 +160,9 @@ class App:
         if self.canvas is not None:
             self.canvas.push(0, 0)
         self.draw_ms = time.ticks_diff(time.ticks_ms(), start)
-        self.errors = 0  # 描けた
+        self.errors = 0  # it could draw
 
-    # タッチ ---------------------------------------------------------------
+    # Touch ---------------------------------------------------------------
 
     def check_touch(self):
         pressed = bool(_try(lambda: M5.Touch.getCount() > 0))
@@ -171,13 +171,13 @@ class App:
                 self.touch_start = time.ticks_ms()
                 self.touch_handled = False
             if not self.touch_handled and time.ticks_diff(time.ticks_ms(), self.touch_start) >= 800:
-                self.muted = not self.muted  # 長押しで消音の切り替え
+                self.muted = not self.muted  # a long press turns the sound off and on
                 self.touch_handled = True
                 self.render()
         else:
             self.touch_start = 0
 
-    # 動かす ---------------------------------------------------------------
+    # Running ---------------------------------------------------------------
 
     def load_demo(self):
         ticks = time.ticks_ms() // 1000
@@ -205,16 +205,16 @@ class App:
                 M5.update()
                 self.read_serial()
                 self.check_touch()
-                if time.ticks_diff(time.ticks_ms(), last_render) >= 500:  # 経過と点滅の更新
+                if time.ticks_diff(time.ticks_ms(), last_render) >= 500:  # update the elapsed time and the blinking
                     last_render = time.ticks_ms()
                     self.render()
-            except Exception:  # KeyboardInterrupt（Ctrl+C）は捕まえない。mpremote で止められるように
+            except Exception:  # does not catch KeyboardInterrupt (Ctrl+C), so that mpremote can stop it
                 self.errors += 1
                 self.error_total += 1
                 gc.collect()
                 if self.errors >= MAX_ERRORS:
-                    # 同じ状態で描くたびに失敗しているかもしれないので、受けた状態を捨てて接続待ちに戻す。
-                    # ブリッジが次に送り直したときに、また当てはめる
+                    # Drawing may fail every time with the same state, so drop the received state and go back to waiting for a connection.
+                    # It is applied again when the bridge sends it the next time
                     self.errors = 0
                     lang = self.state.lang
                     self.state = State()

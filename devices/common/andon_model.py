@@ -1,17 +1,17 @@
-"""andon の端末表示で共通の判定（MicroPython と PC の Python の両方で動く）。
+"""The logic shared by andon's device displays (runs in both MicroPython and Python on a PC).
 
-画面に依存しないものだけを置く: 受けた行の組み立てと読み取り、状態の当てはめ、音を鳴らすかの判定、
-経過の書き方、帯の文言と色、行の色、文字の切り詰め。
-字の幅はフォントが決めるので、幅を測る関数（字 -> ピクセル）を引数で受け取る。
+Only what does not depend on the screen is here: assembling and reading the received lines, applying the state, deciding whether to play a sound,
+the form of the elapsed time, the text and colors of the header, the colors of the rows, and shortening text.
+The font decides the width of a character, so a function that measures it (character -> pixels) is passed as an argument.
 
-受けた値の型は信じない。型が違えば既定の値にする（例外でプログラムが止まると、古い一覧のまま固まるため）。
-画面の大きさ、行の数、フォントは端末ごとのディレクトリで決める。
-色は (r, g, b) で持ち、描く側で端末の形に変える（UIFlow2 は rgb888）。
+The types of received values are not trusted. A value of another type becomes the default (if an exception stopped the program, an old list would stay on the screen).
+The size of the screen, the number of rows and the fonts are decided in the directory of each device.
+Colors are (r, g, b), and the drawing side converts them to the form of the device (rgb888 for UIFlow2).
 """
 
 
 def _int(v, default=0):
-    """整数（JSON の数）ならその値、ほかは default。真偽値は数とみなさない。"""
+    """The value if it is an integer (a JSON number), otherwise default. A boolean does not count as a number."""
     if isinstance(v, bool):
         return default
     if isinstance(v, int):
@@ -26,25 +26,25 @@ def _str(v):
 
 
 def rgb888(r, g, b):
-    """0xRRGGBB。UIFlow2 の M5.Lcd と canvas は、色をこの形で受け取る（RGB565 ではない）。"""
+    """0xRRGGBB. M5.Lcd and canvas of UIFlow2 take colors in this form (not RGB565)."""
     return (r << 16) | (g << 8) | b
 
 
 def row_colors(style):
-    """行の (背景, 文字, 太字)。andon のダークテーマの色。"""
+    """The (background, text, bold) of a row. The colors of andon's dark theme."""
     style = str(style)
-    if style == "0":  # 待ち（許可待ち・質問待ち）
+    if style == "0":  # waiting (for permission or an answer)
         return (110, 38, 38), (255, 255, 255), True
-    if style == "1":  # 完了
+    if style == "1":  # finished
         return (52, 45, 25), (255, 255, 255), True
-    if style == "2":  # 実行中
+    if style == "2":  # running
         return (23, 46, 31), (235, 235, 235), True
-    if style == "shell":  # シェル実行中
+    if style == "shell":  # shell running
         return (34, 45, 42), (235, 235, 235), True
-    if style == "seen":  # 確認した待ち・エラー（まだ答えていない）
+    if style == "seen":  # a wait or an error that was seen (not answered yet)
         return (68, 32, 32), (235, 235, 235), False
-    # 無視した待ち・エラー（"ignored"）は、待機と同じ色
-    return (25, 25, 25), (235, 235, 235), False  # 待機
+    # An ignored wait or error ("ignored") has the same color as idle
+    return (25, 25, 25), (235, 235, 235), False  # idle
 
 
 # The texts that the device makes itself, in Japanese and English. The texts of the statuses come from andon.
@@ -70,7 +70,7 @@ def tr(key, lang):
 
 
 def header_style(alert, pending, lang="ja"):
-    """帯の (背景, 文字, 左の文言)。alert は andon の Get-AlertLevel の値。"""
+    """The (background, text, text on the left) of the header. alert is the value of Get-AlertLevel in andon."""
     pending = _int(pending)
     if alert == "waiting":
         bg, fg = (200, 50, 50), (255, 255, 255)
@@ -90,7 +90,7 @@ def header_style(alert, pending, lang="ja"):
 
 
 def header_right(more, muted, short=False, lang="ja"):
-    """帯の右の文言。more は入りきらない行の数。short は幅が足りないときの短い形。"""
+    """The text on the right of the header. more is the number of rows that do not fit. short is the short form for a narrow screen."""
     if short:
         right = "+%d" % more if more > 0 else ""
         sep = " "
@@ -117,17 +117,17 @@ def format_elapsed(since, now_sec, lang="ja"):
     return tr("hours", lang) % (diff // 3600, (diff % 3600) // 60)
 
 
-HALF_WIDTH = "…"  # フォントに無いときの幅の決め方で、ASCII のほかに半角とするもの
+HALF_WIDTH = "…"  # besides ASCII, what counts as half-width when the font does not have the character
 
 
 def char_width(ch, size):
-    """フォントに字が無いときの幅: 半角（ASCII と「…」）は size の半分、それ以外は size。
-    字があるときは、フォントの送り幅を使う（ja_font.JaFont.width）。"""
+    """The width of a character that is not in the font: half of size for half-width ones (ASCII and "…"), size otherwise.
+    For a character in the font, its advance width is used (ja_font.JaFont.width)."""
     return size // 2 if ord(ch) < 0x80 or ch in HALF_WIDTH else size
 
 
 def text_width(s, width):
-    """width は字の幅を返す関数（字 -> ピクセル）。"""
+    """width is a function that returns the width of a character (character -> pixels)."""
     w = 0
     for ch in s:
         w += width(ch)
@@ -135,7 +135,7 @@ def text_width(s, width):
 
 
 def fit_tail(s, max_width, width):
-    """幅に収まらなければ、後ろを切って「…」を付ける。字の幅は 1 回ずつしか測らない。"""
+    """If it does not fit, cuts the end and adds "…". Measures the width of each character only once."""
     if text_width(s, width) <= max_width:
         return s
     room = max_width - width("…")
@@ -148,14 +148,14 @@ def fit_tail(s, max_width, width):
 
 
 def fit_folder(s, max_width, width):
-    """幅に収まらなければ、最後のフォルダ名だけを「…\\」の後に残す。それでも長ければ先頭を切る。"""
+    """If it does not fit, keeps only the name of the last folder after "…\\". If that is still too long, cuts its start."""
     if text_width(s, width) <= max_width:
         return s
     slash = max(s.rfind("\\"), s.rfind("/"))
     leaf = s[slash + 1:] if slash >= 0 else s
     total = width("…") + width("\\") + text_width(leaf, width)
     i = 0
-    for ch in leaf:  # MicroPython の str は leaf[i] が先頭から数えるので、添字で回さない
+    for ch in leaf:  # leaf[i] of a str in MicroPython counts from the start each time, so do not loop with an index
         if total <= max_width:
             break
         total -= width(ch)
@@ -164,10 +164,10 @@ def fit_folder(s, max_width, width):
 
 
 class LineBuffer:
-    """1 バイトずつ受けて、改行で 1 行を返す。\\r は捨てる。
+    """Takes one byte at a time, and returns a line at each newline. Drops \\r.
 
-    bytes に足していくと、毎回作り直して小さい端末のメモリを食うので、bytearray に貯める。
-    limit を超えた行は、次の改行まで読み捨てる（途中から別の行として読まない）。
+    Adding to bytes would make a new object each time and use up the memory of a small device, so it collects them in a bytearray.
+    A line longer than limit is dropped up to the next newline (its rest is not read as another line).
     """
 
     def __init__(self, limit=16384):
@@ -176,16 +176,16 @@ class LineBuffer:
         self.skipping = False
 
     def feed(self, b):
-        """b は 1 バイト（0-255 の数）。行がそろったら bytes を返し、ほかは None。"""
-        if b == 10:  # 改行
+        """b is one byte (a number from 0 to 255). Returns bytes when a line is complete, and None otherwise."""
+        if b == 10:  # newline
             line = None if self.skipping else bytes(self.buf)
             self.buf = bytearray()
             self.skipping = False
             return line if line and line.strip() else None
-        if b == 13 or self.skipping:  # 復帰（\\r）
+        if b == 13 or self.skipping:  # carriage return (\\r)
             return None
         self.buf.append(b)
-        if len(self.buf) > self.limit:  # 長すぎる行は捨てる
+        if len(self.buf) > self.limit:  # drop a line that is too long
             self.buf = bytearray()
             self.skipping = True
         return None
@@ -207,7 +207,7 @@ def status_code(row):
 
 
 class State:
-    """受けた状態。ticks_sec は端末が動き出してからの秒（時計が無いので、ハートビートの now で合わせる）。"""
+    """The received state. ticks_sec is the number of seconds since the device started (it has no clock, so now in the heartbeat sets it)."""
 
     def __init__(self):
         self.alert = "none"
@@ -220,9 +220,9 @@ class State:
         self.prev_rank = {}
 
     def apply(self, state, ticks_sec):
-        """状態を当てはめ、鳴らす音（'waiting' / 'done' / None）を返す。"""
-        # state の now は、andon が state.json を書いた時刻で、古いことがある（中身が変わったときしか書かない）。
-        # ハートビートで時計を合わせたあとは使わない
+        """Applies a state and returns the sound to play ('waiting' / 'done' / None)."""
+        # now in state is when andon wrote state.json, which can be old (it is written only when the contents change).
+        # After a heartbeat has set the clock, it is not used
         now = _int(state.get("now"))
         if now > 0 and not self.clock_from_hb:
             self.clock_offset = now - ticks_sec
@@ -276,10 +276,10 @@ class State:
 
 
 def parse_line(line, loads):
-    """1 行の JSON を ('state', dict) / ('hb', now) / ('who', None) / (None, None) にする。loads は json.loads。
+    """Turns one line of JSON into ('state', dict) / ('hb', now) / ('who', None) / (None, None). loads is json.loads.
 
-    MicroPython の json.loads は文字列しか受け付けないので、バイト列なら先に UTF-8 で文字列にする
-    （PC の Python はバイト列も読めるので、PC のテストだけでは気付けない）。
+    json.loads of MicroPython accepts only strings, so bytes are first decoded as UTF-8
+    (Python on a PC can read bytes too, so tests on a PC alone would not notice).
     """
     try:
         if isinstance(line, (bytes, bytearray)):
@@ -295,11 +295,11 @@ def parse_line(line, loads):
         return ("state", st) if isinstance(st, dict) else (None, None)
     if t == "hb":
         return "hb", doc.get("now") or 0
-    if t == "who":  # ブリッジが名乗りを求めている
+    if t == "who":  # the bridge asks the device to identify itself
         return "who", None
     return None, None
 
 
 def hello_line(device):
-    """名乗りの行（改行なし）。ブリッジは、これを返した端末にだけ状態を送る。"""
+    """The line in which the device identifies itself (without a newline). The bridge sends the state only to a device that returned it."""
     return '{"t":"hello","device":"%s","proto":1}' % device

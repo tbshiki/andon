@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""CoreS3 の画面を PC で描いて PNG にする（実機と同じ screen.py と ja*.bin を使う）。
+"""Draws the screen of the CoreS3 on a PC as PNG files (with the same screen.py and ja*.bin as the device).
 
-使い方: python devices/tools/preview.py [出力先のフォルダ]（既定は devices/out/）
-Pillow が要る（pip install pillow）。実機の写真ではない。
+Usage: python devices/tools/preview.py [output folder] (default: devices/out/)
+Needs Pillow (pip install pillow). These are not photos of the device.
 """
 import argparse
 import json
@@ -25,18 +25,18 @@ FONTS = ROOT / "cores3" / "fonts"
 
 
 def rgb(c):
-    """0xRRGGBB（実機と同じ形）を PIL の (r, g, b) にする。"""
+    """Turns 0xRRGGBB (the form on the device) into (r, g, b) for PIL."""
     return ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF)
 
 
 class FakeGfx:
-    """fillRect と fillScreen を PIL に流す。何回呼ばれたかも数える。"""
+    """Passes fillRect and fillScreen to PIL, and counts the calls."""
 
     def __init__(self, w, h):
         self.img = Image.new("RGB", (w, h))
         self.d = ImageDraw.Draw(self.img)
         self.calls = 0
-        self.outside = 0  # 画面からはみ出した fillRect の数
+        self.outside = 0  # the number of fillRect calls outside the screen
 
     def fillRect(self, x, y, w, h, c):
         self.calls += 1
@@ -102,7 +102,7 @@ def render(kind, w, h, muted=False, state=None, lang=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", nargs="?", type=Path, default=ROOT / "out")
-    parser.add_argument("--current", action="store_true", help="現在の一覧を横向きの PNG に保存")
+    parser.add_argument("--current", action="store_true", help="save the current list as a PNG in landscape")
     args = parser.parse_args()
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -111,7 +111,7 @@ def main():
             source = Path(os.environ["LOCALAPPDATA"]) / "andon" / "device" / "state.json"
             state = json.loads(source.read_text(encoding="utf-8-sig"))
         except (KeyError, OSError, ValueError):
-            parser.error("一覧を読めません。andon の「外部デバイスに表示する」を確認してください。")
+            parser.error("Cannot read the list. Check \"Show on a USB device\" in andon.")
         path = out / "current.png"
         render("list", 320, 240, state=state).img.save(path)
         print(path)
@@ -131,7 +131,7 @@ def main():
         gfx = render(kind, w, h, muted, lang=lang)
         path = out / (name + ".png")
         gfx.img.resize((w * 2, h * 2), Image.NEAREST).save(path)
-        print("%s  fillRect %d 回" % (path, gfx.calls))
+        print("%s  %d fillRect calls" % (path, gfx.calls))
 
 
 if __name__ == "__main__":

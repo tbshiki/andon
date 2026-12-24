@@ -1,12 +1,12 @@
-"""ja16.bin / ja24.bin を読んで描く（MicroPython 用。PC のプレビューでも同じものを使う）。
+"""Reads ja16.bin / ja24.bin and draws text (for MicroPython. The preview on a PC uses it too).
 
-ファイルの形（tools/efont_to_jaf.py が作る）:
-  先頭 8 バイト: b'JAF2' + 大きさ(1B) + 全角の幅(1B) + 字の数(2B, LE)
-  続いて字の数だけ、コードポイント(2B, LE) + 送り幅(1B) + 全角のマスのビットマップ（行ごと、上位ビットが左）
-  半角の字はマスの左半分だけを使う。レコードの長さは同じなので、二分探索で seek して読む。
+The format of the files (made by tools/efont_to_jaf.py):
+  the first 8 bytes: b'JAF2' + size (1B) + width of a full-width character (1B) + number of characters (2B, LE)
+  then for each character: code point (2B, LE) + advance width (1B) + bitmap of a full-width cell (by rows, the highest bit is on the left)
+  Half-width characters use only the left half of the cell. All records have the same length, so they are found with a binary search and seek.
 
-描くときは、字の横の連なり（ラン）を fillRect で引く。字ごとの送り幅とランは覚えておく。
-ランは (x, y, 長さ) を 3 バイトずつ並べた bytes にする（タプルより小さい端末のメモリを食わない）。
+For drawing, horizontal runs of pixels are drawn with fillRect. The advance width and the runs of each character are remembered.
+Runs are kept as bytes with 3 bytes (x, y, length) each (which uses less of the small memory of the device than tuples).
 """
 from andon_model import char_width
 
@@ -24,7 +24,7 @@ class JaFont:
         self._cache_size = cache_size
 
     def _glyph(self, cp):
-        """(送り幅, ビットマップ)。無ければ None。"""
+        """(advance width, bitmap), or None if there is none."""
         lo, hi = 0, self.count - 1
         while lo <= hi:
             mid = (lo + hi) // 2
@@ -45,14 +45,14 @@ class JaFont:
         return self._glyph(ord(ch)) is not None
 
     def _get(self, ch):
-        """(送り幅, ラン)。無い字は枠（豆腐）にする。"""
+        """(advance width, runs). A character that is not in the font becomes a box."""
         hit = self._cache.get(ch)
         if hit is not None:
             return hit
         size = self.size
         glyph = self._glyph(ord(ch))
         out = bytearray()
-        add = out.append  # MicroPython の bytearray.extend は、タプルを受け付けないことがあるので、1 バイトずつ足す
+        add = out.append  # bytearray.extend of MicroPython may not accept a tuple, so add one byte at a time
 
         def run(x, y, n):
             add(x)
@@ -60,9 +60,9 @@ class JaFont:
             add(n)
         if glyph is None:
             w = char_width(ch, size)
-            run(0, 1, w)  # 上と下の辺
+            run(0, 1, w)  # the top and bottom edges
             run(0, size - 2, w)
-            for y in range(2, size - 2):  # 左と右の辺
+            for y in range(2, size - 2):  # the left and right edges
                 run(0, y, 1)
                 run(w - 1, y, 1)
         else:
@@ -86,16 +86,16 @@ class JaFont:
         return hit
 
     def width(self, ch):
-        """字の送り幅（ピクセル）。andon_model の text_width と fit_* に渡す。"""
+        """The advance width of a character (in pixels). Passed to text_width and fit_* of andon_model."""
         return self._get(ch)[0]
 
     def spans(self, ch):
-        """字の (x, y, 長さ) ランの一覧。"""
+        """The list of the (x, y, length) runs of a character."""
         runs = self._get(ch)[1]
         return [(runs[i], runs[i + 1], runs[i + 2]) for i in range(0, len(runs), 3)]
 
     def draw_text(self, gfx, s, x, y, color, bold=False):
-        """gfx は fillRect(x, y, w, h, color) を持つもの。描いた幅を返す。"""
+        """gfx has fillRect(x, y, w, h, color). Returns the width that was drawn."""
         fill = gfx.fillRect
         extra = 1 if bold else 0
         cx = x

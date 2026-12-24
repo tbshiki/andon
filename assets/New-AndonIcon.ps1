@@ -1,4 +1,4 @@
-﻿# Windows で原画から README、通知、ウィンドウ用の画像を作る。
+﻿# Makes the images for the README, notifications and the window from the original picture on Windows.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationCore
 $root = Split-Path -Parent $PSScriptRoot
@@ -25,7 +25,7 @@ foreach ($item in $pngs) {
 }
 foreach ($size in $sizes) {
     $scaled = Get-ScaledImage $size
-    # Windows PowerShell 5.1 の Icon.ToBitmap でも読める 32bit DIB にする。
+    # Uses 32-bit DIBs, which Icon.ToBitmap of Windows PowerShell 5.1 can read too.
     $pixels = [Windows.Media.Imaging.FormatConvertedBitmap]::new($scaled, [Windows.Media.PixelFormats]::Bgra32, $null, 0)
     $stride = 4 * $size
     $maskStride = 4 * [int][Math]::Ceiling($size / 32)

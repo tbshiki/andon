@@ -1,14 +1,14 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    andon.ps1 と install.ps1 の、GUI と実際のインストール先に依存しない部分を確かめる。Pester などの依存はない。
-    失敗があれば終了コード 1 を返す。
+    Checks the parts of andon.ps1 and install.ps1 that do not depend on the GUI or on the real installation. Needs no Pester or other modules.
+    Returns exit code 1 if anything fails.
 
 .EXAMPLE
-    例: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Andon.ps1
+    Example: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Andon.ps1
 
 .EXAMPLE
-    例: pwsh -NoProfile -File .\tests\Test-Andon.ps1
+    Example: pwsh -NoProfile -File .\tests\Test-Andon.ps1
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -77,8 +77,8 @@ foreach ($f in Get-ChildItem -LiteralPath $root -Filter '*.ps1' -Recurse -File -
     $rel = $f.FullName.Substring($root.Length + 1)
     $bytes = [IO.File]::ReadAllBytes($f.FullName)
     Assert-True ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) "$rel は UTF-8 BOM 付き"
-    # BOM が 2 つ付くと、先頭のコメントが壊れ、コメントの中の行がコマンドとして動く（2026-12-10 に、テストが自分自身を
-    # 起動し続けた）。コメントの中の例のコマンドは「例: 」で始めて、壊れても動かないようにしている
+    # With two BOMs, the comment at the top breaks, and the lines in it run as commands (on 2026-12-10, the tests kept starting
+    # themselves). Commands in examples in comments start with "Example: ", so that they do not run even if the comment breaks
     Assert-True (-not ($bytes.Length -ge 6 -and $bytes[3] -eq 0xEF -and $bytes[4] -eq 0xBB -and $bytes[5] -eq 0xBF)) "$rel の BOM は 1 つだけ"
     $text = [Text.Encoding]::UTF8.GetString($bytes)
     Assert-True (-not [regex]::IsMatch($text, "(?<!`r)`n")) "$rel の改行は CRLF"
@@ -132,7 +132,7 @@ Assert-Equal $script:State['3'].Unread $false 'waiting から idle（手元で�
 $null = Update-SessionState -Sessions @([pscustomobject]@{ id = 'bg1'; kind = 'background'; state = 'done' }) -Now $t0.AddSeconds(25)
 Assert-Equal $script:State.Count 0 'プロセスのない background セッションは扱わない'
 
-# PID の使い回し: startedAt が変わったら、同じ PID でも別のセッションとして扱う
+# Reused PIDs: if startedAt changes, the same PID is another session
 $script:State = @{}
 $old = New-Session 8 'busy'; $old | Add-Member startedAt 1000
 $null = Update-SessionState -Sessions @($old) -Now $t0
@@ -174,7 +174,7 @@ Assert-Equal (Get-CwdLeaf 'C:\work\backend/') 'backend' 'Get-CwdLeaf: 末尾の 
 Assert-Equal (Get-CwdLeaf 'C:\') '' 'Get-CwdLeaf: ドライブの直下は空'
 Assert-Equal (Get-CwdLeaf '') '' 'Get-CwdLeaf: cwd がなければ空'
 
-# Update-SessionState を通すと、一覧（横・縦）と通知の名前が、フォルダの名前になる
+# Through Update-SessionState, the name in the lists (table and vertical) and in notifications is the name of the folder
 $script:State = @{}
 $autoNamed = New-Session 21 'busy'; $autoNamed.name = 'claude-a1'; $autoNamed.cwd = 'C:\work\日本語のフォルダ'
 $userNamed = New-Session 22 'busy'; $userNamed.name = 'claude-review'; $userNamed.cwd = 'C:\work\日本語のフォルダ'
@@ -198,7 +198,7 @@ Assert-Equal (Get-Rank ([pscustomobject]@{ Status = 'idle'; Unread = $true })) 1
 Assert-Equal (Get-Rank ([pscustomobject]@{ Status = 'busy'; Unread = $false })) 2 '並び順: 実行中'
 Assert-Equal (Get-Rank ([pscustomobject]@{ Status = 'idle'; Unread = $false })) 3 '並び順: 待機が最後'
 Assert-Equal (Get-StatusLabel ([pscustomobject]@{ Status = 'waiting'; WaitingFor = 'sandbox request' })) '待ち（sandbox request）' '未知の waitingFor はそのまま表示する'
-# shell（ターンが終わって裏のシェルだけが動いている。D-167〜D-169）
+# shell (the turn has ended and only a background shell is running. D-167 to D-169)
 Assert-Equal (Get-Rank ([pscustomobject]@{ Status = 'shell'; Unread = $true })) 1 '並び順: 未確認の shell は完了と同じ'
 Assert-Equal (Get-Rank ([pscustomobject]@{ Status = 'shell'; Unread = $false })) 2 '並び順: 確認した shell は実行中と同じ'
 Assert-Equal (Get-StatusLabel ([pscustomobject]@{ Status = 'shell'; Unread = $true })) '完了' '未確認の shell は完了'
@@ -214,7 +214,7 @@ function New-Proc {
     return [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; Name = $Name; CreationDate = $Created }
 }
 $script:FakeProcs = @(
-    # 100: 裏のシェル（Bash のツール）が dev サーバーだけ。MCP サーバー（直下の node と、cmd /c npx の形）もある
+    # 100: the only background shell (the Bash tool) is a dev server. There are also MCP servers (node directly below, and in the form cmd /c npx)
     (New-Proc 100 1 'claude.exe' $tp)
     (New-Proc 101 100 'bash.exe' $tp.AddSeconds(1))
     (New-Proc 102 101 'bash.exe' $tp.AddSeconds(2))
@@ -223,35 +223,35 @@ $script:FakeProcs = @(
     (New-Proc 111 110 'node.exe' $tp.AddSeconds(2))
     (New-Proc 112 100 'cmd.exe' $tp.AddSeconds(1))
     (New-Proc 113 112 'node.exe' $tp.AddSeconds(2))
-    # 150: dev サーバーの裏のシェルと、待ち受けない裏のシェル（ビルドなど）
+    # 150: a background shell with a dev server, and one that does not listen (such as a build)
     (New-Proc 150 1 'claude.exe' $tp)
     (New-Proc 151 150 'bash.exe' $tp.AddSeconds(1))
     (New-Proc 152 151 'node.exe' $tp.AddSeconds(2))
     (New-Proc 153 150 'bash.exe' $tp.AddSeconds(5))
     (New-Proc 154 153 'node.exe' $tp.AddSeconds(6))
-    # 170: PowerShell のツール（cmd.exe の下の pwsh.exe）の dev サーバー
+    # 170: a dev server from the PowerShell tool (pwsh.exe under cmd.exe)
     (New-Proc 170 1 'claude.exe' $tp)
     (New-Proc 171 170 'cmd.exe' $tp.AddSeconds(1))
     (New-Proc 172 171 'pwsh.exe' $tp.AddSeconds(2))
     (New-Proc 173 172 'node.exe' $tp.AddSeconds(3))
     (New-Proc 174 170 'powershell.exe' $tp.AddSeconds(4))
-    # 175: 裏のシェルは、cmd.exe の下の pwsh.exe（PowerShell のツール）だけ
+    # 175: the only background shell is a pwsh.exe under cmd.exe (the PowerShell tool)
     (New-Proc 175 1 'claude.exe' $tp)
     (New-Proc 176 175 'cmd.exe' $tp.AddSeconds(1))
     (New-Proc 177 176 'pwsh.exe' $tp.AddSeconds(2))
     (New-Proc 178 177 'node.exe' $tp.AddSeconds(3))
-    # 180: セッションより前に起動したシェル（PID の使い回し）。190: 親より前に起動した子
+    # 180: a shell that started before the session (a reused PID). 190: a child that started before its parent
     (New-Proc 180 1 'claude.exe' $tp)
     (New-Proc 181 180 'bash.exe' $tp.AddSeconds(-5))
     (New-Proc 182 180 'pwsh.exe' $tp.AddSeconds(1))
     (New-Proc 190 1 'claude.exe' $tp)
     (New-Proc 191 190 'pwsh.exe' $tp.AddSeconds(1))
     (New-Proc 192 191 'node.exe' $tp.AddSeconds(-10))
-    # 200: 名前の大文字小文字と、起動時刻が分からない子
+    # 200: the case of names, and a child without a known start time
     (New-Proc 200 1 'claude.exe' $tp)
     (New-Proc 201 200 'BASH.EXE' $tp.AddSeconds(1))
     (New-Proc 202 201 'node.exe' $null)
-    # 300: セッションの起動時刻が分からない。310: 裏のシェルがない（MCP サーバーだけが待ち受けている）
+    # 300: the start time of the session is unknown. 310: no background shell (only an MCP server listens)
     (New-Proc 300 1 'claude.exe' $null)
     (New-Proc 301 300 'bash.exe' $tp.AddSeconds(1))
     (New-Proc 310 1 'claude.exe' $tp)
@@ -327,7 +327,7 @@ Assert-Equal $eSh.ShellOverride $true '右クリックの選択は、セッシ�
 
 Write-Host '== AndonShellProbe（プロセスの一覧と、TCP で待ち受けるポートの持ち主。D-172）'
 Initialize-ShellProbeType
-Initialize-ShellProbeType   # 2 回目は何もしない（定義し直さない）
+Initialize-ShellProbeType   # The second time does nothing (does not define it again)
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $native = @([AndonShellProbe]::GetProcesses())
 $nativeMs = $sw.ElapsedMilliseconds
@@ -358,7 +358,7 @@ if ($started6) {
 }
 Assert-True (@([AndonShellProbe]::GetListeningProcessIds() | Where-Object { $_ -le 4 }).Count -eq 0) '持ち主の一覧に、Idle（0）と System（4）は入れない'
 
-# 画面の部分で、取り込みのたびに見分け、メニューと右クリックで決め直しているか
+# Whether the GUI part recognizes them at every refresh, and decides again from the tray menu and the menu of the row
 $shellAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'andon.ps1'), [ref]$null, [ref]$null)
 $serverCalls = @($shellAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-ServerShells' }, $true))
 $idleCalls = @($shellAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-ShellIdle' }, $true))
@@ -381,8 +381,8 @@ Assert-Equal (Get-AlertLevel @($script:State['1'], $unknown)) 'none' '実行中�
 Assert-Equal (Get-AlertLevel @($script:State['1'], ([pscustomobject]@{ Key = '9'; Status = 'idle'; Unread = $true }))) 'done' '実行中と完了なら done'
 Assert-Equal (Get-AlertLevel @($script:State['1'], ([pscustomobject]@{ Key = '9'; Status = 'waiting'; Unread = $true }))) 'waiting' '実行中と待ちなら waiting'
 
-# トレイのアイコンは GUI の部分（ドットソースの境界より後ろ）で作るので、Get-AlertLevel が返す色ごとに
-# $script:Icons にアイコンがあるかを、構文木で確かめる。ないと、その色のときにトレイのアイコンが消える
+# The tray icons are made in the GUI part (after the dot-source boundary), so check with the syntax tree that $script:Icons has an icon
+# for every color that Get-AlertLevel returns. Without one, the tray icon would disappear in that color
 $andonAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'andon.ps1'), [ref]$null, [ref]$null)
 $levelAst = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AlertLevel' }, $true)
 $levels = @($levelAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.ReturnStatementAst] }, $true) |
@@ -437,7 +437,7 @@ Assert-Equal (Get-AlertNotice -Entries @($noName) -Now $t3).Title '待ち · a b
 $noName.Name = ''; $noName.Cwd = ''
 $notice = Get-AlertNotice -Entries @($noName) -Now $t3
 Assert-Equal "$($notice.Title)|$($notice.Text)" '待ち · 9|Claude Code' '名前もフォルダもなくても、題と本文は空にしない（本文が空だと、通知を出せない）'
-# Windows の通知の題は 63 文字、本文は 255 文字まで。超えると、5.1 では後ろが黙って消える
+# A Windows notification has up to 63 characters in the title and 255 in the text. In 5.1, the rest is silently lost
 $noName.Name = 'x' * 300
 $notice = Get-AlertNotice -Entries @($noName) -Now $t3
 Assert-Equal $notice.Title ('待ち · ' + 'x' * 57 + '…') '長い名前は、題が 63 文字に収まるように縮める'
@@ -452,7 +452,7 @@ Assert-Equal "$($noticeLines.Count)|$(@($noticeLines | Where-Object { $_.EndsWit
 $noName.Name = 's'; $noName.Cwd = 'C:\work\' + 'y' * 300
 Assert-Equal (Get-AlertNotice -Entries @($noName) -Now $t3).Text.Length 250 '長いフォルダの名前も、本文に収まるように縮める'
 
-# 通知に載せないセッション（$Quiet。Orca のセッションを通知しない設定のとき。D-136）
+# Sessions that are left out of notifications ($Quiet. When Orca sessions are set not to notify. D-136)
 $notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t3 -Quiet @{ '4' = $true }
 Assert-Equal "$($notice.Title)|$($notice.Text)" '待ち · s5（ほか 1 件）|待ち · s6（Claude Code）' 'Quiet にあるセッションは、通知に載せず、件数にも入れない'
 Assert-Equal $notice.Key '5' 'Quiet にあるセッションは、通知のクリックで開くセッションにもならない'
@@ -514,7 +514,7 @@ try {
     Export-AndonDeviceState -Entries $deviceEntries -Now $deviceNow.AddMinutes(7) -Path $devicePath
     Assert-True (([IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8)) -cmatch '"name":"Alpha"') 'デバイス表示: 大文字と小文字だけの違いでも書き直す'
 
-    # 読む側がファイルを開いたままのとき。andon の画面の部分と同じく、エラーで止めない設定（Continue）で呼ぶ
+    # While a reader has the file open. Called with the setting that does not stop on errors (Continue), as in the GUI part of andon
     $deviceEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -547,7 +547,7 @@ try {
     Remove-AndonDeviceState -Path $devicePath
     Assert-True (-not (Test-Path -LiteralPath $devicePath)) 'デバイス表示: 消すとファイルがなくなる'
 
-    # 端末が受ける 1 行の上限（devices/protocol.md）に収まらないときは、後ろの行を除く
+    # Rows at the end are removed when the state does not fit in the longest line that a device accepts (devices/protocol.md)
     $bridgeText = Get-Content -LiteralPath (Join-Path $root 'andon-device-bridge.ps1') -Raw -Encoding UTF8
     $bridgeMax = [int][regex]::Match($bridgeText, '(?m)^\$script:MaxLineBytes = (\d+)').Groups[1].Value
     Assert-Equal ($script:DeviceStateMaxBytes + 23) $bridgeMax 'デバイス表示: 大きさの上限は、ブリッジが送れる大きさ（包む 23 バイトを除く）と同じ'
@@ -561,7 +561,7 @@ try {
     $bytes = [IO.File]::ReadAllBytes($devicePath).Length
     $many = [IO.File]::ReadAllText($devicePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
     $sent = @($many.rows).Count
-    # 入らなかった最初の行の大きさ（区切りのカンマを含む）
+    # The size of the first row that did not fit (with the comma before it)
     $nextRow = @((Get-DeviceStateModel -Entries $manyEntries -Now $deviceNow).rows)[[Math]::Min($sent, 119)]
     $next = [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $nextRow -Compress)) + 1
     Assert-True ($bytes -le $script:DeviceStateMaxBytes -and $bytes + $next -gt $script:DeviceStateMaxBytes) "デバイス表示: 長すぎれば、上限に収まるだけの行を書く（$bytes バイト、$sent 行）"
@@ -609,7 +609,7 @@ Assert-Equal $proc.Killed 1 '合図から 5 秒たっても終わらなければ
 Step-Bridge $bridge $false 16
 Assert-Equal "$($null -eq $bridge.Process)|$($proc.Disposed)|$($bridge.Failures)" 'True|True|0' '終わったら片付ける。andon が止めたものは、落ちたことにしない'
 
-# 止める途中でオンに戻す
+# Turned on again while it is stopping
 $bridgeLog.Clear()
 $bridge = New-DeviceBridgeState
 Step-Bridge $bridge $true 0
@@ -630,7 +630,7 @@ Step-Bridge $bridge $false 1
 Step-Bridge $bridge $true 6
 Assert-Equal $proc.Killed 1 '止める途中でオンに戻したときも、5 秒で終わらなければ止める'
 
-# 落ちたとき
+# When it ended on its own
 $bridgeLog.Clear()
 $bridge = New-DeviceBridgeState
 Step-Bridge $bridge $true 0
@@ -665,7 +665,7 @@ Assert-Equal "$bridgeThrew|$($bridge.NextStart.ToString('HH:mm:ss'))" 'False|00:
 Assert-Equal ((1..8 | ForEach-Object { Get-DeviceBridgeRetryDelay -Failures $_ }) -join ',') '5,10,20,40,80,160,300,300' '起動し直すまでの間は、5 分まで長くする'
 Assert-Equal "$(Get-DeviceBridgeRetryDelay -Failures 1 -ExitCode 2)|$(Get-DeviceBridgeRetryDelay -Failures 8 -ExitCode 2)" '60|300' '終了コード 2 の間は、60 秒より短くしない'
 
-# andon を終了するとき
+# When andon exits
 $bridgeLog.Clear()
 $bridge = New-DeviceBridgeState
 Stop-DeviceBridge -Bridge $bridge -Signal $bridgeSignal
@@ -680,14 +680,14 @@ $bridge.Process = $proc
 Stop-DeviceBridge -Bridge $bridge -Signal $bridgeSignal
 Assert-Equal $proc.Killed 1 '待っても終わらなければ、プロセスを止める'
 
-# 合図を送る
+# Sending the signal
 $bridgeEventName = 'Local\andon-test-' + [guid]::NewGuid().ToString('N')
 Assert-Equal (Send-DeviceBridgeStop -EventName $bridgeEventName) $false '合図を受けるブリッジがなければ $false'
 $bridgeEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $bridgeEventName)
 try { Assert-Equal "$(Send-DeviceBridgeStop -EventName $bridgeEventName)|$($bridgeEvent.WaitOne(0))" 'True|True' 'ブリッジに合図が届く' }
 finally { $bridgeEvent.Dispose() }
 
-# 起動の仕方。空白と ' のあるフォルダに置いた代わりのスクリプトを、本当に 1 回起動する（ブリッジは起動しない）
+# How it is started. Really starts a stand-in script once, in a folder with spaces and ' (does not start the bridge)
 $bridgeDir = Join-Path ([IO.Path]::GetTempPath()) ("andon bridge' test-" + [guid]::NewGuid().ToString('N'))
 try {
     [void][IO.Directory]::CreateDirectory($bridgeDir)
@@ -715,7 +715,7 @@ try {
     $rowList.View = [System.Windows.Forms.View]::Details
     $rowList.MultiSelect = $false
     [void]$rowList.Columns.Add('a', 100); [void]$rowList.Columns.Add('b', 100)
-    [void]$rowList.Handle   # ウィンドウを作り、Windows の一覧に行を渡す（画面には出さない）
+    [void]$rowList.Handle   # Creates the window and passes the rows to the list of Windows (nothing is shown on the screen)
     $red = [System.Drawing.Color]::FromArgb(255, 200, 0, 0)
     Set-ListRows -List $rowList -Rows @((New-TestRow 'a' '1' $red $red $true), (New-TestRow 'b' '2'), (New-TestRow 'c' '3')) -SelectedKey 'b' -BoldFont $rowBold
     Assert-Equal (Get-ListText $rowList) 'a=1,1-2 b=2,2-2 c=3,3-2' '空の一覧に行を足す'
@@ -821,47 +821,47 @@ function New-ConsoleWin {
 $sessionProcs = @(
     (New-Proc 1 0 'explorer.exe' 0)
     (New-Proc 2 1 'Code.exe' 1)              # VS Code
-    (New-Proc 3 2 'Code.exe' 2)              # VS Code のターミナルを持つプロセス
-    (New-Proc 4 3 'pwsh.exe' 3)              # VS Code の統合ターミナルのシェル
-    (New-Proc 5 4 'claude.exe' 4)            # VS Code の統合ターミナルのセッション
-    (New-Proc 6 4 'powershell.exe' 5)        # VS Code のターミナルから、別のウィンドウ（Windows Terminal）で開いたシェル
-    (New-Proc 7 6 'claude.exe' 6)            # そのセッション
+    (New-Proc 3 2 'Code.exe' 2)              # The process that owns the terminals of VS Code
+    (New-Proc 4 3 'pwsh.exe' 3)              # A shell in the integrated terminal of VS Code
+    (New-Proc 5 4 'claude.exe' 4)            # A session in the integrated terminal of VS Code
+    (New-Proc 6 4 'powershell.exe' 5)        # A shell opened from the terminal of VS Code in another window (Windows Terminal)
+    (New-Proc 7 6 'claude.exe' 6)            # Its session
     (New-Proc 8 1 'WindowsTerminal.exe' 1)
-    (New-Proc 9 2 'Code.exe' 2)              # VS Code の拡張機能を動かすプロセス
-    (New-Proc 10 9 'claude.exe' 7)           # 拡張機能のパネルのセッション
-    (New-Proc 11 1 'cmd.exe' 1)              # conhost が描く cmd のウィンドウ
-    (New-Proc 12 11 'claude.exe' 8)          # そのセッション
-    (New-Proc 20 1 'cmd.exe' 0)              # VS Code を起動した cmd（ウィンドウがある）
+    (New-Proc 9 2 'Code.exe' 2)              # The process that runs the extensions of VS Code
+    (New-Proc 10 9 'claude.exe' 7)           # A session of a panel of the extension
+    (New-Proc 11 1 'cmd.exe' 1)              # A cmd window that conhost draws
+    (New-Proc 12 11 'claude.exe' 8)          # Its session
+    (New-Proc 20 1 'cmd.exe' 0)              # The cmd that started VS Code (it has a window)
     (New-Proc 21 20 'Code.exe' 1)
-    (New-Proc 22 21 'claude.exe' 2)          # その VS Code の拡張機能のパネルのセッション
-    (New-Proc 30 31 'claude.exe' 10)         # 親が終わり、親の PID がほかのプロセスに使い回された
+    (New-Proc 22 21 'claude.exe' 2)          # A session of a panel of the extension in that VS Code
+    (New-Proc 30 31 'claude.exe' 10)         # The parent has ended, and another process reuses its PID
     (New-Proc 31 1 'cmd.exe' 20)
     (New-Proc 40 41 'claude.exe' 3)
-    (New-Proc 41 42 'powershell.exe' 2)      # 持ち主のない PseudoConsoleWindow（映しているウィンドウが分からない）
+    (New-Proc 41 42 'powershell.exe' 2)      # A PseudoConsoleWindow without an owner (it is unknown which window shows it)
     (New-Proc 42 1 'cmd.exe' 1)
     (New-Proc 50 51 'claude.exe' 3)
-    (New-Proc 51 1 'cmd.exe' 2)              # 隠れたコンソール
-    (New-Proc 60 8 'claude.exe' 3)           # Windows Terminal が直接起動したセッション（コンソールを作ったのがセッション）
+    (New-Proc 51 1 'cmd.exe' 2)              # A hidden console
+    (New-Proc 60 8 'claude.exe' 3)           # A session started directly by Windows Terminal (the session created the console)
     (New-Proc 70 71 'claude.exe' 3)
-    (New-Proc 71 8 'pwsh.exe' 2)             # 持ち主（Windows Terminal のウィンドウ）が隠れている
-    (New-Proc 80 1 'Orca.exe' 1)             # Orca の本体（ウィンドウを持つ）
-    (New-Proc 81 80 'Orca.exe' 2)            # 区画を動かす Orca（daemon-host。ウィンドウを持たない）
-    (New-Proc 82 81 'pwsh.exe' 3)            # Orca の区画のシェル（持ち主のない PseudoConsoleWindow）
-    (New-Proc 83 82 'claude.exe' 4)          # Orca の区画のセッション
-    (New-Proc 84 82 'codex.exe' 5)           # Orca の区画の Codex
-    (New-Proc 85 1 'Orca.exe' 1)             # ウィンドウが見えない Orca
+    (New-Proc 71 8 'pwsh.exe' 2)             # The owner (the window of Windows Terminal) is hidden
+    (New-Proc 80 1 'Orca.exe' 1)             # The main Orca (it has a window)
+    (New-Proc 81 80 'Orca.exe' 2)            # The Orca that runs the panes (daemon-host. It has no window)
+    (New-Proc 82 81 'pwsh.exe' 3)            # A shell in an Orca pane (a PseudoConsoleWindow without an owner)
+    (New-Proc 83 82 'claude.exe' 4)          # A session in an Orca pane
+    (New-Proc 84 82 'codex.exe' 5)           # Codex in an Orca pane
+    (New-Proc 85 1 'Orca.exe' 1)             # An Orca without a visible window
     (New-Proc 86 85 'pwsh.exe' 2)
     (New-Proc 87 86 'claude.exe' 3)
-    (New-Proc 88 89 'pwsh.exe' 3)            # 親が終わり、親の PID が、あとから起動した Orca に使い回された
+    (New-Proc 88 89 'pwsh.exe' 3)            # The parent has ended, and an Orca that started later reuses its PID
     (New-Proc 89 1 'Orca.exe' 10)
     (New-Proc 90 88 'claude.exe' 4)
-    (New-Proc 91 80 'pwsh.exe' 3)            # 持ち主が Orca のウィンドウの PseudoConsoleWindow
+    (New-Proc 91 80 'pwsh.exe' 3)            # A PseudoConsoleWindow whose owner is a window of Orca
     (New-Proc 92 91 'claude.exe' 4)
-    (New-Proc 96 80 'claude.exe' 5)          # Orca の本体が、コンソールのウィンドウを持たせずに起動したセッション（チャットの形のエージェント）
-    (New-Proc 97 81 'claude.exe' 5)          # 区画を動かす Orca（daemon-host）が、コンソールのウィンドウを持たせずに起動したセッション
-    (New-Proc 98 85 'claude.exe' 4)          # ウィンドウが見えない Orca が、コンソールのウィンドウを持たせずに起動したセッション
-    (New-Proc 95 80 'Code.exe' 2)            # Orca の区画から起動した VS Code
-    (New-Proc 93 95 'pwsh.exe' 3)            # その VS Code のターミナルで、持ち主のない PseudoConsoleWindow
+    (New-Proc 96 80 'claude.exe' 5)          # A session that the main Orca started without a console window (an agent in the form of a chat)
+    (New-Proc 97 81 'claude.exe' 5)          # A session that the Orca that runs the panes (daemon-host) started without a console window
+    (New-Proc 98 85 'claude.exe' 4)          # A session that an Orca without a visible window started without a console window
+    (New-Proc 95 80 'Code.exe' 2)            # VS Code started from an Orca pane
+    (New-Proc 93 95 'pwsh.exe' 3)            # A PseudoConsoleWindow without an owner in the terminal of that VS Code
     (New-Proc 94 93 'claude.exe' 4)
 )
 $sessionWins = @(
@@ -881,7 +881,7 @@ $sessionWins = @(
     (New-ConsoleWin 191 'PseudoConsoleWindow' 91 -Visible $false -Owner 8080 -OwnerProcessId 80)
     (New-ConsoleWin 193 'PseudoConsoleWindow' 93 -Visible $false)
 )
-# 見えるウィンドウを持つ Orca（Get-OrcaWindowList の形）。PID 85 の Orca はウィンドウが見えないので入らない
+# The Orca processes with a visible window (in the form of Get-OrcaWindowList). The Orca with PID 85 has no visible window, so it is not included
 $sessionApps = @(
     [pscustomobject]@{ ProcessId = 80; Handle = [long]8080; Path = 'C:\Apps\orca\Orca.exe' }
     [pscustomobject]@{ ProcessId = 89; Handle = [long]8089; Path = 'C:\Apps\orca2\Orca.exe' }
@@ -1142,7 +1142,7 @@ Assert-Equal $modes.Orca 1 '「Orca のセッションも通知する」を外�
 $modes = Get-SessionModes ([pscustomobject]@{ LocalSessions = 0; OrcaSessions = 1; OrcaNotify = $true })
 Assert-Equal "$($modes.Local)|$($modes.Orca)" '0|1' '新しい設定を覚えていれば、OrcaNotify より新しい設定を使う'
 
-# PowerShell のコメント（#）の後ろに置いて、起動引数にだけ現れるようにする
+# Placed after a PowerShell comment (#), so that it appears only in the command line
 $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', '-NoProfile -Command "Start-Sleep -Seconds 30 # --input-format stream-json"'
 $psi.UseShellExecute = $false
 $psi.CreateNoWindow = $true
@@ -1172,7 +1172,7 @@ Assert-Equal (Test-DedicatedProcess -Arguments @($ps51, '-File', 'C:\work\andon\
 
 # ---------------------------------------------------------------------------
 Write-Host '== Register-AppUserModelId'
-# 本物の登録先（HKCU\Software\Classes\AppUserModelId）は使わず、テスト用のキーに書いて消す
+# Does not use the real place (HKCU\Software\Classes\AppUserModelId). Writes to a key for the tests and deletes it
 $regRoot = 'HKCU:\Software\andon-test-' + [guid]::NewGuid().ToString('N')
 try {
     Assert-True (Register-AppUserModelId -Id 'example.andon' -DisplayName 'andon' -Root $regRoot) '表示名を登録できたら $true'
@@ -1199,7 +1199,7 @@ Assert-Equal (Get-AndonVersion -Path (Join-Path $root 'no-such-file.ps1')) $null
 
 # ---------------------------------------------------------------------------
 Write-Host '== 形を確かめる式は、末尾の改行を通さない'
-# .NET の正規表現の $ は、末尾の改行の前にも合う。形を確かめる式（^ で始まるもの）は \z で終える
+# In .NET regular expressions, $ also matches before a newline at the end. Expressions that check a form (starting with ^) end with \z
 foreach ($name in 'andon.ps1', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1', 'install.ps1') {
     $text = Get-Content -LiteralPath (Join-Path $root $name) -Raw -Encoding UTF8
     $loose = @([regex]::Matches($text, "'\^[^'\r\n]*(?<!\\)\$'") | ForEach-Object { $_.Value })
@@ -1221,7 +1221,7 @@ Assert-Equal (Test-NewerVersion -Version '99999999999.0.0' -Current '0.1.0') $fa
 
 Write-Host '== 更新の確認: Release を読む（Get-UpdateInfo）'
 function New-Release {
-    <# GitHub の releases/latest の応答と同じ形（使う項目だけ）を ConvertFrom-Json して返す。値は JSON のまま渡す #>
+    <# Returns a response in the form of releases/latest of GitHub (only the fields that are used) through ConvertFrom-Json. The values are passed as JSON #>
     param([string]$Tag = 'v0.2.0', [string]$Draft = 'false', [string]$Prerelease = 'false', [string]$Immutable = 'true',
         [string]$AssetName, [string]$Url, [string]$Digest = ('"sha256:' + ('AB' * 32) + '"'))
     $version = $Tag.TrimStart('v')
@@ -1269,10 +1269,10 @@ Assert-Equal ($prompt -match '更新|版|入れ') $false '状態の「更新」�
 
 Write-Host '== 利用者が読む文の表記: andon を「終わらせる」ではなく「終了する」と書く'
 $endPattern = 'andon\s*(を|は|が|に)終わ'
-# README.md と SECURITY.md、docs は英語なので見ない
+# README.md, SECURITY.md and docs are in English, so they are not checked
 Assert-Equal ([regex]::IsMatch((Get-Content -LiteralPath (Join-Path $root 'README.txt') -Raw -Encoding UTF8), $endPattern)) $false 'README.txt は、andon が終わることを「終了」と書く'
 foreach ($scriptName in 'andon-text.ps1', 'andon.ps1', 'install.ps1') {
-    # コメントは開発者向けなので見ない。画面とコンソールに出る文字列だけを見る
+    # Comments are for developers, so they are not checked. Only the strings that appear in the window and the console are
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $scriptName), [ref]$null, [ref]$null)
     $strings = @($scriptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
                 $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true) | ForEach-Object { [string]$_.Value })
@@ -1282,14 +1282,14 @@ foreach ($scriptName in 'andon-text.ps1', 'andon.ps1', 'install.ps1') {
 
 Write-Host '== 文書のリンク: 指しているファイルと見出しがある'
 function Get-DocHeadings {
-    <# 文書の見出しから、GitHub がリンクに使う名前を作る #>
+    <# Makes the names that GitHub uses in links from the headings of a document #>
     param([string]$Text)
     foreach ($m in [regex]::Matches(($Text -replace '(?s)```.*?```', ''), '(?m)^#+ (.+?)\r?$')) {
         ($m.Groups[1].Value.ToLowerInvariant() -replace '[^\w\- ]', '') -replace ' ', '-'
     }
 }
 function Get-DocLinkErrors {
-    <# 文書 $Path の、リポジトリの中へのリンクのうち、ファイルか見出しがないもの #>
+    <# The links in the document $Path to places in the repository whose file or heading does not exist #>
     param([string]$Path)
     $text = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
     foreach ($m in [regex]::Matches(($text -replace '(?s)```.*?```', ''), '\]\(([^)\s]+)\)|src="([^"]+)"')) {
@@ -1353,7 +1353,7 @@ Assert-Equal (Get-ExtraArguments -Arguments $launch.Arguments) '' '引数を付�
 Assert-Equal (Get-ExtraArguments -Arguments ($launch.Arguments + ' -ScanMs 500 -FallbackSec 60')) '-ScanMs 500 -FallbackSec 60' 'andon.ps1 の後ろの引数を引き継ぐ'
 Assert-Equal (Get-ExtraArguments -Arguments '--headless powershell.exe -File C:\work\andon\andon.ps1 -ScanMs 500') '-ScanMs 500' '引用符のないパスでも引き継ぐ'
 Assert-Equal (Get-ExtraArguments -Arguments $null) '' 'ショートカットがなければ空'
-# スタートメニューとスタートアップのショートカットは、アップデートしても、それぞれ自分の引数を引き継ぐ
+# When andon is updated, the shortcuts in the Start menu and the Startup folder each keep their own arguments
 $withExtra = $launch.Arguments + ' -NoUpdateCheck -ScanMs 500'
 Assert-Equal (Get-InheritedExtraArguments -Own $withExtra -Other $launch.Arguments) '-NoUpdateCheck -ScanMs 500' '自分のショートカットの引数を引き継ぐ（スタートアップの方にだけ付けた -NoUpdateCheck を消さない）'
 Assert-Equal (Get-InheritedExtraArguments -Own $launch.Arguments -Other $withExtra) '' 'もう一方のショートカットの引数は足さない'
@@ -1383,14 +1383,14 @@ Assert-Equal (Get-StartupAction -NoStartup $true -IsUpdate $true -Exists $true) 
 
 # ---------------------------------------------------------------------------
 Write-Host '== install.ps1: 動いている andon を終わらせる'
-# 本物の andon（Local\andon）には触れないよう、テスト用の名前を使う
+# Uses names for the tests, so that the real andon (Local\andon) is not touched
 $suffix = [guid]::NewGuid().ToString('N')
 $mutexName = "Local\andon-test-$suffix"
 $eventName = "Local\andon-test-exit-$suffix"
 Assert-Equal (Test-AndonRunning -MutexName $mutexName) $false '動いていなければ $false'
 Assert-Equal (Send-AndonExit -EventName $eventName) $false '合図を受ける andon がなければ $false'
 Assert-True (Wait-AndonExit -MutexName $mutexName -TimeoutSec 1) '動いていなければ、待たずに $true'
-# andon の代わりに、別のスレッドで合図を待ち、mutex を持つ。合図を受けたら mutex を放す
+# Instead of andon, another thread waits for the signal and holds the mutex. It releases the mutex when it gets the signal
 $fake = [powershell]::Create()
 [void]$fake.AddScript({
         param($MutexName, $EventName)
@@ -1417,7 +1417,7 @@ $andonText = Get-Content -LiteralPath (Join-Path $root 'andon.ps1') -Raw -Encodi
 Assert-True ($andonText.Contains("'Local\andon'")) 'andon.ps1 は、install.ps1 が見る mutex（Local\andon）を使う'
 Assert-True ($andonText.Contains("'Local\andon-exit'")) 'andon.ps1 は、install.ps1 が送る合図（Local\andon-exit）を受ける'
 Assert-True ($andonText -match '(?m)^\s+if \(\$script:DeviceExport\) \{ Export-AndonDeviceState -Entries \$entries -Now \$now \}\r?\n\s+elseif \(\$script:DeviceStateLeft\) \{ Remove-AndonDeviceState \}') 'デバイス表示: 書き出しがオフで、消せずに残ったファイルがあるあいだは、一覧を作るたびに消し直す'
-# 外部デバイスへの表示のブリッジ。名前は 3 つのファイルに分かれて書いてあるので、揃っているかを確かめる
+# The bridge to external devices. Its names are written in 3 files, so check that they match
 $bridgeText = Get-Content -LiteralPath (Join-Path $root 'andon-device-bridge.ps1') -Raw -Encoding UTF8
 $installText = Get-Content -LiteralPath (Join-Path $root 'install.ps1') -Raw -Encoding UTF8
 Assert-True ($andonText.Contains("'Local\andon-device-bridge-stop'") -and $bridgeText.Contains("'Local\andon-device-bridge-stop'")) 'andon.ps1 が送る、ブリッジを止める合図の名前は、ブリッジが受けるものと同じ'
@@ -1433,7 +1433,7 @@ Assert-Equal ([regex]::Matches($andonText, '(?m)^\s+try \{ Sync-DeviceBridge \} 
 $bridgeStopAt = $andonText.IndexOf('try { Stop-DeviceBridge -Bridge $script:DeviceBridge } catch { }')
 Assert-True ($bridgeStopAt -ge 0 -and $bridgeStopAt -lt $andonText.IndexOf('$script:Mutex.ReleaseMutex()')) 'andon を終了するとき、mutex を放す前にブリッジを止める'
 $deviceMutexAt = $andonText.IndexOf('if (-not $createdNew) { return }')
-$deviceStartupAt = $andonText.IndexOf('Remove-AndonDeviceState   # 起動したときに、前回の残りを消す')
+$deviceStartupAt = $andonText.IndexOf('Remove-AndonDeviceState   # At the start, delete what remains from the last time')
 Assert-True ($deviceMutexAt -ge 0 -and $deviceStartupAt -gt $deviceMutexAt) 'デバイス表示: 起動したときに、前回の残りを消す。二重起動の確かめより後に置く（テストと 2 つ目の起動は、実際のファイルに触れない）'
 
 Write-Host '== VS Code がなくても起動する・セッションを映しているウィンドウを開く'
@@ -1451,7 +1451,7 @@ Assert-True ($installText.Contains("(Get-AndonText 'install.noVSCode')") -and (G
 
 # ---------------------------------------------------------------------------
 Write-Host '== install.ps1: レジストリ'
-# 本物のキーは使わず、テスト用のキーに作って消す
+# Does not use the real keys. Creates and deletes keys for the tests
 $regBase = 'HKCU:\Software\andon-test-' + [guid]::NewGuid().ToString('N')
 try {
     $classes = Join-Path $regBase 'AppUserModelId'
@@ -1493,7 +1493,7 @@ try {
     Set-AndonUninstallEntry -Key $testKey -Values $entry
     Assert-Equal (Get-Item -LiteralPath $testKey).GetValue('DisplayVersion') '0.2.1' 'もう一度入れると書き直す（バージョンをそろえる）'
 
-    # Windows と同じく、先頭のバイトが 02 なら有効、03 なら無効
+    # As in Windows, the first byte is 02 for enabled and 03 for disabled
     New-ItemProperty -LiteralPath $approved -Name 'andon.lnk' -PropertyType Binary -Value ([byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) | Out-Null
     New-ItemProperty -LiteralPath $approved -Name 'other.lnk' -PropertyType Binary -Value ([byte[]](2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) | Out-Null
     Assert-True (Test-StartupDisabled -StartupApprovedKey $approved) '先頭が 03 なら、タスク マネージャーで無効にしてある'
@@ -1501,7 +1501,7 @@ try {
     Assert-Equal (Test-StartupDisabled -StartupApprovedKey $approved) $false '先頭が 02 なら有効'
     Set-ItemProperty -LiteralPath $approved -Name 'andon.lnk' -Value ([byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     Assert-Equal (Test-StartupDisabled -StartupApprovedKey (Join-Path $regBase 'NoSuchKey')) $false '記録がなければ有効（無効にしていない）'
-    # 本物の記録（StartupApproved\StartupFolder、Uninstall\tbshiki.andon、設定）を消さないよう、場所は必ず全部渡す
+    # Always pass all the places, so that the real records (StartupApproved\StartupFolder, Uninstall\tbshiki.andon, the settings) are not deleted
     Assert-Equal @(Remove-AndonRegistry -ClassesRoot $classes -NotificationsRoot $notifications -UninstallRoot $uninstallRoot -StartupApprovedKey $approved -SettingsRoot $settingsRoot).Count 7 'アプリ ID の表示名、2 つの ID の通知の設定、「インストールされているアプリ」への登録、設定とその親（空なら）、スタートアップの有効・無効の記録を消す'
     Assert-Equal (Test-Path -LiteralPath $testKey) $false '「インストールされているアプリ」への登録を消した'
     Assert-Equal (Test-Path -LiteralPath $settingsRoot) $false '設定を消し、空になった親（tbshiki）も消した'
@@ -1512,7 +1512,7 @@ try {
     Assert-Equal @(Remove-AndonRegistry -ClassesRoot $classes -NotificationsRoot $notifications -UninstallRoot $uninstallRoot -StartupApprovedKey (Join-Path $regBase 'NoSuchKey') -SettingsRoot (Join-Path $regBase 'NoSuchRoot')).Count 0 '記録の場所がなくても失敗しない'
     New-Item -Path (Join-Path $settingsRoot 'andon') -Force | Out-Null
     New-Item -Path (Join-Path $settingsRoot 'other') -Force | Out-Null
-    $removedCount = -1   # 例外で止まらず、FAIL として数える
+    $removedCount = -1   # Counts as a FAIL instead of stopping with an exception
     try { $removedCount = @(Remove-AndonRegistry -ClassesRoot $classes -NotificationsRoot $notifications -UninstallRoot $uninstallRoot -StartupApprovedKey $approved -SettingsRoot $settingsRoot).Count } catch { }
     Assert-Equal $removedCount 1 '親（tbshiki）にほかのものがあれば、andon の設定だけを消す'
     Assert-Equal (Test-Path -LiteralPath (Join-Path $settingsRoot 'other')) $true '親（tbshiki）のほかのものは消さない'
@@ -1531,7 +1531,7 @@ foreach ($fn in 'Read-AndonSettings', 'Write-AndonSettings') {
     $keyParam = (Get-Command $fn).ScriptBlock.Ast.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Key' }
     Assert-True ($keyParam -and $null -eq $keyParam.DefaultValue) "$fn はキーの既定を持たない（テストが本物の設定に触れない）"
 }
-# 本物のキーは使わず、テスト用のキーで確かめる
+# Checks with a key for the tests, not the real one
 $settingsBase = 'HKCU:\Software\andon-test-' + [guid]::NewGuid().ToString('N')
 $settingsKey = Join-Path $settingsBase 'andon'
 try {
@@ -1561,7 +1561,7 @@ try {
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ TopMost = 2 })
     Assert-Equal (Read-AndonSettings -Key $settingsKey).TopMost $null '「常に手前」が 0 か 1 でなければ使わない'
 
-    # 縦表示（D-74）。0 か 1 の DWORD だけを使い、ほかは既定の縦表示にする（D-269）
+    # The vertical layout (D-74). Uses only a DWORD of 0 or 1. Anything else means the default, vertical (D-269)
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ Vertical = 1 })
     Assert-Equal (Read-AndonSettings -Key $settingsKey).Vertical $true 'Vertical が 1 なら縦表示'
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ Vertical = 0 })
@@ -1573,7 +1573,7 @@ try {
     New-ItemProperty -LiteralPath $settingsKey -Name 'Vertical' -PropertyType String -Value '1' -Force | Out-Null
     Assert-Equal (Read-AndonSettings -Key $settingsKey).Vertical $null 'DWORD でない Vertical は使わない'
 
-    # Orca のセッションも通知するか（D-136、D-140）。0 か 1 の DWORD だけを使い、ほかは既定（通知しない）にする
+    # Whether to notify of Orca sessions too (D-136, D-140). Uses only a DWORD of 0 or 1. Anything else means the default (do not notify)
     Assert-Equal (Read-AndonSettings -Key $settingsKey).OrcaNotify $null 'OrcaNotify を覚えていなければ $null（通知しない）'
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ OrcaNotify = 1 })
     Assert-Equal (Read-AndonSettings -Key $settingsKey).OrcaNotify $true 'OrcaNotify が 1 なら通知する'
@@ -1584,7 +1584,7 @@ try {
     New-ItemProperty -LiteralPath $settingsKey -Name 'OrcaNotify' -PropertyType String -Value '1' -Force | Out-Null
     Assert-Equal (Read-AndonSettings -Key $settingsKey).OrcaNotify $null 'DWORD でない OrcaNotify は使わない'
 
-    # 外部デバイスに表示するか。0 か 1 の DWORD だけを使い、ほかは既定（書き出さない）にする
+    # Whether to show the state on external devices. Uses only a DWORD of 0 or 1. Anything else means the default (do not write it)
     Assert-Equal (Read-AndonSettings -Key $settingsKey).DeviceExport $null 'DeviceExport を覚えていなければ $null（書き出さない）'
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ DeviceExport = 1 })
     Assert-Equal (Read-AndonSettings -Key $settingsKey).DeviceExport $true 'DeviceExport が 1 なら書き出す'
@@ -1595,7 +1595,7 @@ try {
     New-ItemProperty -LiteralPath $settingsKey -Name 'DeviceExport' -PropertyType String -Value '1' -Force | Out-Null
     Assert-Equal (Read-AndonSettings -Key $settingsKey).DeviceExport $null 'DWORD でない DeviceExport は使わない'
 
-    # グループの扱い（D-161 の 2）。0（表示しない）、1（表示するだけ）、2（表示して通知する）
+    # How to treat the groups (item 2 of D-161): 0 (hide), 1 (show without notifying), 2 (show and notify)
     $s = Read-AndonSettings -Key $settingsKey
     Assert-Equal "$($null -eq $s.LocalSessions)|$($null -eq $s.OrcaSessions)" 'True|True' 'グループの扱いを覚えていなければ $null（既定を使う）'
     foreach ($mode in 0, 1, 2) {
@@ -1609,7 +1609,7 @@ try {
     New-ItemProperty -LiteralPath $settingsKey -Name 'OrcaSessions' -PropertyType String -Value '1' -Force | Out-Null
     Assert-Equal (Read-AndonSettings -Key $settingsKey).OrcaSessions $null 'DWORD でない OrcaSessions は使わない'
 
-    # 「dev サーバーは待機として出す」（D-172）。0 か 1 の DWORD だけを使い、ほかは既定（オン）にする
+    # "Treat dev servers as idle" (D-172). Uses only a DWORD of 0 or 1. Anything else means the default (on)
     Assert-Equal (Read-AndonSettings -Key $settingsKey).ServerIdle $null 'ServerIdle を覚えていなければ $null（既定のオン）'
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ ServerIdle = 0 })
     Assert-Equal (Read-AndonSettings -Key $settingsKey).ServerIdle $false 'ServerIdle が 0 ならオフ'
@@ -1620,7 +1620,7 @@ try {
     New-ItemProperty -LiteralPath $settingsKey -Name 'ServerIdle' -PropertyType String -Value '0' -Force | Out-Null
     Assert-Equal (Read-AndonSettings -Key $settingsKey).ServerIdle $null 'DWORD でない ServerIdle は使わない'
 
-    # 「Claude と Codex のリミットを出す」（D-260）。1 の DWORD だけをオンとみなす
+    # "Show usage limits" (D-260). Only a DWORD of 1 means on
     Assert-Equal (Read-AndonSettings -Key $settingsKey).Limits $false 'Limits を覚えていなければオフ'
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ Limits = 1 })
     Assert-Equal (Read-AndonSettings -Key $settingsKey).Limits $true 'Limits が 1 ならオン'
@@ -1629,7 +1629,7 @@ try {
     New-ItemProperty -LiteralPath $settingsKey -Name 'Limits' -PropertyType String -Value '1' -Force | Out-Null
     Assert-Equal (Read-AndonSettings -Key $settingsKey).Limits $false 'DWORD でない Limits は使わない'
 
-    # 選んだ Orca のペアリング先（D-141、D-149）。文字の値で、ID を ; で区切る。形の違うものは使わない
+    # The selected Orca servers (D-141, D-149). A string with IDs separated by ;. IDs of another form are not used
     Assert-Equal @((Read-AndonSettings -Key $settingsKey).OrcaRemote).Count 0 'OrcaRemote を覚えていなければ、どれも選んでいない'
     Write-AndonSettingText -Key $settingsKey -Name 'OrcaRemote' -Value 'env-1;bad id;env-2'
     Assert-Equal (@((Read-AndonSettings -Key $settingsKey).OrcaRemote) -join ',') 'env-1,env-2' 'OrcaRemote は、形の合う ID だけを読む'
@@ -1643,7 +1643,7 @@ finally {
 }
 
 Write-Host '== andon.ps1: ウィンドウの位置（Get-WindowPlacement）'
-# 主画面と、その左に置いた画面（作業領域。タスクバーの分だけ高さが短い）
+# The primary screen, and a screen to its left (working areas, less high because of the taskbar)
 $primaryArea = [pscustomobject]@{ Left = 0; Top = 0; Width = 1920; Height = 1040 }
 $leftArea = [pscustomobject]@{ Left = -1280; Top = 0; Width = 1280; Height = 984 }
 $areas = @($primaryArea, $leftArea)
@@ -1677,7 +1677,7 @@ try {
     New-ItemProperty -LiteralPath $themeBase -Name 'AppsUseLightTheme' -PropertyType String -Value '0' | Out-Null
     Assert-Equal (Get-SystemAppsTheme -Key $themeBase) 'Light' 'DWORD でなければ Light（読めないものとして扱う）'
 
-    # テーマを覚える（設定のキーと同じ場所）
+    # Remembering the theme (in the same place as the key of the settings)
     $themeKey = Join-Path $themeBase 'andon'
     Assert-Equal (Read-AndonSettings -Key $themeKey).Theme $null 'テーマを覚えていなければ $null（Windows に合わせる）'
     foreach ($i in 0..2) {
@@ -1686,7 +1686,7 @@ try {
     }
     Write-AndonSettings -Key $themeKey -Values ([ordered]@{ Theme = 3 })
     Assert-Equal (Read-AndonSettings -Key $themeKey).Theme $null 'Theme がありえない値なら $null（Windows に合わせる）'
-    # PowerShell の配列は、-1 で最後の要素（Dark）を返してしまう
+    # With -1, a PowerShell array would return its last element (Dark)
     Write-AndonSettings -Key $themeKey -Values ([ordered]@{ Theme = -1 })
     Assert-Equal (Read-AndonSettings -Key $themeKey).Theme $null 'Theme がマイナスなら $null（配列の後ろから読まない）'
 }
@@ -1705,14 +1705,14 @@ $dark = Get-ThemePalette -Theme 'Dark'
 Assert-Equal ((Get-ThemePalette -Theme 'Other').Name) 'Light' '知らない名前ならライト'
 Assert-Equal (@($light.PSObject.Properties.Name) -join ',') (@($dark.PSObject.Properties.Name) -join ',') 'ライトとダークは、同じ名前の色を持つ'
 function Format-Rgb { param($Rgb) if ($null -eq $Rgb) { return 'default' } return ($Rgb -join ',') }
-# ライトは、これまでの見た目と同じ（行の色、待機の灰色の字、状態の表示の DimGray。ほかは Windows の既定）
+# Light has the same look as before (the colors of the rows, the gray text of idle, DimGray for the status text. The rest are the defaults of Windows)
 Assert-Equal ('{0}|{1}|{2}' -f (Format-Rgb $light.Rows[0].Back), (Format-Rgb $light.Rows[0].Fore), $light.Rows[0].Bold) '255,210,210|default|True' 'ライトの待ちの行は、これまでと同じ（薄い赤、太字）'
 Assert-Equal ('{0}|{1}|{2}' -f (Format-Rgb $light.Rows[1].Back), (Format-Rgb $light.Rows[1].Fore), $light.Rows[1].Bold) '255,240,180|default|True' 'ライトの完了の行は、これまでと同じ（薄い黄、太字）'
 Assert-Equal ('{0}|{1}|{2}' -f (Format-Rgb $light.Rows[2].Back), (Format-Rgb $light.Rows[2].Fore), $light.Rows[2].Bold) '228,248,230|default|False' 'ライトの実行中の行は、これまでと同じ（薄い緑、太字にしない。D-54）'
 Assert-Equal ('{0}|{1}|{2}' -f (Format-Rgb $light.Rows[3].Back), (Format-Rgb $light.Rows[3].Fore), $light.Rows[3].Bold) 'default|128,128,128|False' 'ライトの待機の行は、これまでと同じ（灰色の字）'
 Assert-Equal (Format-Rgb $light.SubText) '105,105,105' 'ライトの状態の表示は、これまでと同じ DimGray'
 Assert-Equal (@('Back', 'Text', 'List', 'ListText', 'Header', 'Button', 'Menu') | Where-Object { $null -ne $light.$_ }).Count 0 'ライトのウィンドウとメニューは、Windows の既定のまま'
-# ダークは、行の背景で状態を示す（D-72）。待ちと完了は太字、実行中は太字にしない（ライトと同じ）
+# Dark shows the state with the background of the row (D-72). Waiting and finished are bold, and running is not (as in light)
 Assert-Equal (@(0..3 | ForEach-Object { $dark.Rows[$_].Bold }) -join ',') (@(0..3 | ForEach-Object { $light.Rows[$_].Bold }) -join ',') 'ダークでも、太字にする行はライトと同じ'
 Assert-Equal (@(0..2 | ForEach-Object { Format-Rgb $dark.Rows[$_].Back } | Sort-Object -Unique).Count) 3 'ダークの待ち・完了・実行中の行は、それぞれ違う背景'
 foreach ($rank in 0..3) {
@@ -1731,7 +1731,7 @@ foreach ($p in @($light, $dark)) {
 }
 Assert-Equal ('{0:0.00}' -f (Get-ContrastRatio -Fore @(0, 0, 0) -Back @(255, 255, 255))) '21.00' 'コントラスト比の計算: 黒と白は 21'
 
-# 縦表示の色（D-77、D-78）。行の区切りの線と、マウスを乗せたときの背景
+# The colors of the vertical layout (D-77, D-78): the line between rows, and the background under the mouse
 foreach ($p in @($light, $dark)) {
     Assert-Equal @(0..3 | Where-Object { $null -eq $p.Rows[$_].Hover }).Count 0 "$($p.Name) は、どの行にも、マウスを乗せたときの背景を持つ"
 }
@@ -1739,7 +1739,7 @@ Assert-True ((Format-Rgb $light.RowLine) -ne '255,255,255') 'ライトの行の�
 Assert-True ((Format-Rgb $dark.RowLine) -ne (Format-Rgb $dark.List)) 'ダークの行の区切りの線は、一覧の地と違う色'
 foreach ($rank in 0..3) {
     $back = $light.Rows[$rank].Back
-    if (-not $back) { $back = @(255, 255, 255) }   # ライトの待機は、Windows の既定の地（白）
+    if (-not $back) { $back = @(255, 255, 255) }   # The background of idle in light is the default of Windows (white)
     $diff = @(0..2 | ForEach-Object { $back[$_] - $light.Rows[$rank].Hover[$_] })
     Assert-True (@($diff | Where-Object { $_ -lt 0 -or $_ -gt 32 }).Count -eq 0 -and @($diff | Where-Object { $_ -gt 0 }).Count -gt 0) "ライトの行（$rank）は、マウスを乗せると少し暗くなる（状態の色は残る）"
     $diff = @(0..2 | ForEach-Object { $dark.Rows[$rank].Hover[$_] - $dark.Rows[$rank].Back[$_] })
@@ -1748,15 +1748,15 @@ foreach ($rank in 0..3) {
     Assert-True ($ratio -ge 4.5) ("ダークの行（{0}）は、マウスを乗せても字が読める（コントラスト比 {1:0.0} が 4.5 以上）" -f $rank, $ratio)
 }
 foreach ($rank in 0..2) {
-    # ライトの字は、Windows の既定（黒）
+    # The text in light is the default of Windows (black)
     $ratio = Get-ContrastRatio -Fore @(0, 0, 0) -Back $light.Rows[$rank].Hover
     Assert-True ($ratio -ge 4.5) ("ライトの行（{0}）は、マウスを乗せても字が読める（コントラスト比 {1:0.0} が 4.5 以上）" -f $rank, $ratio)
 }
-# ライトの待機は灰色の字で、もともとコントラスト比が 4.5 未満（これまでと同じ見た目）。マウスを乗せても 3 以上は保つ
+# Idle in light has gray text whose contrast ratio has always been below 4.5. Keep at least 3 under the mouse
 $ratio = Get-ContrastRatio -Fore $light.Rows[3].Fore -Back $light.Rows[3].Hover
 Assert-True ($ratio -ge 3) ("ライトの待機の行は、マウスを乗せても 3 以上で読める（コントラスト比 {0:0.0}）" -f $ratio)
 
-# シェル実行中の行（D-170）: 実行中より白っぽい緑。字、太字、マウスを乗せたときの決まりは、実行中と同じ
+# The row of "Shell running" (D-170): a paler green than running. The text, bold, and the rule for the color under the mouse are the same as for running
 foreach ($p in @($light, $dark)) {
     $run = $p.Rows[2]; $sh = $p.Rows['shell']
     Assert-True ($null -ne $sh -and $sh.Back -and $sh.Hover) "$($p.Name) は、シェル実行中の行の色を持つ"
@@ -1785,7 +1785,7 @@ foreach ($p in @($light, $dark)) {
     Assert-True ([object]::ReferenceEquals((Get-RowStyle -Palette $p -Entry ([pscustomobject]@{ Status = 'waiting'; Unread = $true })), $p.Rows[0])) "$($p.Name): 待ちは、待ちの色"
     Assert-True ([object]::ReferenceEquals((Get-RowStyle -Palette $p -Entry ([pscustomobject]@{ Status = 'idle'; Unread = $false })), $p.Rows[3])) "$($p.Name): 待機は、待機の色"
 }
-# 画面の部分で行の色を決める所が、Get-RowStyle を通しているか（Rows を並び順だけで引かない）
+# Whether the GUI part gets the color of a row through Get-RowStyle (and does not look up Rows only by the sort order)
 $rankLookups = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.IndexExpressionAst] -and $n.Target.Extent.Text -match '\.Rows$' -and $n.Index.Extent.Text -match 'Get-Rank' }, $true))
 $styleCalls = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-RowStyle' }, $true))
 Assert-Equal ('{0}|{1}' -f $rankLookups.Count, $styleCalls.Count) '1|2' '行の色は Get-RowStyle の中でだけ並び順から引き、一覧と縦表示のマウスの 2 か所が Get-RowStyle を使う'
@@ -1891,13 +1891,13 @@ $muteMarks = @{ '11' = (New-FlashMark 'p'); '12' = (New-FlashMark 'p'); '13' = (
 $kept = Get-PendingFlashKeys -FlashKeys $muteMarks -State $muteState -ForegroundTitle $null
 Assert-Equal ((@($kept.Keys) | Sort-Object) -join ',') '13' '無視した行と確認した待ちは、点滅のきっかけから外す'
 
-# 自分でウィンドウを前面に出したときに、見たとみなすもの（D-253）
-$wA = New-MuteEntry -Key '21'                                # VS Code の p1 の待ち
-$wB = New-MuteEntry -Key '22' -Status 'idle' -WaitingFor ''  # 同じ VS Code の p1 の完了
-$wC = New-MuteEntry -Key '23' -Status 'idle' -WaitingFor ''  # 別の VS Code の p2 の完了
-$wD = New-MuteEntry -Key '24'                                # VS Code の外のターミナルの待ち
-$wE = New-MuteEntry -Key '25'; Set-EntrySeen -Entry $wE      # もう確認した待ち
-$wF = New-MuteEntry -Key '26'; Set-EntryIgnored -Entry $wF -On $true   # 無視した待ち
+# What counts as seen when the user brings a window to the front (D-253)
+$wA = New-MuteEntry -Key '21'                                # Waiting in p1 of VS Code
+$wB = New-MuteEntry -Key '22' -Status 'idle' -WaitingFor ''  # Finished in the same p1 of VS Code
+$wC = New-MuteEntry -Key '23' -Status 'idle' -WaitingFor ''  # Finished in p2, another window of VS Code
+$wD = New-MuteEntry -Key '24'                                # Waiting in a terminal outside VS Code
+$wE = New-MuteEntry -Key '25'; Set-EntrySeen -Entry $wE      # A wait that was already seen
+$wF = New-MuteEntry -Key '26'; Set-EntryIgnored -Entry $wF -On $true   # A wait that is ignored
 $seenState = @{ '21' = $wA; '22' = $wB; '23' = $wC; '24' = $wD; '25' = $wE; '26' = $wF; '27' = $busyRow }
 $seenMarks = @{ '21' = (New-FlashMark 'p1'); '22' = (New-FlashMark 'p1'); '23' = (New-FlashMark 'p2'); '24' = (New-FlashMark $null 4004)
     '25' = (New-FlashMark 'p1'); '26' = (New-FlashMark 'p1'); '27' = (New-FlashMark 'p1'); '99' = (New-FlashMark 'p1') }
@@ -1918,7 +1918,7 @@ $wB.AlertAt = $null
 Assert-Equal (Get-TestSeen $p1Title 7007 $wB.Since.AddSeconds(5)) '21,22' '知らせた時刻がなければ、状態が変わった時刻と比べる'
 Assert-Equal (Test-FlashMarkForeground -Mark $null -ForegroundTitle $p1Title -ForegroundWindow 7007) $false '見分け方がなければ、前面とみなさない'
 
-# 画面の部分: 開いたとき・既読にしたときは Set-EntrySeen を通し、見張りは timer から呼ぶ
+# The GUI part: opening a session and marking it as read go through Set-EntrySeen, and the watching is called from the timer
 $unreadWrites = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -match '^\$(Entry|e)\.Unread$' -and $n.Right.Extent.Text -eq '$false' }, $true) |
     ForEach-Object { $f = $_.Parent; while ($f -and $f -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $f = $f.Parent }; if ($f) { $f.Name } else { '' } } | Sort-Object -Unique)
 Assert-Equal (@($unreadWrites | Where-Object { $_ -in @('', 'Open-Session', 'Open-OrcaRemoteSession', 'Set-AllRead', 'Update-SeenByForeground') }) -join ',') '' '画面の操作で既読にするのは Set-EntrySeen を通す（開く、既読にする、すべて既読。待ちを確認済みにし忘れない）'
@@ -1956,7 +1956,7 @@ $narrow = Get-VerticalItemLayout -Left 0 -Top 0 -Width 30 -LineHeight 15 -Paddin
 Assert-Equal "$($narrow.Status.Width),$($narrow.Name.Width),$($narrow.Folder.Width)" '0,22,22' '経過より狭くても、状態の幅はマイナスにしない'
 $tiny = Get-VerticalItemLayout -Left 0 -Top 0 -Width 5 -LineHeight 15 -Padding 4 -ElapsedWidth 0 -Gap 8
 Assert-Equal "$($tiny.Status.Width),$($tiny.Elapsed.Width),$($tiny.Name.Width),$($tiny.Folder.Width)" '0,0,0,0' '余白より狭ければ、どれも 0'
-# 中の段の右端の、Claude Code か Codex かの印（D-175、D-179 の 1）
+# The Claude Code or Codex label at the right end of the middle line (D-175, item 1 of D-179)
 $agentLayout = Get-VerticalItemLayout -Left 0 -Top 53 -Width 251 -LineHeight 15 -Padding 4 -ElapsedWidth 40 -Gap 8 -AgentWidth 43
 Assert-Equal (Format-Box $agentLayout.Name) '4,72,192,15' '印があれば、中の段のセッション名は、印の幅と間の分だけ狭める（重ならない）'
 Assert-Equal (Format-Box $agentLayout.Agent) '4,72,243,15' '印は、中の段の幅いっぱいの場所に、右寄せで描く'
@@ -1985,7 +1985,7 @@ $claudeEntry = [pscustomobject]@{ Key = '1'; Kind = 'interactive'; Agent = ''; S
 $notice = Get-AlertNotice -Entries @($claudeEntry, $labelEntry) -Now $t0
 Assert-Equal "$($notice.Title)|$($notice.Text)|$($notice.Key)" '許可要求 · proj（ほか 1 件）|完了 · docs（Claude Code）|codex:n' 'Claude Code と Codex が同じ回に知らせたら、待ちを題にして、残りに種類を付ける'
 
-# 縦の一覧は GUI の部分（ドットソースの境界より後ろ）で作るので、つなぎ方を本文で確かめる
+# The vertical list is made in the GUI part (after the dot-source boundary), so check in the text of the script how it is connected
 Assert-True ($andonText -match '\$lvV\.Activation = ''OneClick''') '縦の一覧も、1 回のクリックで開く（Activation = OneClick）'
 Assert-True ($andonText -match '\$lvV\.Add_ItemActivate\(') '縦の一覧も、行のクリックでセッションを開く（ItemActivate）'
 Assert-True ($andonText -match '\$lvV\.ContextMenuStrip = \$menu') '縦の一覧も、右クリックのメニューを出す'
@@ -2001,8 +2001,8 @@ Assert-True ($verticalItemText -match '-AgentWidth \$agentWidth') '印の幅を 
 Assert-True ($verticalItemText -match 'DrawText\(\$g, \$agent, \$lvV\.Font, \(& \$toRect \$layout\.Agent\), \$fore,\s+\(\$flags -bor \[System\.Windows\.Forms\.TextFormatFlags\]::Right\)\)') '印は、中の段の右端に、行のほかの字と同じ色で右寄せで描く'
 Assert-True ($andonText -match '\$lvV\.BeginInvoke\(\[Action\] \{ Update-VerticalColumn \}\)') '縦の一覧の列は、一覧が大きさを変え終えてから合わせる（途中で変えると、横のスクロールバーが残る）'
 Assert-True ($andonText -match '\$lvV\.GetType\(\)\.GetProperty\(''DoubleBuffered''') '縦の一覧は二重バッファで描く（マウスを乗せた行を描き直すときに、ちらつかない）'
-Assert-True ($andonText -match '(?s)\$form\.Add_Layout\(\{.{0,600}?\$lvV\.Columns\[0\]\.Width = \$target') 'ウィンドウの幅を縮めるときは、一覧が縮む前に列を縮める（横のスクロールバーが一瞬出ない）'
-# ListView は DoubleBuffered を受け持ち、LVS_EX_DOUBLEBUFFER として一覧に渡す（リフレクションで立てる先がある）
+Assert-True ($andonText -match '(?s)\$form\.Add_Layout\(\{.{0,900}?\$lvV\.Columns\[0\]\.Width = \$target') 'ウィンドウの幅を縮めるときは、一覧が縮む前に列を縮める（横のスクロールバーが一瞬出ない）'
+# ListView handles DoubleBuffered and passes it to the list as LVS_EX_DOUBLEBUFFER (there is something to set with reflection)
 Add-Type -AssemblyName System.Windows.Forms
 $dbProp = [System.Windows.Forms.ListView].GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance, NonPublic')
 Assert-True ($dbProp -and $dbProp.DeclaringType -eq [System.Windows.Forms.ListView]) 'ListView は DoubleBuffered を自分で受け持つ（二重バッファを一覧に渡す）'
@@ -2016,7 +2016,7 @@ $themeAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miTheme)')
 $verticalAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miHorizontal)')
 $exitAdd = $andonText.IndexOf('$trayMenu.Items.Add($miExit)')
 Assert-True ($themeAdd -ge 0 -and $verticalAdd -gt $themeAdd -and $exitAdd -gt $verticalAdd) '「表示」ではテーマの下に横並びを置く'
-# 初めは縦表示。前に選んだものがあれば、それに従う（D-269）
+# Vertical at first. If there is an earlier choice, follow it (D-269)
 $layoutCases = @($null, [pscustomobject]@{ Vertical = $null }, [pscustomobject]@{ Vertical = $true }, [pscustomobject]@{ Vertical = $false })
 Assert-Equal (@($layoutCases | ForEach-Object { Test-VerticalLayout $_ }) -join ',') 'True,True,True,False' '覚えていなければ縦表示、横並びを選んでいたら横並び'
 $layoutSizes = @($true, $false | ForEach-Object { $size = Get-DefaultClientSize -Vertical $_; "$($size.Width)x$($size.Height)" }) -join ','
@@ -2099,13 +2099,13 @@ foreach ($p in @($light, $dark)) {
     Assert-True ($ratio -ge 2) ("{0} の窓の枠は、地と見分けられる（コントラスト比 {1:0.0} が 2 以上）" -f $p.Name, $ratio)
 }
 
-# 窓の型。Windows PowerShell 5.1 と PowerShell 7 の両方で組み立てられること（組み立てられないと、andon は何も出さずに続けるので、気付けない）
+# The type of the window. It must compile in both Windows PowerShell 5.1 and PowerShell 7 (otherwise andon goes on without showing it, and nobody notices)
 Assert-Equal @(Get-FormsTypeReferences | Where-Object { -not (Test-Path -LiteralPath $_) }).Count 0 '型を組み立てるときに参照するアセンブリは、どれもある'
 Assert-True (@(Get-FormsTypeReferences) -contains [System.Windows.Forms.Form].Assembly.Location) '参照に、Windows Forms のアセンブリが入る'
 $tipTypeError = ''
 try {
     Initialize-HoverTipType
-    Initialize-HoverTipType   # 2 回目は何もしない（定義し直さない）
+    Initialize-HoverTipType   # The second time does nothing (does not define it again)
 }
 catch { $tipTypeError = $_.Exception.Message }
 Assert-Equal $tipTypeError '' '窓の型を、エラーなく組み立てられる'
@@ -2128,15 +2128,15 @@ if ($tipType) {
     }
     finally { $tipWindow.Dispose() }
 
-    # 重なりの順。andon は「常に手前」なので、andon をクリックしたあとは、andon のほうが上になる。フォーカスを取らない出し方は
-    # 重なりの順を変えないので、出し直した窓は andon の下に隠れる。上げれば、andon の上に出ること。
-    # 画面の外に、フォーカスを取らない窓を 2 つ重ねて出して確かめる（下の窓が andon の代わり）。マウスもフォーカスも動かさない
+    # The stacking order. andon can be "always on top", so after a click on andon, andon is higher. Showing a window without taking the focus
+    # does not change the stacking order, so the window would be hidden behind andon when it is shown again. After raising it, it must be above andon.
+    # Checks this with two overlapping windows off the screen that do not take the focus (the lower one stands for andon). Moves neither the mouse nor the focus
     Add-Type -Namespace AndonTest -Name TipOrder -MemberDefinition @'
 [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
 '@
     function Test-TipAbove {
-        # $Lower から上へ（GW_HWNDPREV = 3）たどって、$Upper があるか
+        # Follows the windows upward from $Lower (GW_HWNDPREV = 3) and looks for $Upper
         param([IntPtr]$Upper, [IntPtr]$Lower)
         $h = $Lower
         for ($i = 0; $i -lt 10000; $i++) {
@@ -2162,7 +2162,7 @@ if ($tipType) {
         $tipOver.Visible = $true
         Assert-True (Test-TipAbove $tipOver.Handle $tipUnder.Handle) '初めて出した窓は、先に出ていた「常に手前」のウィンドウの上に出る'
         $tipOver.Visible = $false
-        # 下の窓を、「常に手前」の一番上へ上げる（andon をクリックしたときに起きること。HWND_TOPMOST、SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE）
+        # Raises the lower window to the top of the "always on top" windows (what happens after a click on andon. HWND_TOPMOST, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
         [void][AndonTest.TipOrder]::SetWindowPos($tipUnder.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x0013)
         $tipOver.Visible = $true
         Assert-Equal (Test-TipAbove $tipOver.Handle $tipUnder.Handle) $false '出し直しただけでは、上になったウィンドウの下に隠れる（この確かめが、空振りしていないこと）'
@@ -2173,14 +2173,14 @@ if ($tipType) {
     finally { $tipOver.Dispose(); $tipUnder.Dispose() }
 }
 
-# 窓を出す・消すのは GUI の部分（ドットソースの境界より後ろ）なので、つなぎ方を本文で確かめる
+# The window is shown and hidden in the GUI part (after the dot-source boundary), so check in the text of the script how it is connected
 $tipMove = [regex]::Match($andonText, '(?s)\$lvV\.Add_MouseMove\(\{.*?\r?\n    \}\)').Value
 Assert-True ($tipMove -match 'Update-HoverRow -List \$lvV -Point \$mouse\.Location') '縦の一覧の上でマウスが動いたら、乗せている行を見直す'
 $tipLeave = [regex]::Match($andonText, '(?s)\$lvV\.Add_MouseLeave\(\{.*?\r?\n    \}\)').Value
 Assert-True ($tipLeave -match 'Clear-HoverRow') '縦の一覧からマウスが外れたら、窓を消す'
 Assert-True ($andonText -match '\$lvV\.Add_MouseDown\(\{ try \{ Hide-HoverTip \} catch \{ \} \}\)') 'クリック（右クリックも）したら、窓を消す'
 Assert-True ($andonText -match '\$lvV\.Add_MouseWheel\(\{ try \{ Clear-HoverRow \} catch \{ \} \}\)') 'ホイールで行が動いたら、乗せている行を忘れる'
-# 横の一覧にも、同じ窓をつなぐ
+# The same window is connected to the list of the table layout
 $tipMoveWide = [regex]::Match($andonText, '(?s)\$lv\.Add_MouseMove\(\{.*?\r?\n    \}\)').Value
 Assert-True ($tipMoveWide -match 'Update-HoverRow -List \$lv -Point \$mouse\.Location') '横の一覧の上でマウスが動いたら、乗せている行を見直す'
 Assert-True ($andonText -match '\$lv\.Add_MouseLeave\(\{ try \{ Clear-HoverRow \} catch \{ \} \}\)') '横の一覧からマウスが外れたら、窓を消す'
@@ -2188,7 +2188,7 @@ Assert-True ($andonText -match '\$lv\.Add_MouseDown\(\{ try \{ Hide-HoverTip \} 
 Assert-True ($andonText -match '\$lv\.Add_MouseWheel\(\{ try \{ Clear-HoverRow \} catch \{ \} \}\)') '横の一覧でも、ホイールで行が動いたら、乗せている行を忘れる'
 Assert-True ((Get-AndonFunctionText 'Get-HoverKey') -match '\$list = Get-ActiveList\r?\n\s+\$at = \$list\.PointToClient') 'カーソルの下の行は、表示している方の一覧（縦か横）で見る'
 Assert-True ($andonText -match '(?m)^\$lv\.FullRowSelect = \$true\r?$') '横の一覧は、行のどの列の上でも、その行が取れる設定にしている（FullRowSelect）'
-# 横の一覧と同じ作りの一覧で、フォルダの列（4 列目）の上でも、その行が取れること。窓は出さない
+# In a list made like that of the table layout, the row must be found over the folder column (the 4th one) too. No window is shown
 $tipWideForm = New-Object System.Windows.Forms.Form
 $tipWideList = New-Object System.Windows.Forms.ListView
 try {
@@ -2217,7 +2217,7 @@ finally { $tipWideList.Dispose(); $tipWideForm.Dispose() }
 Assert-True ((Get-AndonFunctionText 'Update-ListView') -match 'try \{ Sync-HoverTip \} catch \{ \}') '一覧を作り直したら、出している窓を合わせる（合わせられなくても、一覧は出す）'
 Assert-True ((Get-AndonFunctionText 'Update-ListLayout') -match 'Clear-HoverRow') '縦と横を切り替えたら、窓を消す'
 Assert-True ($andonText -match '(?s)\$form\.Add_VisibleChanged\(\{.{0,200}?Clear-HoverRow') 'andon を隠したら、窓を消す（隠すときは、MouseLeave が来ないことがある）'
-Assert-True ($andonText -match '(?s)\$form\.Add_FormClosed\(\{.{0,400}?\$hoverShowTimer\.Stop\(\).{0,200}?\$script:HoverTip\.Dispose\(\)') '終了するとき、待っている timer を止めて、窓を片付ける'
+Assert-True ($andonText -match '(?s)\$form\.Add_FormClosed\(\{.{0,600}?\$hoverShowTimer\.Stop\(\).{0,200}?\$script:HoverTip\.Dispose\(\)') '終了するとき、待っている timer を止めて、窓を片付ける'
 $tipShow = Get-AndonFunctionText 'Show-HoverTip'
 Assert-True ($tipShow -match 'Get-HoverTipText -Entry \$entry ' -and $tipShow -match 'Get-HoverTipLocation ') '窓の文と場所は、Get-HoverTipText と Get-HoverTipLocation で決める'
 Assert-True ($tipShow -match '\$script:State\[\[string\]\$script:HoverKey\]') '窓に出す行は、行の番号ではなく、セッションのキーで引く'
@@ -2230,7 +2230,7 @@ Assert-Equal $tipSetToolTip.Count 0 'Windows Forms の ToolTip を一覧に付�
 Assert-True ((Get-AndonFunctionText 'Get-DarkMenuRenderer') -match 'Add-Type -ReferencedAssemblies \(Get-FormsTypeReferences\) ') 'ダークのメニューを描く型も、同じ参照で組み立てる'
 
 Write-Host '== andon.ps1: メニューを描くものの入れ替え（Set-MenuRenderer）'
-# ダークのメニューを描くものは 1 回だけ作って使い回すので、テストでも同じものを入れ直す
+# What draws dark menus is made once and reused, so the test sets the same one again too
 $menuRenderer = New-Object System.Windows.Forms.ToolStripProfessionalRenderer
 $menuManager = [System.Windows.Forms.ToolStripRenderMode]::ManagerRenderMode
 $menuCustom = [System.Windows.Forms.ToolStripRenderMode]::Custom
@@ -2341,7 +2341,7 @@ try {
     New-Item -ItemType Directory -Path $src -Force | Out-Null
     foreach ($n in @('andon.ps1', 'install.ps1', 'LICENSE', 'notes.txt')) { Set-Content -LiteralPath (Join-Path $src $n) -Value "v1 $n" -Encoding UTF8 }
     Copy-Item -LiteralPath (Join-Path $root 'andon.ico') -Destination (Join-Path $src 'andon.ico')
-    # ブラウザで落としてエクスプローラーで展開したときと同じく、ダウンロードした印を付ける
+    # Adds the mark of downloaded files, as after downloading with a browser and extracting with File Explorer
     Set-Content -LiteralPath (Join-Path $src 'andon.ps1') -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
     Assert-Equal @(Copy-AndonFiles -SourceDir $src -InstallDir $dst).Count 4 'アイコンを含む配るファイルを 4 つ置く'
     Add-Type -AssemblyName System.Drawing
@@ -2399,7 +2399,7 @@ try {
         Assert-Equal $defaults.Count 0 "$fn は場所の既定を持たない（テストが本物のスタートアップとレジストリに触れない）"
     }
 
-    # 本物のスタートアップとキーは使わず、テスト用の場所で確かめる
+    # Checks in places for the tests, not in the real Startup folder and key
     $menuLnk = Join-Path $installTmp 'menu\andon.lnk'
     $startLnk = Join-Path $installTmp 'startup\andon.lnk'
     $logonKey = 'HKCU:\Software\andon-test-' + [guid]::NewGuid().ToString('N')
@@ -2434,12 +2434,12 @@ try {
         Set-LogonStartup -Enabled $false -StartMenu $menuLnk -Startup $startLnk -ApprovedKey $logonKey
         Assert-Equal (Test-Path -LiteralPath $startLnk) $false 'ないときに外しても失敗しない'
 
-        # Windows は、ショートカットを消しても記録を残す。前に無効にした記録が残っていても、入れたら有効にする
+        # Windows keeps the record after the shortcut is deleted. Even if an old record says disabled, turning it on must enable it
         New-ItemProperty -LiteralPath $logonKey -Name 'andon.lnk' -PropertyType Binary -Value $disabled -Force | Out-Null
         Set-LogonStartup -Enabled $true -StartMenu $menuLnk -Startup $startLnk -ApprovedKey $logonKey
         Assert-True (Get-LogonStartup -Startup $startLnk -ApprovedKey $logonKey) 'ショートカットを作るとき、残っていた無効の記録を消す'
 
-        # 同じ名前でも、andon を起動しないショートカットは andon のものとして扱わない
+        # A shortcut with the same name that does not start andon does not count as andon's
         Remove-Item -LiteralPath $startLnk -Force
         Copy-Item -LiteralPath $other -Destination $startLnk
         New-ItemProperty -LiteralPath $logonKey -Name 'andon.lnk' -PropertyType Binary -Value $disabled -Force | Out-Null
@@ -2452,7 +2452,7 @@ try {
         Assert-Throws { Set-LogonStartup -Enabled $true -StartMenu (Join-Path $installTmp 'menu\none.lnk') -Startup $startLnk -ApprovedKey $logonKey } 'スタートメニューのショートカットがなければ、入れられない（例外にする）'
         Assert-Equal (Test-Path -LiteralPath $startLnk) $false '入れられなかったときは、何も作らない'
 
-        # ファイルを変えられなければ例外にする（画面で知らせるため）。andon の画面の部分と同じく、エラーで止めない設定（Continue）で呼ぶ
+        # Throws if the file cannot be changed (so that andon can show a message). Called with the setting that does not stop on errors (Continue), as in the GUI part of andon
         $logonEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
@@ -2476,7 +2476,7 @@ try {
 
     Write-Host '== install.ps1: 配る zip'
     foreach ($name in Get-AndonPayload) {
-        # 古い andon は、アップデートの zip を展開する前に、項目の名前をこの形に限って確かめる（andon.ps1 の Expand-UpdatePackage）
+        # Before extracting the zip of an update, an older andon accepts only names of this form (Expand-UpdatePackage in andon.ps1)
         Assert-True ($name -match '^[A-Za-z0-9][A-Za-z0-9._-]*\z') "配るファイルの名前は英数字と . _ - だけ: $name"
     }
     Assert-True ($andonText.Contains('''^[A-Za-z0-9][A-Za-z0-9._-]*\z''')) 'andon.ps1 が zip の項目の名前を確かめる形は、上と同じ'
@@ -2492,13 +2492,13 @@ try {
     Assert-True ($readmeTxt.IndexOf('Install and update') -ge 0 -and $readmeTxt.IndexOf('Install and update') -lt $readmeTxt.IndexOf('インストール・アップデート')) 'README.txt は、英語、日本語の順'
     Assert-Equal ([regex]::IsMatch($readmeTxt, '入れ|入る|入り')) $false 'README.txt は「入れる」ではなく「インストール」「アップデート」と書く'
     $removeCalls = @([regex]::Matches((Get-Content -LiteralPath $PSCommandPath -Raw -Encoding UTF8), '(?m)^(?!\s*#).*\bRemove-AndonRegistry\s+-.*$') | ForEach-Object { $_.Value })
-    # 場所の引数は、関数の定義から取る（引数を足したときに、ここを直し忘れても漏れない）
+    # Get the arguments for places from the definition of the function (so that nothing is missed if an argument is added and this is forgotten)
     $removeParams = @((Get-Command Remove-AndonRegistry).ScriptBlock.Ast.Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
     Assert-True ($removeParams.Count -ge 5) 'Remove-AndonRegistry の場所の引数を読めた'
     foreach ($param in $removeParams) {
         Assert-True ($removeCalls.Count -gt 0 -and @($removeCalls | Where-Object { $_ -notmatch ('-' + $param + '\s') }).Count -eq 0) "テストは Remove-AndonRegistry に必ず -$param を渡す（本物の登録や設定を消さない）"
     }
-    # リポジトリのファイルから、Release の workflow と同じく zip を作る
+    # Makes a zip from the files of the repository, as the release workflow does
     $zip = New-AndonPackage -SourceDir $root -OutDir (Join-Path $installTmp 'out') -Version $script:AndonVersion
     Assert-Equal (Split-Path -Leaf $zip) "andon-$($script:AndonVersion).zip" 'zip の名前は andon-<版>.zip'
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -2554,7 +2554,7 @@ try {
         finally { $h.Dispose() }
     }
     function New-TestZip {
-        <# 名前と中身を並べた zip をメモリに作る。名前はそのまま項目の名前になる（フォルダやパスを含む項目も作れる） #>
+        <# Makes a zip in memory from names and contents. The names are used as they are (so items with folders or paths are possible too) #>
         param([System.Collections.IDictionary]$Files)
         Add-Type -AssemblyName System.IO.Compression
         $ms = New-Object IO.MemoryStream
@@ -2568,7 +2568,7 @@ try {
         finally { $archive.Dispose() }
         return , $ms.ToArray()
     }
-    # Release の workflow と同じく作った zip（上の「配る zip」）
+    # The zip made as in the release workflow (see the zip to distribute above)
     $released = [IO.File]::ReadAllBytes($zip)
     $installer = Expand-UpdatePackage -Bytes $released -Sha256 (Get-TestSha256 $released).ToUpperInvariant() -WorkDir (Join-Path $work 'released')
     Assert-PathEqual $installer (Join-Path $work 'released\install.ps1') '展開した install.ps1 のパスを返す'
@@ -2587,7 +2587,7 @@ try {
     $notZip = [Text.Encoding]::UTF8.GetBytes('not a zip')
     Assert-Throws { Expand-UpdatePackage -Bytes $notZip -Sha256 (Get-TestSha256 $notZip) -WorkDir (Join-Path $work 'x4') } 'zip でなければ例外にする'
     Assert-Throws { Expand-UpdatePackage -Bytes ([byte[]]@()) -Sha256 ('0' * 64) -WorkDir (Join-Path $work 'x5') } '空なら例外にする'
-    # ハッシュの式は大文字小文字を区別しないので、同じ名前を 2 つ並べる zip は別に作る
+    # A hashtable literal does not distinguish case, so a zip with the same name twice is made separately
     $sameName = New-Object System.Collections.Specialized.OrderedDictionary ([StringComparer]::Ordinal)
     $sameName['andon.ps1'] = 'a'; $sameName['install.ps1'] = 'i'; $sameName['ANDON.PS1'] = 'b'
     $cases = [ordered]@{
@@ -2608,7 +2608,7 @@ try {
     Assert-Equal (Test-Path -LiteralPath (Join-Path $work 'evil.ps1')) $false '上のフォルダには何も書かない'
 
     Write-Host '== 更新の確認: 起動するコマンドを実際に動かす'
-    # 空白と、単一引用符として扱われる ' と U+2019 を含むフォルダに、終了コードを選べる偽の install.ps1 を置く
+    # Puts a fake install.ps1 with a selectable exit code into a folder with spaces, and with ' and U+2019, which both count as single quotes
     $fakeDir = Join-Path $installTmp ("o'neil " + [char]0x2019 + 'dir')
     New-Item -ItemType Directory -Path $fakeDir -Force | Out-Null
     $fakeInstaller = Join-Path $fakeDir 'install.ps1'
@@ -2622,9 +2622,9 @@ try {
             $psi = New-Object Diagnostics.ProcessStartInfo $c.FilePath, $c.Arguments
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
-            # 失敗のときは Enter キーを待つので、入力を閉じて先へ進ませる
+            # After a failure, it waits for the Enter key, so close the input to let it go on
             $psi.RedirectStandardInput = $true
-            # 出力を渡さないと、PowerShell が進行状況を XML で書き、テストの表示に混ざる
+            # Without redirecting the output, PowerShell writes its progress as XML, which would mix with the output of the tests
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
             $proc = [Diagnostics.Process]::Start($psi)
@@ -2644,10 +2644,10 @@ try {
     finally { $env:ANDON_TEST_EXIT = $savedExit }
 
     function Start-TestProcess {
-        <# 入力と出力をつないだまま、ウィンドウなしでプロセスを起動する。入力を閉じないので、PowerShell の Read-Host は待つ。
-           cmd.exe の pause は、入力がパイプだと、待つかどうかが起動した側で違う（Windows PowerShell 5.1 から起動すると待たずに戻り、
-           PowerShell 7 から起動すると待つ）。ダブルクリックしたときの入力はコンソールなので待つ。
-           そのため pause は、少し待ってから Enter を送り、出力に pause の案内の末尾（日本語でも英語でも ASCII の " . . ."）があるかで見る #>
+        <# Starts a process without a window, with its input and output connected. The input stays open, so Read-Host of PowerShell waits.
+           With a pipe as input, whether pause of cmd.exe waits depends on what started it (from Windows PowerShell 5.1 it returns without waiting,
+           and from PowerShell 7 it waits). After a double-click, the input is a console, so it waits.
+           So for pause, this waits a little, sends Enter, and checks whether the output has the end of the message of pause (" . . .", ASCII in both Japanese and English) #>
         param([string]$FilePath, [string]$Arguments = '', [hashtable]$Environment = @{})
         $psi = New-Object Diagnostics.ProcessStartInfo $FilePath, $Arguments
         $psi.UseShellExecute = $false
@@ -2664,7 +2664,7 @@ try {
         }
     }
     function Stop-TestProcess {
-        <# Enter を送って入力を閉じ、終わるのを待つ。終わらなければ止める。終わったかを返す #>
+        <# Sends Enter, closes the input, and waits until the process ends. Stops it if it does not. Returns whether it ended #>
         param($Started)
         try { $Started.Process.StandardInput.WriteLine(); $Started.Process.StandardInput.Close() } catch { }
         $exited = $Started.Process.WaitForExit(30000)
@@ -2678,8 +2678,8 @@ try {
     }
 
     Write-Host '== install.cmd: ダブルクリックの入口を実際に動かす'
-    # 偽の install.ps1 を置く。動いたら、受け取った引数の数を ran.txt に書き、ANDON_TEST_EXIT の終了コードで終わる。
-    # フォルダの名前には、cmd.exe が特別に読む文字と、Shift-JIS で 2 バイト目が \ になる文字（表・ソ・能）を入れる
+    # Makes a fake install.ps1. When it runs, it writes the number of its arguments to ran.txt and exits with the exit code in ANDON_TEST_EXIT.
+    # The name of the folder has characters that are special to cmd.exe, and characters whose second byte is \ in Shift-JIS (U+8868, U+30BD, U+80FD)
     $cmdSource = Join-Path $root 'install.cmd'
     $fakeScript = "[IO.File]::WriteAllText((Join-Path `$PSScriptRoot 'ran.txt'), [string]`$args.Count)`r`nexit [int]`$env:ANDON_TEST_EXIT`r`n"
     $cmdDirs = @('a b', 'a&b', '100%', 'andon-0.2.0 (1)', ([string][char]0x8868 + [char]0x30BD + [char]0x80FD),
@@ -2705,7 +2705,7 @@ try {
         if (Test-Path -LiteralPath $ran) { Assert-Equal ([IO.File]::ReadAllText($ran)) '0' "install.ps1 に引数を渡さない: $dirName" }
     }
 
-    # 失敗したとき: install.ps1 を実行したあと、pause でキーを待つ
+    # After a failure: runs install.ps1, and then waits for a key with pause
     $dir = Join-Path $installTmp "cmd$n\$($cmdDirs[-1])"
     Remove-Item -LiteralPath (Join-Path $dir 'ran.txt') -ErrorAction SilentlyContinue
     $t = Start-TestProcess -FilePath (Join-Path $dir 'install.cmd') -Environment @{ ANDON_TEST_EXIT = '4' }
@@ -2720,8 +2720,8 @@ try {
     }
     finally { $t.Process.Dispose() }
 
-    # zip を開くアプリが、開いた install.cmd だけを取り出して動かしたとき（隣に install.ps1 がない）。
-    # エクスプローラーは、zip の中のファイルを開くと、全部を取り出してから動かすので、この形にはならない
+    # When an app that opens zip files extracts only the opened install.cmd and runs it (there is no install.ps1 next to it).
+    # File Explorer extracts everything before running a file in a zip, so it does not get into this situation
     $alone = Join-Path $installTmp 'cmd-alone'
     New-Item -ItemType Directory -Path $alone -Force | Out-Null
     Copy-Item -LiteralPath $cmdSource -Destination $alone
@@ -2736,8 +2736,8 @@ try {
     }
     finally { $t.Process.Dispose() }
 
-    # 32 ビットのプログラム（アーカイバなど）から開くと、32 ビットの cmd.exe で動く。32 ビットの PowerShell からは
-    # System32\conhost.exe が見えずインストールできないので、そのときも 64 ビットの PowerShell で install.ps1 を実行する
+    # Opened from a 32-bit program (such as an archiver), it runs in the 32-bit cmd.exe. The 32-bit PowerShell cannot see
+    # System32\conhost.exe and cannot install andon, so install.ps1 must run in the 64-bit PowerShell in this case too
     $wowCmd = Join-Path $env:SystemRoot 'SysWOW64\cmd.exe'
     if (-not [Environment]::Is64BitOperatingSystem -or -not (Test-Path -LiteralPath $wowCmd)) {
         Write-Host '[SKIP] 64 ビットの Windows でないので、32 ビットの cmd.exe から開く場合を確かめられない'
@@ -2761,8 +2761,8 @@ try {
     }
 
     Write-Host '== install.ps1: -PauseOnError'
-    # install.ps1 だけを写したフォルダで動かす。隣に andon.ps1 がないので、実際の場所に触れる前に、失敗して終わる。
-    # 念のため、インストール先（%LOCALAPPDATA%）もテスト用のフォルダに向ける
+    # Runs in a folder with only a copy of install.ps1. There is no andon.ps1 next to it, so it fails and ends before touching the real places.
+    # To be safe, the installation folder (%LOCALAPPDATA%) also points to a folder for the tests
     $lonely = Join-Path $installTmp 'lonely'
     New-Item -ItemType Directory -Path (Join-Path $lonely 'localappdata') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $root 'install.ps1') -Destination $lonely
@@ -2776,7 +2776,7 @@ try {
         if ($before) { Assert-Equal $t.Process.ExitCode 1 '失敗したら終了コード 1' }
     }
     finally { $t.Process.Dispose() }
-    # PowerShell の Read-Host は、入力がパイプでも、行が来るまで待つ
+    # Read-Host of PowerShell waits for a line even if the input is a pipe
     $t = Start-TestProcess -FilePath $ps51 -Arguments ($lonelyArgs + ' -PauseOnError') -Environment $lonelyEnv
     try {
         Assert-Equal $t.Process.WaitForExit(8000) $false '-PauseOnError を付けたら、失敗したときに Enter キーを待つ'
@@ -2786,8 +2786,8 @@ try {
     finally { $t.Process.Dispose() }
 
     Write-Host '== install.ps1: 32 ビットの PowerShell'
-    # 64 ビットの Windows の 32 ビットの PowerShell からは System32\conhost.exe が見えないので、理由を出して終わる。
-    # 上と同じく、隣に andon.ps1 がないフォルダで動かす（確かめが外れても、実際の場所に触れる前に失敗して終わる）
+    # The 32-bit PowerShell of 64-bit Windows cannot see System32\conhost.exe, so it gives the reason and ends.
+    # As above, runs in a folder without andon.ps1 (even if the check does not work, it fails and ends before touching the real places)
     $ps32 = Join-Path $env:SystemRoot 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
     if (-not [Environment]::Is64BitOperatingSystem -or -not (Test-Path -LiteralPath $ps32)) {
         Write-Host '[SKIP] 64 ビットの Windows でないので、32 ビットの PowerShell の場合を確かめられない'
@@ -2845,7 +2845,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $sessions '205.json'), '{"pid":205}', $utf8)
     [IO.File]::WriteAllText((Join-Path $sessions '206.json'), ('{"pid":206,"status":"shell","pad":"' + ('x' * 300000) + '"}'), $utf8)
     [IO.File]::WriteAllText((Join-Path $sessions '207.json'), '{"pid":207,"status":["shell"]}', $utf8)
-    # PID の形を確かめないと読んでしまう場所に、読める記録を置いておく
+    # Puts a readable record where it would be read if the form of the PID were not checked
     [IO.File]::WriteAllText((Join-Path $sessions '100.0123abcd.json'), '{"status":"shell"}', $utf8)
     [IO.File]::WriteAllText((Join-Path $tmp '201.json'), '{"status":"shell"}', $utf8)
     Assert-Equal (Get-SessionFileStatus -Path $sessions -ProcessId '201') 'shell' '記録の status を読む'
@@ -2891,7 +2891,7 @@ try {
     $null = Update-SessionState -Sessions @((New-Session 201 'idle'), (New-Session 202 'busy')) -Now $ts.AddSeconds(15) -SessionsDir $sessions
     [IO.File]::WriteAllText((Join-Path $sessions '202.json'), '{"pid":202,"status":"shell"}', $utf8)
     $null = Update-SessionState -Sessions @((New-Session 201 'idle'), (New-Session 202 'busy')) -Now $ts.AddSeconds(20) -SessionsDir $sessions
-    $script:State['202'].Unread = $false   # 確認した
+    $script:State['202'].Unread = $false   # Seen
     Assert-Equal (Get-StatusLabel $script:State['202']) 'シェル実行中' '確認したあとはシェル実行中'
     [IO.File]::WriteAllText((Join-Path $sessions '202.json'), '{"pid":202,"status":"idle"}', $utf8)
     $alert = Update-SessionState -Sessions @((New-Session 201 'idle'), (New-Session 202 'idle')) -Now $ts.AddSeconds(25) -SessionsDir $sessions
@@ -2910,7 +2910,7 @@ try {
     $null = Update-SessionState -Sessions @((New-Session 201 'idle'), (New-Session 202 'busy')) -Now $ts.AddSeconds(45) -SessionsDir $sessions
     Assert-Equal (Get-StatusLabel $script:State['202']) '実行中' '記録が busy に戻れば実行中'
 
-    # 記録が一瞬読めない（Claude Code が書いている途中など）。待った回数を数え、$hold.ReleaseAt 回目で読めるようにする
+    # The record cannot be read for a moment (for example, Claude Code is writing it). Counts the waits, and makes it readable at number $hold.ReleaseAt
     $hold = @{ Waits = 0; ReleaseAt = 2; Stream = $null }
     function Start-Sleep {
         param([int]$Milliseconds)
@@ -2927,12 +2927,12 @@ try {
         Assert-Equal "$alert|$($script:State['202'].Status)|$($hold.Waits)" 'False|shell|2' 'shell のセッションの記録が一瞬読めなければ、読み直す'
         $alert = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(56) -SessionsDir $sessions
         Assert-Equal "$alert|$($script:State['202'].AlertAt -eq $ts.AddSeconds(50))" 'False|True' '記録が一瞬読めなくても、同じ完了を知らせ直さない'
-        # 書いている途中でも、書く側の邪魔をせずに読める
+        # Can be read while it is being written, without getting in the way of the writer
         $hold.Waits = 0
         $hold.Stream = New-Object IO.FileStream($file202, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
         Assert-Equal (Get-SessionFileStatus -Path $sessions -ProcessId '202') 'shell' 'Claude Code が記録を開いていても読める（書き込みと置き換えを許して開く）'
         $hold.Stream.Dispose(); $hold.Stream = $null
-        # ずっと読めなければ、claude agents --json に従う
+        # If it can never be read, go by claude agents --json
         $hold.Waits = 0; $hold.ReleaseAt = 99
         $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(58) -SessionsDir $sessions
         $hold.Stream = New-Object IO.FileStream($file202, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -2942,7 +2942,7 @@ try {
         $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(65) -SessionsDir $sessions
         Assert-Equal "$($script:State['202'].Status)|$($hold.Waits)" 'busy|0' '実行中のセッションの記録は、読めなくても読み直さない（画面を止めない）'
         $hold.Stream.Dispose(); $hold.Stream = $null
-        # 読めて shell でないなら、待たずに従う
+        # If it can be read and is not shell, go by it without waiting
         [IO.File]::WriteAllText($file202, '{"pid":202,"status":"shell"}', $utf8)
         $null = Update-SessionState -Sessions @((New-Session 202 'busy')) -Now $ts.AddSeconds(70) -SessionsDir $sessions
         [IO.File]::WriteAllText($file202, '{"pid":202,"status":"busy"}', $utf8)
@@ -2956,16 +2956,16 @@ try {
     }
     $script:State = @{}
     Remove-Item -LiteralPath (Join-Path $sessions '100.0123abcd.json'), (Join-Path $tmp '201.json') -Force
-    # 画面の部分（ドットソースの境界より後ろ）で、claude agents --json の結果を取り込むときに sessions フォルダを渡しているか
+    # Whether the GUI part (after the dot-source boundary) passes the sessions folder when it takes in the result of claude agents --json
     $stateCalls = @($andonAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-SessionState' }, $true))
-    # 一覧の中身は、行を消さずに書き換える（消すと、スクロールバーのつまみが動いて見える）。スクロール位置は、書き換える前に覚え、あとで合わせる
+    # The contents of the list are rewritten without removing rows (otherwise the scroll bar visibly moves). The scroll position is remembered before that and adjusted afterwards
     $listText = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Update-ListView' }, $true).Extent.Text
     $order = @('$list.TopItem.Tag', 'Set-ListRows', 'Update-VerticalColumn', 'Get-ListTopIndex', '$list.TopItem = ', 'Sync-HoverTip') | ForEach-Object { $listText.IndexOf($_) }
     Assert-True (($order -notcontains -1) -and (($order -join ',') -eq (($order | Sort-Object) -join ','))) 'スクロール位置は、一覧を書き換える前に覚え、書き換え終えてから合わせる'
     Assert-Equal ([regex]::Matches($listText, 'Items\.Clear|BeginUpdate|EndUpdate').Count) 0 '一覧を書き換えるとき、行を全部は消さない'
-    # クリックで開くのに失敗しても、例外の画面を出さない。Open-Session は、失敗を通知する Invoke-OpenSession からだけ呼ぶ
+    # If a click cannot open a session, no error dialog appears. Open-Session is called only from Invoke-OpenSession, which notifies of the failure
     function Get-CallerNames {
-        <# $Match に合うものを含む関数の名前（重なりは 1 つにする）。関数の外なら「（関数の外）」 #>
+        <# The names of the functions that contain something that matches $Match (without duplicates). "(outside functions)" outside of any function #>
         param([scriptblock]$Match)
         $names = @(foreach ($n in $andonAst.FindAll($Match, $true)) {
                 $f = $n.Parent
@@ -2975,7 +2975,7 @@ try {
         return (@($names | Sort-Object -Unique) -join ',')
     }
     Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Open-Session' }) 'Invoke-OpenSession' 'Open-Session は、失敗を通知する Invoke-OpenSession からだけ呼ぶ'
-    # アップデートの表示は、トレイのメニューとウィンドウの下端のボタンで、いつも揃える
+    # The update in the tray menu and on the button at the bottom of the window always match
     Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -match '^\$(miUpdate|btnUpdate)\.(Text|Enabled)$' }) 'Set-UpdateAction' 'アップデートの文と、選べるかを、メニューかボタンの片方だけで変えない'
     Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Set-UpdateAction' }) 'Show-UpdateAvailable,Show-UpdateFailure,Start-AndonUpdate,Update-AndonLanguage' '見つけたとき、落とし始めたとき、失敗したとき、言語を変えたときに、メニューとボタンをまとめて変える'
     Assert-True ($stateCalls.Count -ge 1 -and @($stateCalls | Where-Object { $_.Extent.Text -notmatch '-SessionsDir\s+\$script:SessionsDir\b' }).Count -eq 0) 'Update-SessionState を呼ぶ所は、どれも sessions フォルダを渡す'
@@ -2990,14 +2990,14 @@ try {
     $wsA = Join-Path $ws 'repo-a\repo-a.code-workspace'
     $wsText = @"
 {
-	// multi-root（JSONC: コメントと末尾のカンマ）
+	// multi-root (JSONC: comments and trailing commas)
 	"folders": [
 		{ "path": "." },
 		{ "path": "../repo-b" },
 		// { "path": "../repo-c" },
 		/* { "path": "../repo-c" }, */
 		{ "path": "$absF" },
-		{ "path": "..\\repo-g" }, // 末尾のカンマの後のコメント
+		{ "path": "..\\repo-g" }, // a comment after a trailing comma
 		/* { "path": "../repo-c" } */
 	],
 	"settings": {
@@ -3028,7 +3028,7 @@ try {
     Assert-PathEqual (Resolve-VSCodeTarget -Cwd (Join-Path $ws 'repo-c\sub')) (Join-Path $ws 'repo-c') 'workspace がなければ、サブフォルダではなく repository の root を開く'
     Assert-PathEqual (Resolve-VSCodeTarget -Cwd (Join-Path $ws 'repo-c\a\b\c\d\e')) (Join-Path $ws 'repo-c') '深い階層からも repository の root まで遡る'
 
-    # 親フォルダの workspace、最も近いフォルダの優先、repository より広いフォルダの除外
+    # A workspace in the parent folder, the preference for the nearest folder, and leaving out folders wider than the repository
     $ws2 = Join-Path $tmp 'ws2'
     foreach ($d in 'repo-p\.git', 'repo-q\.git', 'repo-q\src', 'repo-r\.git', 'tool\.git', 'aaa\.git') {
         New-Item -ItemType Directory -Path (Join-Path $ws2 $d) -Force | Out-Null
@@ -3044,7 +3044,7 @@ try {
     Assert-PathEqual (Resolve-VSCodeTarget -Cwd (Join-Path $ws2 'repo-q\src')) $wsTool '作業フォルダに最も近いフォルダを挙げている workspace を優先する'
     Assert-PathEqual (Resolve-VSCodeTarget -Cwd (Join-Path $ws2 'repo-r')) (Join-Path $ws2 'repo-r') '親フォルダ全体（..）を挙げているだけの workspace は使わない'
 
-    # git の外では、上の階層にある workspace（ダウンロードした物など）を使わない
+    # Outside git, workspaces in folders above (such as downloaded files) are not used
     $outside = Join-Path $tmp 'dl\proj'
     New-Item -ItemType Directory -Path $outside -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $tmp 'dl\downloaded.code-workspace'), '{ "folders": [ { "path": "." } ] }')
@@ -3071,7 +3071,7 @@ try {
     Write-Host '== ConvertTo-ArgumentString'
     Assert-Equal (ConvertTo-ArgumentString 'C:\a b') '"C:\a b"' '空白を含むパスを引用する'
     Assert-Equal (ConvertTo-ArgumentString 'C:\') '"C:\\"' '閉じる " の直前の \ を重ねる'
-    # 実際にプロセスへ渡し、受け取った引数が元のパスと一致するか（cmd.exe を通さないので %VAR% も展開されない）
+    # Really passes it to a process, and checks that the argument it receives is the original path (without cmd.exe, %VAR% is not expanded either)
     $dump = Join-Path $tmp 'dump-args.ps1'
     $dumpOut = Join-Path $tmp 'args.txt'
     [IO.File]::WriteAllText($dump, '[IO.File]::WriteAllLines($args[0], [string[]]$args[1..($args.Count - 1)], (New-Object Text.UTF8Encoding($true)))', (New-Object Text.UTF8Encoding($true)))
@@ -3090,8 +3090,8 @@ try {
     }
 
     Write-Host '== Stop-ProcessTree'
-    # andon と同じく、起動したときの Process.StartTime を渡すとき（子の起動時刻は WMI から取るので、2 つの時刻の基準が
-    # 揃っていないと、子孫を止めなくなる）と、渡さずに、動いている相手の起動時刻を調べるとき
+    # Like andon, with Process.StartTime from when it was started (the start times of children come from WMI, so if the two clocks did not
+    # match, the descendants would no longer be stopped), and without it, looking up the start time of the running process
     foreach ($passStart in @($true, $false)) {
         $how = '起動時刻を渡さないとき'
         if ($passStart) { $how = '起動時刻を渡したとき' }
@@ -3124,21 +3124,21 @@ try {
     Write-Host '== Get-ProcessDescendant（親の PID の使い回し）'
     $t0 = [datetime]'2026-01-01T12:00:00'
     $procs = @(
-        [pscustomobject]@{ ProcessId = 100; ParentProcessId = 1; CreationDate = $t0 }                     # 止める相手
-        [pscustomobject]@{ ProcessId = 200; ParentProcessId = 100; CreationDate = $t0.AddSeconds(1) }    # 子
-        [pscustomobject]@{ ProcessId = 300; ParentProcessId = 200; CreationDate = $t0.AddSeconds(2) }    # 孫
-        [pscustomobject]@{ ProcessId = 400; ParentProcessId = 100; CreationDate = $t0.AddSeconds(-10) }  # 前に同じ PID だったプロセスの子
-        [pscustomobject]@{ ProcessId = 500; ParentProcessId = 400; CreationDate = $t0.AddSeconds(-5) }   # その子
-        [pscustomobject]@{ ProcessId = 600; ParentProcessId = 1; CreationDate = $t0.AddSeconds(3) }      # 無関係
-        [pscustomobject]@{ ProcessId = 700; ParentProcessId = 100; CreationDate = $null }                # 起動時刻が分からない
+        [pscustomobject]@{ ProcessId = 100; ParentProcessId = 1; CreationDate = $t0 }                     # The one to stop
+        [pscustomobject]@{ ProcessId = 200; ParentProcessId = 100; CreationDate = $t0.AddSeconds(1) }    # A child
+        [pscustomobject]@{ ProcessId = 300; ParentProcessId = 200; CreationDate = $t0.AddSeconds(2) }    # A grandchild
+        [pscustomobject]@{ ProcessId = 400; ParentProcessId = 100; CreationDate = $t0.AddSeconds(-10) }  # A child of a process that had the same PID before
+        [pscustomobject]@{ ProcessId = 500; ParentProcessId = 400; CreationDate = $t0.AddSeconds(-5) }   # Its child
+        [pscustomobject]@{ ProcessId = 600; ParentProcessId = 1; CreationDate = $t0.AddSeconds(3) }      # Unrelated
+        [pscustomobject]@{ ProcessId = 700; ParentProcessId = 100; CreationDate = $null }                # The start time is unknown
     )
     $found = @(Get-ProcessDescendant -Processes $procs -Id 100 -StartTime $t0 | ForEach-Object { $_.ProcessId }) -join ','
     Assert-Equal $found '300,200' '子孫を深いものから返す。止める相手より前に起動した「子」とその子孫、起動時刻の分からないものは含めない'
     Assert-Equal @(Get-ProcessDescendant -Processes $procs -Id 100 -StartTime $t0.AddSeconds(5)).Count 0 '止める相手が「子」より後に起動していれば（PID の使い回し）、子孫はない'
 
     Write-Host '== Stop-ProcessTree: 親が終わったあとの子'
-    # 親（cmd.exe）が終わったあとも動き続ける子を作る。子の ParentProcessId は、終わった親の PID のまま残る。
-    # 親の Process を Dispose するまで、その PID はほかのプロセスに使い回されない（テストが無関係なプロセスを止めない）
+    # Makes a child that goes on running after its parent (cmd.exe) has ended. The ParentProcessId of the child stays the PID of the ended parent.
+    # Until the Process of the parent is disposed, no other process reuses that PID (so the test does not stop an unrelated process)
     function Test-SameProcess {
         param($Cim)
         $now = Get-CimInstance Win32_Process -Filter "ProcessId=$($Cim.ProcessId)" -ErrorAction SilentlyContinue
@@ -3161,7 +3161,7 @@ try {
             Stop-ProcessTree -Id $goneProc.Id
             Start-Sleep -Milliseconds 500
             Assert-True (Test-SameProcess $orphan) '止める相手がもう終わっていて、起動時刻が分からなければ、子孫は止めない'
-            # 同じ PID を新しいプロセスが使い回したときと同じ（止める相手は、子より後に起動した）
+            # The same as when a new process reuses the PID (the one to stop started after the child)
             Stop-ProcessTree -Id $goneProc.Id -StartTime (Get-Date)
             Start-Sleep -Milliseconds 500
             Assert-True (Test-SameProcess $orphan) '止める相手より前に起動した「子」は止めない（PID の使い回し）'
@@ -3195,9 +3195,9 @@ else {
     New-Item -ItemType Directory -Path $hookTmp -Force | Out-Null
     $savedProjectDir = $env:CLAUDE_PROJECT_DIR
     function Invoke-EditHook {
-        <# Claude Code と同じく、UTF-8（BOM なし）の JSON を標準入力で渡して、hook の出力を返す #>
+        <# Passes JSON in UTF-8 (without a BOM) on standard input, as Claude Code does, and returns the output of the hook #>
         param([string]$Path, [string]$Root)
-        # Windows PowerShell 5.1 の Process.StandardInput は先頭に BOM を書くので、ファイルから渡す
+        # Process.StandardInput of Windows PowerShell 5.1 writes a BOM at the start, so pass it from a file
         $in = Join-Path $hookTmp 'in.json'
         $out = Join-Path $hookTmp 'out.txt'
         $json = '{"tool_name":"Edit","tool_input":{"file_path":' + (ConvertTo-Json $Path) + '}}'
@@ -3220,8 +3220,8 @@ else {
         Assert-Equal (Invoke-EditHook (Join-Path $root '[a]ndon.ps1')) '' 'パスの [ ] をワイルドカードとして扱わない'
         Assert-Equal (Invoke-EditHook (Join-Path $root 'untracked-new-file.ps1')) '' '未追跡のファイルは自動許可しない'
 
-        # このリポジトリを別のリポジトリ（外側）の中に置き、外側を root にして開いたとき。
-        # 外側の settings から、外側用と、このリポジトリ用（-Root）の 2 回、hook を呼ぶ
+        # When this repository is inside another repository (the outer one) and the outer one is opened as the root.
+        # The settings of the outer one call the hook twice, for the outer one and for this repository (-Root)
         $outer = Join-Path $hookTmp 'outer'
         New-Item -ItemType Directory -Path $outer -Force | Out-Null
         foreach ($n in @('notes.md', 'AGENTS.md')) { [IO.File]::WriteAllText((Join-Path $outer $n), 'x') }
@@ -3248,7 +3248,7 @@ $denyHook = Join-Path $root '.claude\hooks\deny-secret-file-access.ps1'
 $denyTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-hook-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $denyTmp -Force | Out-Null
 function Test-CommandDenied {
-    <# シェルのコマンドを、Claude Code と同じく UTF-8（BOM なし）の JSON で hook に渡し、止められたかを返す #>
+    <# Passes a shell command to the hook as JSON in UTF-8 (without a BOM), as Claude Code does, and returns whether it was stopped #>
     param([string]$Command)
     $in = Join-Path $denyTmp 'in.json'
     $out = Join-Path $denyTmp 'out.txt'
@@ -3319,7 +3319,7 @@ Assert-Equal (Merge-AndonCodexState $wait $model 9 $null) $null '遅れて届い
 Assert-Equal (Merge-AndonCodexState $wait (New-HookEvent 'PreModelRequest' 'other') 11 $null) $null '別ターンの推論では解除しない'
 Assert-Equal (Merge-AndonCodexState $null $model 11 $null) $null '推論だけでセッションを作らない'
 Assert-Equal (Get-HookEventText (New-HookPayload 'PreModelRequest' -Extra @{ agent_id = 'child' })) 'null' '子の推論は無視する'
-# サブエージェントの許可要求は、親のセッションの ID で届く。親の状態は変えず、サブエージェントのスレッドの ID と時刻だけを足す（D-261）
+# A permission request of a subagent arrives with the ID of the parent session. It does not change the state of the parent, and only adds the thread ID of the subagent and the time (D-261)
 Assert-Equal $wait.AgentAsks $null '親の許可要求は、サブエージェントのものとして書かない'
 function New-ChildAsk { param([string]$Id = 'child', [string]$Turn = 'child-turn') return ConvertFrom-AndonCodexHookEvent (New-HookPayload 'PermissionRequest' -Turn $Turn -Extra @{ agent_id = $Id; agent_type = 'secret-type' }) }
 function Format-Asks { param($Record) return @($Record.AgentAsks.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ',' }
@@ -3330,7 +3330,7 @@ foreach ($c in @(@{ agent_type = 'worker' }, @{ agent_id = "bad id`n" }, @{ agen
     $r = Merge-AndonCodexState $null (ConvertFrom-AndonCodexHookEvent (New-HookPayload 'PermissionRequest' -Extra $c)) 10 $hostInfo
     Assert-Equal (Format-Asks $r) '-=10' 'サブエージェントの ID がないか、形が違えば、ID を書かずに、求めたことだけを残す'
 }
-# サブエージェントのイベントのターンの ID は、親のものと違う。親のターンを残さないと、親が進んでも「許可要求」が消えない
+# The turn ID in an event of a subagent differs from that of the parent. Unless the turn of the parent is kept, "Permission requested" does not go away when the parent goes on
 $parentBusy = Merge-AndonCodexState $null (New-HookEvent 'UserPromptSubmit') 5 $hostInfo
 $childAsk = Merge-AndonCodexState $parentBusy (New-ChildAsk) 10 $null
 Assert-Equal "$($childAsk.Status)|$($childAsk.At)|$($childAsk.Turn)|$(Format-Asks $childAsk)" 'busy|5|t1|child=10' 'サブエージェントの許可要求で、親の状態、時刻、ターンの ID を変えない'
@@ -3357,7 +3357,7 @@ foreach ($name in 'Stop', 'Interrupt', 'SessionEnd') {
         Assert-Equal "$($after.Status)|$($after.Done)|$($after.At)|$(Format-Asks $after)" "idle|$($name -eq 'Stop')|20|child=21" "止まったあとの要求は、親の状態を変えずに足す（$name）"
     }
 }
-# 記録から、andon のセッションへ
+# From a record to a session of andon
 $s = ConvertTo-CodexSession $second
 Assert-Equal "$($s.Status)|$($s.At)|$($s.LastAt)|$($s.Asks['child'])|$($s.Asks['child2'])" 'busy|11|12|10|12' '記録の、サブエージェントの許可要求を読む'
 $s = ConvertTo-CodexSession ([pscustomobject]@{ SessionId = 's1'; Status = 'waiting'; WaitingFor = 'permission prompt'; At = 1 })
@@ -3379,15 +3379,15 @@ Assert-Equal "$($st3.Status)|$($st3.Interrupted)|$($st3.Done)" 'idle|True|False'
 Assert-Equal (Merge-AndonCodexState -Current $st3 -Event (New-HookEvent 'Stop') -At 41 -HostInfo $null) $null '中断した同じターンの Stop は、完了にしない'
 $st4 = Merge-AndonCodexState -Current $st3 -Event (New-HookEvent 'Stop' -Turn 't2') -At 50 -HostInfo $null
 Assert-Equal "$($st4.Status)|$($st4.Done)|$($st4.Interrupted)|$($st4.Turn)" 'idle|True|False|t2' '別のターンの Stop は完了'
-# SessionStart の hook のほうが後に起動して、先に書くことがある
+# The hook of SessionStart can start later and still write first
 $late = Merge-AndonCodexState -Current $st1 -Event (New-HookEvent 'UserPromptSubmit') -At 5 -HostInfo $null
 Assert-Equal "$($late.Status)|$($late.At)" 'busy|5' 'SessionStart だけの記録には、それより前に起動した hook のイベントも当てる'
 Assert-Equal (Merge-AndonCodexState -Current $late -Event (New-HookEvent 'Stop') -At 4 -HostInfo $null) $null 'SessionStart のあとのイベントを当てた記録には、それより古いイベントを当てない'
 
-# 終了（SessionEnd）は、記録を「終了」の印に置き換える。印より古いイベントでは、セッションを戻さない
+# An end (SessionEnd) replaces the record with the ended mark. Events older than the mark do not bring the session back
 $sec = [TimeSpan]::TicksPerSecond
 function Get-MergeText {
-    <# $Events（「イベント@秒」。「#」の後ろはターン）を順に当てた記録の、状態と時刻（秒） #>
+    <# The state and the time (in seconds) of the record after applying $Events ("event@seconds", with the turn after "#") in order #>
     param([string[]]$Events)
     $cur = $null
     foreach ($x in $Events) {
@@ -3401,7 +3401,7 @@ function Get-MergeText {
     return '{0}@{1}' -f $cur.Status, (([long]$cur.At - 1000 * $sec) / $sec)
 }
 function Get-Orders {
-    <# $Items の並べ方を全部出す（1 つの並べ方を、空白で区切った文字にする） #>
+    <# Outputs all orders of $Items (each order as a text separated by spaces) #>
     param([string[]]$Items)
     if ($Items.Count -le 1) { return $Items }
     for ($i = 0; $i -lt $Items.Count; $i++) {
@@ -3410,7 +3410,7 @@ function Get-Orders {
     }
 }
 function Get-OrderResults {
-    <# $Items をどの順で当てても行き着く結果を、重ねずに並べる #>
+    <# Lists the results of applying $Items in every order, without duplicates #>
     param([string[]]$Items)
     return (@(Get-Orders $Items | ForEach-Object { Get-MergeText ($_ -split ' ') } | Sort-Object -Unique) -join ',')
 }
@@ -3434,12 +3434,12 @@ foreach ($name in @('Stop', 'PermissionRequest', 'Interrupt')) {
     Assert-True ((Get-MergeText @('SessionEnd@10', "$name@12.1")) -like '*@12.1') "終了から 2 秒を過ぎた $name は当てる"
     Assert-True ((Get-MergeText @("$name@12.1", 'SessionEnd@10')) -like '*@12.1') "$name の記録が 2 秒より新しければ、古い終了で消さない"
 }
-# hook は裏で動くので、どの順で当てても同じ結果にする
+# Hooks run in the background, so the result must be the same in every order
 Assert-Equal (Get-OrderResults @('SessionStart@0.01', 'UserPromptSubmit@0', 'Stop@10', 'SessionEnd@10.005')) 'ended@10.005' '終了したセッションは、どの順で当てても終了'
 Assert-Equal (Get-OrderResults @('UserPromptSubmit@0', 'Stop@10.005', 'SessionEnd@10')) 'ended@10' 'Stop の hook のほうがわずかに後に起動しても、どの順で当てても終了'
 Assert-Equal (Get-OrderResults @('UserPromptSubmit@0', 'SessionEnd@10', 'SessionStart@11.01#t2', 'UserPromptSubmit@11#t2')) 'busy@11' '再開したセッションは、どの順で当てても実行中'
 Assert-Equal (Get-OrderResults @('UserPromptSubmit@0', 'SessionEnd@10', 'UserPromptSubmit@11#t2', 'Stop@15#t2')) 'idle@15' '再開して完了したセッションは、どの順で当てても完了'
-# 再開したセッションは、前の Codex のプロセスを引き継がない（別のプロセスで動いている）
+# A resumed session does not keep the previous Codex process (it runs in another one)
 $again = Merge-AndonCodexState -Current $mark -Event (New-HookEvent 'UserPromptSubmit' -Turn 't9') -At 40 -HostInfo ([pscustomobject]@{ Pid = 200; Start = 6; Kind = 'terminal' })
 Assert-Equal "$($again.Status)|$($again.HostPid)|$($again.HostStart)|$($again.HostKind)|$($again.Turn)|$($again.Cwd)" 'busy|200|6|terminal|t9|C:\work\c1' '再開したセッションには、調べ直した Codex のプロセスを書く'
 
@@ -3469,7 +3469,7 @@ Assert-Equal (Format-CodexHost (Find-AndonCodexHost -Processes $hostProcs -Id 41
 # ---------------------------------------------------------------------------
 Write-Host '== Codex の hook（andon-codex-hook.ps1）: hooks.json の入れ外し'
 function Get-HooksField {
-    <# hooks.json を読んだもの（$Root）の、イベントの組の handler の項目。なければ空（壊したときに、例外で止めずに FAIL にする） #>
+    <# The handlers in the groups of an event of the parsed hooks.json ($Root), or nothing (so that breaking it makes a FAIL instead of an exception) #>
     param($Root, [string]$EventName, [int]$Group = 0, [int]$Handler = 0, [string]$Field = 'command')
     try {
         $g = @($Root.hooks.$EventName)[$Group]
@@ -3517,7 +3517,7 @@ Assert-Throws { Add-AndonCodexHooks -Json '[1,2]' -Command $hookCmd } 'オブジ
 Assert-Throws { Add-AndonCodexHooks -Json '{"hooks":[1]}' -Command $hookCmd } 'hooks がオブジェクトでなければ足さない（例外）'
 Assert-True (-not (Test-AndonCodexHooks '{ broken')) '読めなければ、andon の hook はないとみなす'
 
-# 足し直しと、外すと詰まる hook（D-116）。Codex は hook の信頼を、イベントの中の位置で覚えている
+# Adding again, and hooks that move when andon's hook is removed (D-116). Codex remembers which hooks are trusted by their position in the event
 $around = '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"first.cmd"}]},{"hooks":[{"type":"command","command":"powershell.exe -File C:\\old\\andon-codex-hook.ps1"}]},{"hooks":[{"type":"command","command":"after.cmd"}]}],"PostToolUse":[{"hooks":[{"type":"command","command":"powershell.exe -File C:\\old\\andon-codex-hook.ps1"}]},{"hooks":[{"type":"command","command":"tool.cmd"}]}]}}'
 Assert-Equal ((Get-AndonCodexHooksShifted $around) -join ',') 'Stop,PostToolUse' 'andon の hook の後ろに、ほかの hook があるイベントを見つける'
 $hj = ConvertFrom-Json (Add-AndonCodexHooks -Json $around -Command $hookCmd)
@@ -3588,7 +3588,7 @@ finally { Remove-Item -LiteralPath $unTmp -Recurse -Force -ErrorAction SilentlyC
 
 # ---------------------------------------------------------------------------
 Write-Host '== Codex の hook（andon-codex-hook.ps1）: 記録を書く'
-# ここから後は、動いている andon と hook のミューテックスに触らない（上の Remove-AndonCodexData が hook のスクリプトを読み直し、名前を戻す）
+# From here on, do not touch the mutex of the running andon and hooks (Remove-AndonCodexData above loads the hook script again and resets the name)
 $script:AndonCodexLockName = 'Local\andon-codex-test-' + [guid]::NewGuid().ToString('N')
 $stateTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-codex-' + [guid]::NewGuid().ToString('N'))
 try {
@@ -3627,12 +3627,12 @@ try {
     Assert-Equal "$((Read-AndonCodexState -Path (Join-Path $freshDir 's1.json')).Status)|$($lookups.Count)" 'ended|2' '記録のフォルダも記録もまだなくても、Codex のプロセスを調べずに、終了の印を書く'
     Assert-Equal @(Get-ChildItem -LiteralPath $stateTmp -Filter '*.tmp').Count 0 '一時ファイルを残さない'
 
-    # 本物の子プロセスとして動かす（Codex と同じく、標準入力に JSON を渡す）。何も出力せず、終了コード 0 で、記録を書く
+    # Runs it as a real child process (with JSON on standard input, as Codex does). It prints nothing, exits with 0, and writes the record
     $savedLocal = $env:LOCALAPPDATA
     $savedEncoding = $OutputEncoding
     try {
         $env:LOCALAPPDATA = $stateTmp
-        # Windows PowerShell 5.1 は、ネイティブのコマンドへ ASCII で送るので、UTF-8 にする（Codex は UTF-8 で渡す）
+        # Windows PowerShell 5.1 sends ASCII to native commands, so use UTF-8 (Codex passes UTF-8)
         $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
         $payloadJson = '{"session_id":"child-1","hook_event_name":"UserPromptSubmit","cwd":"C:\\work\\日本語","turn_id":"t9","prompt":"secret"}'
         $hookOut = $payloadJson | & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $root 'andon-codex-hook.ps1')
@@ -3651,7 +3651,7 @@ finally { Remove-Item -LiteralPath $stateTmp -Recurse -Force -ErrorAction Silent
 # ---------------------------------------------------------------------------
 Write-Host '== Codex の hook（andon-codex-hook.ps1）: 同時に動いたときと、記録が読まれているとき'
 function Start-Aside {
-    <# 別のスレッドで $Script を動かす。$Shared（Synchronized の hashtable）の Ready が立つまで待つ #>
+    <# Runs $Script in another thread. Waits until Ready in $Shared (a synchronized hashtable) is set #>
     param([scriptblock]$Script, [hashtable]$Shared)
     $ps = [PowerShell]::Create()
     [void]$ps.AddScript($Script.ToString()).AddArgument($Shared)
@@ -3660,7 +3660,7 @@ function Start-Aside {
     return [pscustomobject]@{ Ps = $ps; Handle = $handle }
 }
 function Stop-Aside { param($Aside) try { [void]$Aside.Ps.EndInvoke($Aside.Handle) } finally { $Aside.Ps.Dispose() } }
-# 記録を、読む側が共有を許さずに開いておく（前のバージョンの andon と hook、ウイルス対策ソフトなど）
+# Keeps the record open without sharing (like an older andon or hook, antivirus software and so on)
 $holdRecord = {
     param($Shared)
     $fs = New-Object IO.FileStream($Shared.Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
@@ -3668,14 +3668,14 @@ $holdRecord = {
     Start-Sleep -Milliseconds $Shared.Ms
     $fs.Dispose()
 }
-# ミューテックスを、別の hook が持っておく
+# Another hook holds the mutex
 $holdLock = {
     param($Shared)
     $m = New-Object System.Threading.Mutex($false, $Shared.Name)
     if (-not $m.WaitOne(10000)) { return }
     $Shared.Ready = $true
     Start-Sleep -Milliseconds $Shared.Ms
-    # 持っているあいだに、記録を消す（andon）か、読めない中身か $Shared.Text の中身にする
+    # While holding it, deletes the record (andon), or changes it to something unreadable or to $Shared.Text
     if ($Shared.Delete) { [IO.File]::Delete($Shared.Delete) }
     if ($Shared.Break) { [IO.File]::WriteAllText($Shared.Break, '{ broken') }
     if ($Shared.Text) { [IO.File]::WriteAllText($Shared.Path, $Shared.Text) }
@@ -3687,14 +3687,14 @@ $raceTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-codex-race-' + [guid]::N
 $savedEap = $ErrorActionPreference
 try {
     New-Item -ItemType Directory -Path $raceTmp -Force | Out-Null
-    # hook と andon は $ErrorActionPreference を変えていない
+    # The hook and andon do not change $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $racePath = Join-Path $raceTmp 's1.json'
-    $raceNow = New-Object datetime(1, 1, 3, 0, 0, 0, [DateTimeKind]::Utc)   # 記録の時刻（At）を 100 などの小さな数にしているため
+    $raceNow = New-Object datetime(1, 1, 3, 0, 0, 0, [DateTimeKind]::Utc)   # Because the times of the records (At) are small numbers such as 100
     function Get-RaceText { $r = Read-AndonCodexState -Path $racePath; if (-not $r) { return 'null' } return "$($r.Status)|$($r.At)" }
     function Get-RaceTmpCount { return @(Get-ChildItem -LiteralPath $raceTmp -Filter '*.tmp').Count }
 
-    # Codex のプロセスを探しているあいだに、別の hook が書く
+    # Another hook writes while the Codex process is being looked up
     Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionStart') -StateDir $raceTmp -At 100 -SelfId 4 -GetProcesses {
         Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit') -StateDir $raceTmp -At 200 -SelfId 4 -GetProcesses { $hostProcs }
         $hostProcs
@@ -3706,33 +3706,33 @@ try {
         $hostProcs
     }
     Assert-Equal (Get-RaceText) 'busy|100' 'プロセスを探すあいだに、後に起動した SessionStart が先に書いても、実行中にする'
-    # 最初のイベントがプロセスを探しているあいだに、セッションが終わる
+    # The session ends while the first event is looking up the process
     Remove-Item -LiteralPath $racePath -Force
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit') -StateDir $raceTmp -At 100 -SelfId 4 -GetProcesses {
         Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionEnd') -StateDir $raceTmp -At 200 -GetProcesses { }
         $hostProcs
     }
     Assert-Equal (Get-RaceText) 'ended|200' '最初のイベントがプロセスを探すあいだにセッションが終わったら、実行中に戻さない'
-    # 再開したあとに、前の終了の hook が遅れて書く
+    # The hook of the previous end writes late, after the session was resumed
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't2') -StateDir $raceTmp -At 400 -SelfId 4 -GetProcesses { $hostProcs }
     Invoke-AndonCodexHook -Payload (New-HookPayload 'SessionEnd') -StateDir $raceTmp -At 300 -GetProcesses { }
     Assert-Equal "$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'busy|400|2' '遅れて届いた終了では、再開したあとの記録を消さない'
     Remove-Item -LiteralPath $racePath -Force
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit') -StateDir $raceTmp -At 100 -SelfId 4 -GetProcesses { $hostProcs }
 
-    # 別の hook が書いているあいだは待つ
+    # Waits while another hook is writing
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 400 })
     $aside = Start-Aside -Script $holdLock -Shared $shared
     Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop') -StateDir $raceTmp -At 300 -GetProcesses { }
     Assert-Equal "$($shared.Ready)|$($shared.Released)|$(Get-RaceText)" 'True|True|idle|300' '別の hook が書き終わるのを待ってから書く'
     Stop-Aside $aside
-    # 書いている途中で止められた hook（ミューテックスを放さずに終わったもの）が残っても書く
+    # Writes even if a hook that was stopped while writing (it ended without releasing the mutex) is left behind
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Name = $script:AndonCodexLockName; Ms = 0; Abandon = $true })
-    $keep = New-Object System.Threading.Mutex($false, $script:AndonCodexLockName)   # 放さずに終わったことが分かるよう、名前を残しておく
+    $keep = New-Object System.Threading.Mutex($false, $script:AndonCodexLockName)   # Keep the name, so that it can be seen that it ended without releasing it
     Stop-Aside (Start-Aside -Script $holdLock -Shared $shared)
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't2') -StateDir $raceTmp -At 400 -GetProcesses { }
     Assert-Equal (Get-RaceText) 'busy|400' 'ミューテックスを放さずに終わった hook があっても書く'
-    # 書いたあとと、andon が読んだあとは、ほかのプロセスがすぐ取れる
+    # After writing, and after andon has read, another process can take it at once
     $tryLock = { param($Shared) $m = New-Object System.Threading.Mutex($false, $Shared.Name); $Shared.Got = $m.WaitOne(0); if ($Shared.Got) { $m.ReleaseMutex() }; $m.Dispose() }
     $shared = [hashtable]::Synchronized(@{ Ready = $true; Got = $null; Name = $script:AndonCodexLockName })
     Stop-Aside (Start-Aside -Script $tryLock -Shared $shared)
@@ -3741,17 +3741,17 @@ try {
     Stop-Aside (Start-Aside -Script $tryLock -Shared $shared)
     Assert-Equal $shared.Got $true 'andon は、読んだらミューテックスを放す'
     $keep.Dispose()
-    # 待っても空かなければ、待つのをやめて書く（イベントを捨てるより良い）
+    # If it does not become free, stop waiting and write (better than losing the event)
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 3000 })
     $aside = Start-Aside -Script $holdLock -Shared $shared
     Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't2') -StateDir $raceTmp -At 500 -GetProcesses { }
     Assert-Equal "$($shared.Released)|$(Get-RaceText)" 'False|idle|500' 'ミューテックスが空かなくても、決まった時間で待つのをやめて書く'
-    # andon は、書いている途中なら読まない（例外にして、次の回に読み直す。今の一覧は変えない）
+    # andon does not read while a hook is writing (it throws, keeps the current list, and reads again the next time)
     Assert-Throws { Read-CodexSessions -Dir $raceTmp -Now $raceNow -StaleHours 48 -IsAlive $null } '記録を書いている途中なら、andon は読まずに例外にする'
     Stop-Aside $aside
     Assert-Equal @(Read-CodexSessions -Dir $raceTmp -Now $raceNow -StaleHours 48 -IsAlive $null).Count 1 '書き終わったら読める'
 
-    # 読まれているあいだに書く
+    # Writes while it is being read
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Path = $racePath; Ms = 200 })
     $aside = Start-Aside -Script $holdRecord -Shared $shared
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't3') -StateDir $raceTmp -At 600 -GetProcesses { }
@@ -3772,7 +3772,7 @@ try {
     Stop-Aside $aside
     Assert-Equal "$(Get-RaceText)|$(Get-RaceTmpCount)" 'ended|800|0' '記録が一瞬読まれていても、SessionEnd で終了の印にする'
 
-    # ミューテックスを待つあいだに、記録が消える（andon が、Codex のプロセスが終わったセッションの記録を消したとき）
+    # The record disappears while waiting for the mutex (andon deleted the record of a session whose Codex process has ended)
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't4') -StateDir $raceTmp -At 900 -SelfId 4 -GetProcesses { $hostProcs }
     Assert-Equal "$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'busy|900|2' '（準備）Codex のプロセスが分かっている記録がある'
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Delete = $racePath })
@@ -3780,7 +3780,7 @@ try {
     Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't4') -StateDir $raceTmp -At 890 -SelfId 4 -GetProcesses { $hostProcs }
     Stop-Aside $aside
     Assert-Equal "$($shared.Released)|$(Get-RaceText)|$(Get-RaceTmpCount)" 'True|null|0' '待つあいだに消された記録を、作り直さない'
-    # 記録がまだ無いセッションの最初のイベントは書く。読めない中身になった記録は、書き直す
+    # The first event of a session without a record is written. A record that became unreadable is written again
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't5') -StateDir $raceTmp -At 1000 -SelfId 4 -GetProcesses { $hostProcs }
     Assert-Equal (Get-RaceText) 'busy|1000' '消されたあとの新しいイベントは、記録を作る'
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Break = $racePath })
@@ -3788,20 +3788,20 @@ try {
     Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't5') -StateDir $raceTmp -At 1100 -SelfId 4 -GetProcesses { $hostProcs }
     Stop-Aside $aside
     Assert-Equal "$($shared.Released)|$(Get-RaceText)" 'True|idle|1100' '待つあいだに読めない中身になった記録は、書き直す'
-    # ミューテックスを待つあいだに、SessionEnd の hook が終了の印を書く（Codex を閉じるのと同時に届いたイベント。#8）
+    # While waiting for the mutex, the hook of SessionEnd writes the ended mark (an event that arrives at the same time as Codex is closed. #8)
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Path = $racePath; Text = '{"SessionId":"s1","Status":"ended","At":1200}' })
     $aside = Start-Aside -Script $holdLock -Shared $shared
     Invoke-AndonCodexHook -Payload (New-HookPayload 'Stop' -Turn 't5') -StateDir $raceTmp -At 1210 -SelfId 4 -GetProcesses { $hostProcs }
     Stop-Aside $aside
     Assert-Equal "$($shared.Released)|$(Get-RaceText)" 'True|ended|1200' '待つあいだにセッションが終わったら、同時に届いたイベントで戻さない'
-    # ミューテックスを待つあいだに、andon が古い終了の印を片付けても、再開したあとの最初のイベントは書く
+    # Even if andon cleans up an old ended mark while waiting for the mutex, the first event after resuming is written
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Delete = $racePath })
     $aside = Start-Aside -Script $holdLock -Shared $shared
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't6') -StateDir $raceTmp -At 1300 -SelfId 4 -GetProcesses { $hostProcs }
     Stop-Aside $aside
     Assert-Equal "$($shared.Released)|$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'True|busy|1300|2' '待つあいだに終了の印が片付けられても、再開したセッションを書く'
-    # ミューテックスを待つあいだに、前の終了の印が書かれ、それより新しいイベントで再開する。前の Codex のプロセスは引き継がず、
-    # 調べてもいないので 0 で書き、次のイベントで調べ直す
+    # While waiting for the mutex, the previous ended mark is written, and a newer event resumes the session. The previous Codex process is not kept,
+    # and it has not been looked up, so 0 is written, and the next event looks it up
     $shared = [hashtable]::Synchronized(@{ Ready = $false; Released = $false; Name = $script:AndonCodexLockName; Ms = 300; Path = $racePath; Text = '{"SessionId":"s1","Status":"ended","At":1400}' })
     $aside = Start-Aside -Script $holdLock -Shared $shared
     Invoke-AndonCodexHook -Payload (New-HookPayload 'UserPromptSubmit' -Turn 't7') -StateDir $raceTmp -At 1500 -SelfId 4 -GetProcesses { $hostProcs } -IsAlive { $true }
@@ -3811,7 +3811,7 @@ try {
     Assert-Equal "$(Get-RaceText)|$((Read-AndonCodexState -Path $racePath).HostPid)" 'idle|1600|2' 'Codex のプロセスが分からない記録は、次のイベントで調べ直す'
     Remove-Item -LiteralPath $racePath -Force
 
-    # 途中で止められた hook の一時ファイルを、andon が片付ける。新しいものは、書いている途中かもしれないので残す
+    # andon cleans up temporary files of hooks that were stopped halfway. New ones stay, because they may still be in use
     foreach ($n in @('old', 'new')) { [IO.File]::WriteAllText((Join-Path $raceTmp "s9.json.$n.tmp"), '{}') }
     [IO.File]::SetLastWriteTimeUtc((Join-Path $raceTmp 's9.json.old.tmp'), [datetime]::UtcNow.AddHours(-2))
     $null = Read-CodexSessions -Dir $raceTmp -Now (Get-Date) -IsAlive $null
@@ -3978,7 +3978,7 @@ function Join-Bytes {
 }
 function Get-AsciiBytes { param([string]$Text) return , [Text.Encoding]::ASCII.GetBytes($Text) }
 function New-ServerFrame {
-    <# デーモンから届くフレーム（マスクなし） #>
+    <# A frame that arrives from the daemon (without a mask) #>
     param([string]$Text = '', [int]$Opcode = 1, [bool]$Fin = $true, [byte[]]$Bytes = $null)
     if ($null -eq $Bytes) { $Bytes = [Text.Encoding]::UTF8.GetBytes($Text) }
     $len = $Bytes.Length
@@ -4042,7 +4042,7 @@ Assert-Equal $h.Ok $false '101 で始まる別の番号は、繋がっていな�
 # ---------------------------------------------------------------------------
 Write-Host '== Codex のデーモンとのやり取り'
 function Send-ToClient {
-    <# デーモンから届いたバイトとして渡し、メッセージを扱う #>
+    <# Passes it as bytes that arrived from the daemon, and handles the messages #>
     param($Client, [byte[]]$Bytes, [datetime]$Now)
     $msgs = Add-CodexBytes -Client $Client -Bytes $Bytes -Count $Bytes.Length -Now $Now
     $r = [pscustomobject]@{ Changed = $false; Alert = $false; Count = @($msgs).Count }
@@ -4054,7 +4054,7 @@ function Send-ToClient {
     return $r
 }
 function Read-Outbox {
-    <# andon が送ろうとしているフレームを読んで、空にする #>
+    <# Reads the frames that andon is about to send, and empties them #>
     param($Client)
     $list = foreach ($f in $Client.Outbox) {
         $d = Read-WebSocketFrame -Buffer $f -Count $f.Length
@@ -4080,7 +4080,7 @@ $script:UseDaemon = $false
 $script:DaemonConnection = $null
 Assert-Equal (Update-CodexDaemon $t0) $null '既定では共有デーモンに接続しない'
 $client = New-CodexClient -Version '9.9.9'
-# Upgrade の応答を 2 回に分けて渡す。見出しの直後に最初のフレームが続いても読む
+# Passes the response to the Upgrade in two parts. The first frame is read even if it follows the headers directly
 $r = Send-ToClient $client ([byte[]]$hs101[0..9]) $t0
 Assert-Equal $client.Phase 'Handshake' '見出しが揃うまでは Upgrade の応答を待つ'
 $r = Send-ToClient $client (Join-Bytes @(([byte[]]$hs101[10..($hs101.Length - 1)]), (New-ServerFrame -Text '{"method":"configWarning","params":{}}'))) $t0
@@ -4133,7 +4133,7 @@ $null = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @('w
 Assert-Equal (Get-StatusLabel $entry) '完了' '遅れた応答で新しい完了を上書きしない'
 Assert-True ($script:State.ContainsKey('1')) 'Claude の行には触れない'
 
-# 同じ要求が hook と共有デーモンの双方から届く。先着順を入れ替えて確認する。
+# The same request arrives from both the hook and the shared daemon. Check both orders.
 function Send-TestDaemonStatus {
     param($Client, [datetime]$Now, [string[]]$Flags = @())
     Request-CodexRefresh $Client $Now
@@ -4177,7 +4177,7 @@ foreach ($daemonFirst in $true, $false) {
     Assert-True (Update-CodexState @($permission) $t0.AddSeconds(8)) '接続したままでも後着分を一度だけまとめる'
 }
 
-# 無視と確認済みは、同じ要求のあいだは続く（デーモンの確かめ、読み直し、切断と再接続）。次の要求で、確認済みは終わり、無視は続く（D-253、D-256）
+# Ignored and seen last during the same request (when the daemon confirms it, when it is read again, after losing the connection and reconnecting). With the next request, seen ends and ignored goes on (D-253, D-256)
 foreach ($mute in 'ignored', 'seen') {
     foreach ($daemonFirst in $true, $false) {
         $script:State = @{}
@@ -4205,7 +4205,7 @@ Disconnect-CodexDaemon
 
 $script:State = @{}
 
-# hook より先に通知し、hook が届く前に切断した場合。再接続は別のクライアントを使う。
+# Announced before the hook, and the connection is lost before the hook arrives. Another client reconnects.
 foreach ($unread in $true, $false) {
     foreach ($reconnectFirst in $true, $false) {
         $script:State = @{}
@@ -4280,7 +4280,7 @@ foreach ($disconnect in $true, $false) {
 }
 $script:State = @{}
 
-# 同じホストで照会前に起動した hook だけを、解消済みの要求として扱う。
+# Only a hook on the same host that started before the query counts as the request that was resolved.
 foreach ($newHost in $true, $false) {
     $script:State = @{}
     $null = Update-CodexState @($cli) $t0
@@ -4296,7 +4296,7 @@ foreach ($newHost in $true, $false) {
     Assert-True (Update-CodexState @($next) $t0.AddSeconds(6)) '照会中の新しい要求や再開先の要求は通知する'
 }
 
-# モデル呼び出しなどの hook は、起動してから記録を書くまでに 2 秒ほどかかる。待ちより前に起動した分が、待ちのあとに届く
+# Hooks such as those of model calls need about 2 seconds from their start to writing the record. One that started before the wait arrives after it
 function Get-TestTicks { param([datetime]$At) return $At.ToUniversalTime().Ticks }
 foreach ($flag in 'waitingOnUserInput', 'waitingOnApproval') {
     foreach ($disconnect in $true, $false) {
@@ -4329,7 +4329,7 @@ $next.HostStart = 88
 $null = Update-CodexState @($next) $t0.AddSeconds(7)
 Assert-Equal $entry.Status 'busy' '別のプロセスで再開したら、前の待ちを残さない'
 
-# 待ちを尋ねる前に起動した許可要求の hook と、そのすぐあとの busy の hook が、デーモンの答えのあとに続けて届く。同じ待ちなので、1 回だけ知らせる
+# The hook of a permission request that started before asking about the wait, and the busy hook right after it, arrive one after another after the answer of the daemon. It is the same wait, so it is announced only once
 foreach ($hold in $true, $false) {
     foreach ($disconnect in $true, $false) {
         $name = "許可要求と busy が続けて遅れる（預かる: $hold、切断: $disconnect）"
@@ -4359,7 +4359,7 @@ foreach ($hold in $true, $false) {
         Assert-Equal @($told | Where-Object { $_ }).Count 1 "${name}: 次の許可要求は 1 回通知する"
     }
 }
-# 続けて届いた 2 件目の許可要求は、確かめる前に遅れた busy が届いても、知らせる
+# A second permission request in a row is announced even if a late busy arrives before it is confirmed
 $script:State = @{}
 $null = Update-CodexState @($cli) $t0 -HoldApproval
 $entry = $script:State['codex:t1']
@@ -4371,7 +4371,7 @@ foreach ($second in 3, 4) {
 $late = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(5))
 $null = Update-CodexState @($late) $t0.AddSeconds(8) -HoldApproval
 Assert-Equal "$($entry.Status)|$((Send-TestApproval $client $t0.AddSeconds(9)).Alert)" 'waiting|True' '預かっている 2 件目の許可要求を、遅れた busy で落とさない'
-# 待ちのあとに起動した busy の hook。デーモンが待ちの終わりを知らせてこないあいだは、同じ待ちが続いている
+# A busy hook that started after the wait. As long as the daemon does not report the end of the wait, the same wait goes on
 function Send-TestStatusChanged {
     param($Client, [datetime]$Now, [string[]]$Flags = @())
     return Invoke-CodexMessage $Client (ConvertTo-Json -Compress -Depth 6 @{ method = 'thread/status/changed'; params = @{ threadId = 't1'; status = @{ type = 'active'; activeFlags = $Flags } } }) $Now
@@ -4391,7 +4391,7 @@ foreach ($flag in 'waitingOnUserInput', 'waitingOnApproval') {
             $busy = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(6.4))
             Assert-Equal "$(Update-CodexState @($busy) $t0.AddSeconds(8) -HoldApproval)|$($entry.Status)" 'False|waiting' "${name}: 待ちのあとに起動した hook でも、待ちを消さない"
             Assert-Equal "$((Send-TestDaemonStatus $client $t0.AddSeconds(9) @($flag)).Alert)|$($entry.Unread)|$($entry.Since -eq $t0.AddSeconds(6))" 'False|False|True' "${name}: 続いている待ちを 2 回通知しない"
-            # 答えて待ちが終わり、照会の前に次の待ちが始まった
+            # The user answered and the wait ended, and the next wait started before the query
             $busy.At = Get-TestTicks $t0.AddSeconds(10)
             if ($hookFirst) { $null = Update-CodexState @($busy) $t0.AddSeconds(11) -HoldApproval }
             $null = Send-TestStatusChanged $client $t0.AddSeconds(11)
@@ -4404,7 +4404,7 @@ foreach ($flag in 'waitingOnUserInput', 'waitingOnApproval') {
         }
     }
 }
-# 待ちが続いているうちに切れたら、最後に届いた hook の表示に戻す
+# If the connection is lost while the wait goes on, go back to what the last hook said
 $script:State = @{}
 $null = Update-CodexState @($cli) $t0
 $entry = $script:State['codex:t1']
@@ -4415,7 +4415,7 @@ Assert-Equal $entry.Status 'busy' '待ちのあとに起動した hook が最後
 $null = Send-TestApproval $client $t0.AddSeconds(9)
 $null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(8.5)))) $t0.AddSeconds(10)
 Assert-Equal $entry.Status 'busy' '切れているあいだに終わったかもしれないので、つなぎ直したあとの hook は当てる'
-# 前の要求の hook を読まないうちに終わって、次の許可要求が届いた
+# It ended before the hook of the previous request was read, and the next permission request arrived
 $script:State = @{}
 $null = Update-CodexState @($cli) $t0 -HoldApproval
 $entry = $script:State['codex:t1']
@@ -4424,7 +4424,7 @@ $null = Send-TestStatusChanged $client $t0.AddSeconds(8)
 $null = Send-TestStatusChanged $client $t0.AddSeconds(8) @('waitingOnApproval')
 $null = Update-CodexState @((New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(8)) -WaitingFor 'permission prompt')) $t0.AddSeconds(9) -HoldApproval
 Assert-True (Send-TestApproval $client $t0.AddSeconds(10)).Alert '待ちが終わったあとの許可要求は、前の要求の hook を読んでいなくても通知する'
-# 待ちのあいだに busy と次の許可要求の hook が届いてから、待ちが終わった。次の許可要求は、デーモンに確かめるまで知らせない
+# During the wait, the hooks of busy and of the next permission request arrive, and then the wait ends. The next permission request is not announced until the daemon confirms it
 $script:State = @{}
 $null = Update-CodexState @($cli) $t0 -HoldApproval
 $entry = $script:State['codex:t1']
@@ -4437,7 +4437,7 @@ $null = Update-CodexState @($ask) $t0.AddSeconds(9) -HoldApproval
 $null = Send-TestStatusChanged $client $t0.AddSeconds(9)
 Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(9)) $false '確かめている途中の許可要求を、前の待ちが終わったときに知らせない'
 Assert-Equal "$((Send-TestDaemonStatus $client $t0.AddSeconds(10)).Alert)|$($entry.Status)" 'False|busy' '自動のレビューに回った許可要求なら、知らせずに実行中に戻す'
-# hook だけで出している許可要求は、デーモンの待ちと違って、次の hook で実行中に戻す
+# A permission request that is shown only because of the hook goes back to running with the next hook, unlike a wait from the daemon
 $script:State = @{}
 $null = Update-CodexState @($cli) $t0
 $entry = $script:State['codex:t1']
@@ -4446,7 +4446,7 @@ foreach ($second in 5, 8) { $null = Update-CodexState @((New-CodexSession 't1' '
 Assert-Equal (Get-StatusLabel $entry) '許可要求' '確かめていない次の許可要求は、hook のとおりに出す'
 $null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(8.5)))) $t0.AddSeconds(10)
 Assert-Equal $entry.Status 'busy' 'デーモンに確かめていない許可要求は、次の hook で実行中に戻す'
-# 許可要求の hook まで届いたあとに、別のプロセスで再開した
+# Resumed in another process after the hook of the permission request had arrived too
 $script:State = @{}
 $null = Update-CodexState @($cli) $t0
 $entry = $script:State['codex:t1']
@@ -4454,7 +4454,7 @@ $null = Send-TestApproval $client $t0.AddSeconds(6)
 $null = Update-CodexState @((New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(4)) -WaitingFor 'permission prompt')) $t0.AddSeconds(7)
 $null = Update-CodexState @($next) $t0.AddSeconds(8)
 Assert-Equal $entry.Status 'busy' '許可要求の hook が届いていても、別のプロセスで再開したら、前の待ちを残さない'
-# 許可がすぐに下りると、解けたあとに、前のモデル呼び出しと許可要求の hook が続けて届く
+# If the permission is given at once, the hooks of the previous model call and of the permission request arrive after it is resolved
 $script:State = @{}
 $null = Update-CodexState @($cli) $t0
 $entry = $script:State['codex:t1']
@@ -4466,7 +4466,7 @@ Assert-Equal (Update-CodexState @($late) $t0.AddSeconds(8)) $false '解けた許
 Assert-Equal $entry.Status 'busy' '解けた許可要求で、実行中から戻さない'
 $script:State = @{}
 
-# 利用上限などのエラーでターンが終わると、Codex は Stop の hook を動かさない。共有デーモンの systemError で知る（D-242）
+# When a turn ends with an error, such as a usage limit, Codex does not run the Stop hook. systemError of the shared daemon tells (D-242)
 function Send-TestThreadType {
     param($Client, [datetime]$Now, [string]$Type)
     Request-CodexRefresh $Client $Now
@@ -4498,7 +4498,7 @@ Disconnect-CodexDaemon
 Assert-Equal $entry.Status 'error' '切れても、終わったターンを実行中に戻さない'
 Assert-Equal (Update-CodexState @((New-TurnRecord 2 'a')) $t0.AddSeconds(6)) $false 'エラーより前の hook が遅れて届いても通知しない'
 Assert-Equal "$($entry.Status)|$($entry.Unread)" 'error|False' 'エラーより前の hook で、エラーを消さない'
-# 上限のまま次のプロンプトを送り、すぐにまた止まる。モデル呼び出しの hook は、エラーのあとに届く
+# The next prompt is sent while still at the limit, and it stops again at once. The hook of the model call arrives after the error
 $null = Update-CodexState @((New-TurnRecord 20 'b')) $t0.AddSeconds(22)
 Assert-Equal "$($entry.Status)|$($entry.Unread)" 'busy|False' '次のプロンプトで実行中に戻す'
 Assert-True (Send-TestThreadType $client $t0.AddSeconds(23) 'systemError').Alert '次のターンのエラーは、もう一度通知する'
@@ -4508,7 +4508,7 @@ $asked = New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(22)) -Wai
 $asked.Turn = 'b'
 Assert-Equal (Update-CodexState @($asked) $t0.AddSeconds(25)) $false 'エラーより前の許可要求の hook が遅れて届いても通知しない'
 Assert-Equal "$($entry.Status)|$(Get-StatusLabel $entry)" 'error|エラー' 'エラーより前の許可要求の hook で、エラーを消さない'
-# 進行中のターンへの割り込みを断ったときなどは、ターンが続いていても systemError になる。進んだと分かったら、そのターンでは使わない
+# When it refuses to interrupt a turn in progress and so on, it is systemError although the turn goes on. Once it is known to have gone on, it is not used for that turn
 $null = Update-CodexState @((New-TurnRecord 30 'b')) $t0.AddSeconds(32)
 Assert-Equal $entry.Status 'busy' '同じターンが進んだら、エラーを取り消す'
 $r = Send-TestThreadType $client $t0.AddSeconds(33) 'systemError'
@@ -4520,7 +4520,7 @@ $null = Update-CodexState @((New-TurnRecord 50 'c')) $t0.AddSeconds(52)
 Assert-True (Send-TestThreadType $client $t0.AddSeconds(53) 'systemError').Alert 'その次のターンのエラーは通知する'
 Assert-Equal (Update-CodexState @((New-TurnRecord 51 'c' 'idle' -Done)) $t0.AddSeconds(54)) $true 'エラーのあとに完了が届いたら、完了にする'
 Assert-Equal (Get-StatusLabel $entry) '完了' '完了の hook は、起動した時刻によらず使う'
-# 待ちを補っているあいだに止まる
+# It stops while a wait is shown
 $script:State = @{}
 $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0.AddSeconds(3)
 $entry = $script:State['codex:t1']
@@ -4535,7 +4535,7 @@ $moved = New-TurnRecord 5 'a'
 $moved.HostStart = 88
 $null = Update-CodexState @($moved) $t0.AddSeconds(10)
 Assert-Equal $entry.Status 'busy' '再開先のプロセスの hook なら、時刻によらず実行中にする'
-# サブエージェントの許可要求。「許可を待っている」の印は、デーモンではサブエージェントのスレッドに付くので、親の状態では解けたと分からない
+# Permission requests of subagents. In the daemon, the mark "waiting for permission" is on the thread of the subagent, so the state of the parent does not tell when it is resolved
 function New-AskRecord {
     param([int]$Sec, [string]$Kind = 'daemon', [switch]$Agent)
     $record = New-CodexRecord 't1' 'waiting' (Get-TestTicks $t0.AddSeconds($Sec)) -WaitingFor 'permission prompt' -Kind $Kind
@@ -4555,7 +4555,7 @@ $r = Send-TestDaemonStatus $client $t0.AddSeconds(7)
 Assert-Equal "$($r.Alert)|$(Get-StatusLabel $entry)" 'False|許可要求' '親の質問に答えたら、サブエージェントの許可要求に戻す'
 Assert-Equal "$(Update-CodexState @((New-TurnRecord 8 'a')) $t0.AddSeconds(9))|$(Get-StatusLabel $entry)" 'False|実行中' '親が進んだら、実行中に戻す'
 Assert-Equal "$((Send-TestDaemonStatus $client $t0.AddSeconds(10)).Changed)|$(Get-StatusLabel $entry)" 'False|実行中' '親が進んだあとは、ふだんどおりに扱う'
-# 親の許可待ちが出ているあいだと、解けたあとに届いたとき
+# While the parent's own wait for permission is shown, and when it arrives after that is resolved
 $script:State = @{}
 $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
 $entry = $script:State['codex:t1']
@@ -4568,16 +4568,16 @@ $entry = $script:State['codex:t1']
 $null = Send-TestApproval $client $t0.AddSeconds(3)
 $null = Send-TestDaemonStatus $client $t0.AddSeconds(6)
 Assert-Equal (Update-CodexState @((New-AskRecord 5 -Agent)) $t0.AddSeconds(7)) $true '親の許可待ちが解けても、サブエージェントの許可要求は解けたことにしない'
-# 待機や読み込みなしは、エラーにしない
+# Idle and not loaded are not errors
 foreach ($type in 'idle', 'notLoaded') {
     $script:State = @{}
     $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
     $r = Send-TestThreadType $client $t0.AddSeconds(2) $type
     Assert-Equal "$($r.Alert)|$($script:State['codex:t1'].Status)" 'False|busy' "${type}: 完了は hook に任せる"
 }
-# Codex は、自動のレビューに回す許可でも PermissionRequest の hook を動かす。連携がオンなら、デーモンに確かめてから知らせる（D-244）
+# Codex also runs the PermissionRequest hook for permissions that go to an automatic review. With the shared daemon on, ask it before announcing (D-244)
 function Start-TestHold {
-    # 実行中のセッションに、許可要求の hook が届いて、預かったところまで進める
+    # Goes on to where the hook of a permission request arrives for a running session and is held back
     $script:State = @{}
     $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
     $held = Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(4) -HoldApproval
@@ -4644,7 +4644,7 @@ $script:State = @{}
 $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
 $null = Send-TestApproval $client $t0.AddSeconds(3)
 Assert-Equal "$(Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(4) -HoldApproval)|$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Get-StatusLabel $script:State['codex:t1'])" 'False|False|許可待ち' 'デーモンが先に知らせた許可待ちは、預からない'
-# 待っていないと答えたあとで切れても、知らせない
+# If the connection is lost after the answer that it is not waiting, it is not announced
 $null = Start-TestHold
 $entry = $script:State['codex:t1']
 $null = Send-TestDaemonStatus $client $t0.AddSeconds(5)
@@ -4652,20 +4652,20 @@ Disconnect-CodexDaemon
 Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(20))|$(Get-StatusLabel $entry)|$($null -eq $entry.HookSnapshot)" 'False|実行中|True' '待っていないと分かったあとで切れても、知らせない'
 $null = Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(21) -HoldApproval
 Assert-Equal "$($entry.WaitingFor)|$(Get-StatusLabel $entry)" '|実行中' '同じ記録を読み直しても、預かった状態を崩さない'
-# あとから本当に待ったときは、切れたら hook の許可要求に戻す
+# If it really waits later, losing the connection goes back to the permission request of the hook
 $null = Send-TestApproval $client $t0.AddSeconds(22)
 Disconnect-CodexDaemon
 Assert-Equal (Get-StatusLabel $entry) '許可要求' 'あとから確かめた許可待ちも、切れたら許可要求に戻す'
-# ターンが終わっていれば（idle）、利用者を待っていない。完了は hook に任せる
+# If the turn has ended (idle), it is not waiting for the user. Finishing is left to the hook
 $null = Start-TestHold
 $null = Send-TestThreadType $client $t0.AddSeconds(5) 'idle'
 Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(20)) $false 'ターンが終わっていれば、許可要求を知らせない'
-# 答えがないので知らせたあとで、答えが届いた
+# The answer arrived after it was announced because there was none
 $null = Start-TestHold
 $entry = $script:State['codex:t1']
 $null = Resolve-CodexHolds $t0.AddSeconds(9)
 Assert-Equal "$((Send-TestApproval $client $t0.AddSeconds(10)).Alert)|$(Get-StatusLabel $entry)" 'False|許可待ち' '知らせたあとで確かめられても、2 回知らせない'
-# 預かる前に送った照会の答えは使わない
+# The answer to a query that was sent before it was held back is not used
 $script:State = @{}
 $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
 Request-CodexRefresh $client $t0.AddSeconds(3)
@@ -4673,11 +4673,11 @@ $req = ConvertFrom-Json (Read-Outbox $client)[0].Text
 $null = Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(4) -HoldApproval
 $null = Invoke-CodexMessage $client (New-ThreadResult $req.id 't1' 'active' @()) $t0.AddSeconds(5)
 Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(9)) $true '預かる前の照会の答えでは、待っていないことにしない'
-# 続けて届いても、待つ時間を延ばさない
+# More requests in a row do not make the wait longer
 $null = Start-TestHold
 $null = Update-CodexState @((New-AskRecord 6)) $t0.AddSeconds(8) -HoldApproval
 Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(9)) $true '次の許可要求が続いても、5 秒を超えて預からない'
-# もう待ちを出しているときは、確かめるまで消さない
+# If the wait is already shown, it stays until it is confirmed
 $null = Update-CodexState @((New-AskRecord 12)) $t0.AddSeconds(14) -HoldApproval
 $entry = $script:State['codex:t1']
 Assert-Equal (Get-StatusLabel $entry) '許可要求' '出している許可要求を、確かめるあいだ消さない'
@@ -4685,7 +4685,7 @@ Assert-Equal "$((Send-TestApproval $client $t0.AddSeconds(15)).Alert)|$(Get-Stat
 $null = Update-CodexState @((New-AskRecord 22)) $t0.AddSeconds(24) -HoldApproval
 $r = Send-TestDaemonStatus $client $t0.AddSeconds(25)
 Assert-Equal "$($r.Changed)|$($r.Alert)|$(Get-StatusLabel $entry)" 'True|False|実行中' '次の要求が自動のレビューなら、出していた許可待ちを消す'
-# 質問待ちのあいだに届いたとき
+# When it arrives while waiting for an answer
 $script:State = @{}
 $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
 $entry = $script:State['codex:t1']
@@ -4694,7 +4694,7 @@ $null = Update-CodexState @((New-AskRecord 3)) $t0.AddSeconds(5) -HoldApproval
 Assert-Equal (Get-StatusLabel $entry) '質問待ち' '預かるあいだも、質問待ちを残す'
 $r = Send-TestDaemonStatus $client $t0.AddSeconds(6) @('waitingOnUserInput')
 Assert-Equal "$($r.Alert)|$(Resolve-CodexHolds $t0.AddSeconds(20))|$(Get-StatusLabel $entry)" 'False|False|質問待ち' '質問待ちのままなら、もう一度知らせない'
-# サブエージェントの許可要求は、親の状態では確かめられない
+# A permission request of a subagent cannot be confirmed with the state of the parent
 $script:State = @{}
 $null = Update-CodexState @((New-TurnRecord 1 'a')) $t0
 $entry = $script:State['codex:t1']
@@ -4710,10 +4710,10 @@ foreach ($kind in 'vscode', 'terminal') {
 }
 $script:State = @{}
 Assert-Equal (Update-CodexState @((New-AskRecord 2)) $t0.AddSeconds(4)) $true '連携がオフなら、すぐに知らせる'
-# サブエージェントの許可要求。hook は親のセッションの ID で届くが、「許可を待っている」の印は、サブエージェントのスレッドに付く。
-# 連携がオンなら、サブエージェントのスレッドに尋ねてから知らせる（D-261）
+# Permission requests of subagents. The hook arrives with the ID of the parent session, but the mark "waiting for permission" is on the thread of the subagent.
+# With the shared daemon on, ask about the thread of the subagent before announcing (D-261)
 function New-ChildRecord {
-    # 親が $Parent 秒に進み、$Asks（スレッドの ID -> 秒）のサブエージェントが許可を求めた記録
+    # A record in which the parent went on at $Parent seconds and the subagents in $Asks (thread ID -> seconds) asked for permission
     param([int]$Parent, [hashtable]$Asks = @{}, [string]$Status = 'busy', [switch]$Done, [string]$Kind = 'daemon', [string]$WaitingFor = '')
     $record = New-CodexRecord 't1' $Status (Get-TestTicks $t0.AddSeconds($Parent)) -Done:$Done -Kind $Kind -WaitingFor $WaitingFor
     $list = [ordered]@{}
@@ -4722,7 +4722,7 @@ function New-ChildRecord {
     return ConvertTo-CodexSession $record
 }
 function Send-TestThreads {
-    # デーモンに尋ね、スレッドごとに答える（$Answers。スレッドの ID -> 印の配列か、active 以外の種類。error は読めない）。親は、書かなければ動いている
+    # Asks the daemon, and answers for each thread ($Answers. Thread ID -> an array of marks, or a type other than active. error means that it cannot be read). The parent is running unless it is given
     param([int]$Sec, [hashtable]$Answers = @{}, $Client = $script:ChildClient)
     $now = $t0.AddSeconds($Sec)
     Request-CodexRefresh $Client $now
@@ -4744,7 +4744,7 @@ function Send-TestThreads {
     return $sum
 }
 function Start-TestChild {
-    # 実行中の親に、サブエージェントの許可要求（2 秒）が届いたところまで進める（4 秒）
+    # Goes on to where the permission request of a subagent (at 2 seconds) arrives for a running parent (at 4 seconds)
     param([switch]$NoHold)
     $script:State = @{}
     $script:ChildClient = New-CodexClient '1'
@@ -4762,7 +4762,7 @@ Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(30))|$(Update-CodexState @((Ne
 $r = Send-TestThreads 61 $waiting
 Assert-Equal "$($r.Alert)|$($r.Changed)|$(Get-StatusLabel $Child)" 'True|True|許可待ち' 'あとから本当の許可待ちになれば、知らせる'
 
-# 本当に待っているとき
+# When it is really waiting
 $null = Start-TestChild
 $r = Send-TestThreads 5 $waiting
 $notice = Get-AlertNotice -Entries @($Child) -Now $t0.AddSeconds(5)
@@ -4771,16 +4771,16 @@ Assert-Equal "$((Send-TestThreads 6 $waiting).Alert)|$(Resolve-CodexHolds $t0.Ad
 Assert-Equal "$(Update-CodexState @((New-ChildRecord 7 @{ child = 2 })) $t0.AddSeconds(9) -HoldApproval)|$(Get-StatusLabel $Child)" 'False|許可待ち' '待っているあいだに親が進んでも、待ちを消さず、知らせ直さない'
 $r = Send-TestThreads 10
 Assert-Equal "$($r.Alert)|$($r.Changed)|$(Get-StatusLabel $Child)|$($Child.Unread)" 'False|True|実行中|False' '許可したら、親の状態に戻す'
-# 次の要求を、デーモンが hook より先に見つける
+# The daemon finds the next request before the hook
 $r = Send-TestThreads 15 $waiting
 Assert-Equal "$($r.Alert)|$(Update-CodexState @((New-ChildRecord 7 @{ child = 14 })) $t0.AddSeconds(16) -HoldApproval)|$((Send-TestThreads 17 $waiting).Alert)|$(Resolve-CodexHolds $t0.AddSeconds(30))" 'True|False|False|False' '次の要求は知らせ、同じ要求の hook があとから届いても、もう一度知らせない'
 
-# 続けて届いても、待つ時間を延ばさない
+# More requests in a row do not make the wait longer
 $null = Start-TestChild
 $null = Update-CodexState @((New-ChildRecord 1 @{ child = 6 })) $t0.AddSeconds(8) -HoldApproval
 Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(8))|$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Resolve-CodexHolds $t0.AddSeconds(13))" 'False|True|False' '同じサブエージェントの次の要求が続いても、5 秒を超えて預からない'
 
-# 答えがないとき、切れたとき、読めないとき
+# Without an answer, after losing the connection, and when it cannot be read
 $null = Start-TestChild
 Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Get-StatusLabel $Child)|$($Child.AlertAt -eq $t0.AddSeconds(9))|$(Resolve-CodexHolds $t0.AddSeconds(10))" 'True|許可要求|True|False' '答えがなければ、hook のとおりに 1 回だけ知らせる'
 Assert-Equal "$((Send-TestThreads 11 $waiting).Alert)|$(Get-StatusLabel $Child)|$($Child.Since -eq $t0.AddSeconds(9))" 'False|許可待ち|True' '知らせたあとで確かめられても、2 回知らせない'
@@ -4804,7 +4804,7 @@ foreach ($type in 'idle', 'notLoaded') {
     $null = Start-TestChild
     Assert-Equal "$((Send-TestThreads 5 @{ child = $type }).Alert)|$(Resolve-CodexHolds $t0.AddSeconds(20))|$((Send-TestThreads 21 $waiting).Alert)" 'False|False|True' "止まっていれば知らせず、あとから待ちになれば知らせる（$type）"
 }
-# 確かめたあとで切れて、つなぎ直す。確認済みも保つ
+# The connection is lost after it was confirmed, and is made again. Seen is kept too
 foreach ($moved in $false, $true) {
     $null = Start-TestChild
     $null = Send-TestThreads 5 $waiting
@@ -4819,10 +4819,10 @@ foreach ($moved in $false, $true) {
     $expected = if ($moved) { '実行中' } else { '許可要求（確認済み）' }
     Assert-Equal "$mark|$off|$($again.Alert)|$(Get-StatusLabel $Child)" "許可待ち（確認済み）|$expected|False|False|許可待ち（確認済み）" "確かめたあとで切れたら hook のとおりに戻し、つなぎ直しても知らせ直さない（親が進んだ: $moved）"
 }
-# つなげないあいだに知らせたあとで、つながった
+# Connected after it was announced without a connection
 Assert-Equal "$(Start-TestChild -NoHold)|$(Get-StatusLabel $Child)|$((Send-TestThreads 6 $waiting).Alert)|$(Get-StatusLabel $Child)" 'True|許可要求|False|許可待ち' 'つなげないあいだに知らせた要求は、つながっても知らせ直さない'
 
-# 2 つのサブエージェント
+# Two subagents
 $null = Start-TestChild
 $null = Send-TestThreads 5 $waiting
 $both = @{ child = @('waitingOnApproval'); child2 = @('waitingOnApproval') }
@@ -4832,7 +4832,7 @@ Assert-Equal "$held|$($r.Asked)|$($r.Alert)|$($Child.Since -eq $t0.AddSeconds(9)
 $r = Send-TestThreads 11 @{ child2 = @('waitingOnApproval') }
 Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)|$((Send-TestThreads 12).Changed)|$(Get-StatusLabel $Child)" 'False|許可待ち|True|実行中' '片方を許可しても、もう片方が待っていれば残す'
 
-# 親が終わっているとき。親を実行中にせず、つないだままにもしない
+# When the parent has finished. The parent does not become running, and the connection does not stay open
 $null = Start-TestChild
 Assert-True (Update-CodexState @((New-ChildRecord 6 -Status 'idle' -Done)) $t0.AddSeconds(8) -HoldApproval) '確かめる前に親が終わったら、完了を知らせる'
 Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(20))|$(Get-StatusLabel $Child)|$(@(Get-CodexDaemonEntries).Count)" 'False|完了|0' '終わったあとに、前の許可要求を知らせない'
@@ -4857,7 +4857,7 @@ $null = Update-CodexState @((New-ChildRecord 6 @{ child = 41 } -Status 'idle' -D
 Disconnect-CodexDaemon
 Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(44)) $true '親が終わっていても、切れたら、確かめる前の許可要求を知らせる'
 
-# 親の待ちとエラーを見落とさない（D-244）
+# Does not miss waits and errors of the parent (D-244)
 $null = Start-TestChild
 $null = Send-TestThreads 5 $waiting
 $r = Send-TestThreads 6 @{ child = @('waitingOnApproval'); t1 = @('waitingOnUserInput') }
@@ -4880,7 +4880,7 @@ Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)|$((Get-AlertNotice -Entries 
 $null = Send-TestThreads 7 @{ t1 = @('waitingOnUserInput') }
 Assert-Equal "$(Get-StatusLabel $Child)|$($Child.Since -eq $t0.AddSeconds(5))" '質問待ち|True' 'サブエージェントの許可が済んだら、親の質問待ちに戻す'
 
-# 求める前に送った照会の答えは使わない。状態が変わった知らせが来たら、尋ね直す
+# The answer to a query that was sent before the request is not used. When a change of the state is announced, it asks again
 $null = Start-TestChild
 $null = Send-TestThreads 5
 Request-CodexRefresh $ChildClient $t0.AddSeconds(6)
@@ -4896,7 +4896,7 @@ $null = Invoke-CodexMessage $ChildClient '{"method":"thread/status/changed","par
 Request-CodexRefresh $ChildClient $t0.AddSeconds(7) -NewOnly
 Assert-Equal "$quiet|$((ConvertFrom-Json (Read-Outbox $ChildClient)[0].Text).params.threadId)" '0|child' 'サブエージェントの状態が変わったら、そのスレッドだけを尋ね直す'
 
-# andon を起動し直したとき（記録だけがある）
+# When andon was restarted (there are only the records)
 $script:State = @{}
 $held = Update-CodexState @((New-ChildRecord 1 @{ child = 2 })) $t0.AddSeconds(50) -HoldApproval
 $Child = $script:State['codex:t1']
@@ -4908,7 +4908,7 @@ $script:ChildClient = New-CodexClient '1'
 $ChildClient.Phase = 'Ready'
 Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(60))|$((Send-TestThreads 61 $waiting).Alert)" 'False|True' '求めたあとに親が進んでいれば、デーモンが待ちと答えたときだけ知らせる'
 
-# 連携がオフか、共有デーモンでないとき。hook だけで決める
+# When the shared daemon option is off, or it is not the shared daemon. Only the hook decides
 foreach ($kind in 'daemon', 'vscode', 'terminal') {
     $script:State = @{}
     $hold = $kind -ne 'daemon'
@@ -4921,7 +4921,7 @@ foreach ($kind in 'daemon', 'vscode', 'terminal') {
     $null = Update-CodexState @((New-ChildRecord 9 @{ child = 6 } -Kind $kind)) $t0.AddSeconds(10) -HoldApproval:$hold
     Assert-Equal "$(Get-StatusLabel $Child)|$($Child.Unread)" '実行中|False' "${kind}: 親が進んだら消す"
 }
-# 確かめられる見込みがあるときだけ、預かる
+# Held back only if it is likely to be confirmed
 $script:NextDaemonTry = [datetime]::MinValue
 $script:UseDaemon = $false
 Assert-Equal (Test-CodexHoldReady $t0) $false '連携がオフなら、預からない'
@@ -4931,7 +4931,7 @@ $script:NextDaemonTry = $t0.AddSeconds(20)
 Assert-Equal (Test-CodexHoldReady $t0) $false 'つなぎ直すまで間があれば、預からない'
 $script:UseDaemon = $false
 $script:NextDaemonTry = [datetime]::MinValue
-# 配線。Update-Codex は境目より後ろにあるので、文を読み込んで、本物の記録のファイルで動かす
+# How it is connected. Update-Codex is after the boundary, so load its text and run it with real record files
 $holdDir = Join-Path ([IO.Path]::GetTempPath()) ('andon-hold-' + [guid]::NewGuid().ToString('N'))
 try {
     $null = New-Item -ItemType Directory -Path $holdDir
@@ -4949,7 +4949,7 @@ try {
         [IO.File]::WriteAllText((Join-Path $holdDir 't1.json'), (ConvertTo-Json $record), (New-Object Text.UTF8Encoding($false)))
         $r = Update-Codex -Now $wall
         Assert-Equal "$($r.Alert)|$(Get-StatusLabel $script:State['codex:t1'])" $(if ($on) { 'False|実行中' } else { 'True|許可要求' }) "Update-Codex は、連携の設定に合わせて預かる（$on）"
-        # サブエージェントの分は、本物の hook が書いた記録を通して確かめる
+        # For subagents, check with records that the real hook wrote
         $record.At = Get-TestTicks $wall.AddHours(-25)
         $kept = foreach ($hours in 1, 25) {
             $record | Add-Member -Force -NotePropertyName AgentAsks -NotePropertyValue ([pscustomobject]@{ child = (Get-TestTicks $wall.AddHours(-$hours)) })
@@ -4987,8 +4987,8 @@ if ($holdCall.Count -eq 1) {
     Assert-True ($try.Extent.Text -match 'Invoke-Alert') '預かりの片付けで、知らせる'
 }
 $script:State = @{}
-# 本物のパイプで、最後までやり取りする。Windows PowerShell 5.1 の FileStream は、書いたものを溜めて送らないことがあり、
-# MemoryStream のテストでは気付けない。proxy の代わりに、決まった答えを返すスクリプトを動かす
+# Goes through the whole exchange with a real pipe. The FileStream of Windows PowerShell 5.1 can keep what was written without sending it,
+# which a test with MemoryStream would not notice. Instead of the proxy, a script returns fixed answers
 $pipeDir = Join-Path ([IO.Path]::GetTempPath()) ('andon-pipe-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $pipeDir
 try {
@@ -5020,7 +5020,7 @@ try {
     finally { Stop-CodexConnection -Connection $conn }
 }
 finally { Remove-Item -LiteralPath $pipeDir -Recurse -Force -ErrorAction SilentlyContinue }
-# Claude Code と Orca の、知らない状態の error は、これまでどおり知らせない
+# An unknown state "error" of Claude Code and Orca is not announced, as before
 $script:State = @{}
 Assert-Equal (Update-SessionState -Sessions @((New-Session 1 'error')) -Now $t0) $false 'Claude の知らない状態は通知しない'
 Assert-Equal "$(Get-Rank $script:State['1'])|$(Get-StatusLabel $script:State['1'])" '3|error' 'Claude の知らない状態は、そのまま出す'
@@ -5032,7 +5032,7 @@ Assert-Equal (ConvertTo-CodexSession (New-CodexRecord 't1' 'busy' 1)).Turn 't' '
 $script:State = @{}
 
 Write-Host '== Orca のリモートのセッション（D-141、D-143、D-145、D-147）'
-# 例の値は作りもの。ペアリング先の ID、区画、パス、名前に、実在のものを書かない
+# The values are made up. Do not write real server IDs, panes, paths or names
 $envA = '11111111-2222-3333-4444-555555555555'
 $envB = 'env-b'
 function New-OrcaAgent {
@@ -5222,11 +5222,11 @@ Assert-Equal ((ConvertFrom-OrcaRemoteSetting "$envA; env-b ;bad id;;$envA") -joi
 Assert-Equal "$((ConvertFrom-OrcaRemoteSetting $null).Count)|$((ConvertFrom-OrcaRemoteSetting 5).Count)|$((ConvertFrom-OrcaRemoteSetting '').Count)|$((ConvertFrom-OrcaRemoteSetting ((1..20 | ForEach-Object { "e$_" }) -join ';')).Count)" '0|0|0|16' '文字でない、空なら 0 個。16 個まで'
 
 # ---------------------------------------------------------------------------
-# デバイス表示（devices/ と andon-device-bridge.ps1）のテスト。名前がぶつからないよう、別のプロセスで動かす。
-# 子のプロセスは、時間を限って待ち、過ぎたら子孫ごと止める。テストの中からテストを起動し直すことはしない
-# （環境変数 ANDON_TEST_CHILD が付いた子では、子を起動しない）
+# The tests of external devices (devices/ and andon-device-bridge.ps1). They run in another process, so that names do not collide.
+# Child processes have a time limit, and after that they are stopped with their descendants. The tests never start themselves again
+# (a child with the environment variable ANDON_TEST_CHILD does not start children)
 function Invoke-TestChild {
-    <# 子のプロセスを動かし、@{ Exit; Output } を返す。TimeoutSec を過ぎたら子孫ごと止め、Exit は -1 #>
+    <# Runs a child process and returns @{ Exit; Output }. After TimeoutSec, stops it with its descendants, and Exit is -1 #>
     param([string]$FilePath, [string[]]$ArgumentList, [int]$TimeoutSec = 300)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
@@ -5261,8 +5261,8 @@ if ($bridge.Exit -ne 0) { $bridge.Output -split "`r?`n" | ForEach-Object { Write
 Assert-Equal $bridge.Exit 0 'ブリッジのテストが通る'
 
 Write-Host '== デバイス表示: 端末のプログラム（devices/tests/test_model.py）'
-# Python は、手元に無ければ飛ばす。CI（GITHUB_ACTIONS）では、無ければ失敗にする（黙って飛ばさない）。
-# Windows の python.exe は、入っていなくても Microsoft Store を開く入口のことがあるので、動かして版を確かめる
+# Skipped if there is no Python on this PC. In CI (GITHUB_ACTIONS), it is a failure (it is not skipped silently).
+# python.exe in Windows can be a link that opens the Microsoft Store when Python is not installed, so run it and check the version
 $python = $null
 foreach ($name in 'python', 'py') {
     $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -5289,7 +5289,7 @@ Write-Host '== Claude Code の hook（andon-claude-hook.ps1）: settings.json �
 . (Join-Path $root 'andon-claude-hook.ps1')
 $chScript = 'C:\Users\placeholder\日本語\andon\andon-claude-hook.ps1'
 $chPs = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
-# ほかのアプリの hook、空の配列とオブジェクト、要素が 1 つの配列、日本語、日付の形の文字、引用符や括弧を含む文字のある設定
+# Settings with hooks of other apps, empty arrays and objects, an array with one element, Japanese, text in the form of a date, and text with quotes and brackets
 $chUser = @'
 {
   "model": "x",
@@ -5337,7 +5337,7 @@ Assert-Equal "$(Test-AndonClaudeHooks $chEmpty -ScriptPath $chScript)|$(@((Conve
 $chLine = Add-AndonClaudeHooks -Json '{"a":1}' -ScriptPath $chScript -PowerShellPath $chPs
 Assert-Equal "$((ConvertFrom-Json $chLine).a)|$(Test-AndonClaudeHooks $chLine)" '1|True' 'hooks のない 1 行の設定にも足せる'
 Assert-Equal (Remove-AndonClaudeHooks $chLine) "{`"a`":1,`n  `"hooks`": {}}" 'hooks のなかった設定から外すと、andon が作った空の hooks だけが残る（ほかの文字は変わらない）'
-# andon の hook が、ほかの hook と同じ組にあるとき、組の先頭にあるとき
+# When andon's hook is in the same group as another hook, and when it is at the start of a group
 $chShared = '{"hooks":{"PreCompact":[{"hooks":[{"command":"a"},{"command":"x andon-claude-hook.ps1"},{"command":"b"}]}]}}'
 Assert-Equal (Remove-AndonClaudeHooks $chShared) '{"hooks":{"PreCompact":[{"hooks":[{"command":"a"},{"command":"b"}]}]}}' '同じ組にほかの hook があれば、andon の hook だけを外す'
 $chFirst = '{"hooks":{"PreCompact":[{"hooks":[{"args":["andon-claude-hook.ps1"]}]}, {"hooks":[{"command":"b"}]}],"Stop":[]}}'
@@ -5414,7 +5414,7 @@ try {
     Assert-Equal (Read-AndonClaudeCompactions -Dir (Join-Path $chTmp 'nothing') -Now $chNow).Count 0 '記録のフォルダがなければ、空の表'
     Assert-Equal @(Get-ChildItem -LiteralPath $chState -Filter '*.tmp').Count 0 '一時ファイルを残さない'
 
-    # 本物の子プロセスとして動かす（Claude Code と同じく、標準入力に JSON を渡す）。何も出力せず、終了コード 0 で、記録を書く
+    # Runs it as a real child process (with JSON on standard input, as Claude Code does). It prints nothing, exits with 0, and writes the record
     $savedLocal = $env:LOCALAPPDATA
     $savedEncoding = $OutputEncoding
     try {
@@ -5438,8 +5438,8 @@ finally { Remove-Item -LiteralPath $chTmp -Recurse -Force -ErrorAction SilentlyC
 Write-Host '== Update-SessionState: 会話の圧縮だけの実行中は、完了にしない（D-258）'
 $c0 = Get-Date '2026-05-01T10:00:00'
 function Step-Compact {
-    <# $At 秒の時点で、セッション 1（ID は sid-1）が $Status だったとして取り込む。$Pre と $Post は、圧縮の記録の時刻（秒。なければ記録なし）。
-       戻り値は「新しく知らせるか|状態|未読か|経過の起点（秒）」 #>
+    <# Takes in session 1 (with the ID sid-1) as $Status at $At seconds. $Pre and $Post are the times of the record of a compaction (in seconds. No record without them).
+       Returns "whether to announce something new|state|unread|start of the elapsed time (seconds)" #>
     param([double]$At, [string]$Status, $Pre = $null, $Post = $null, [string]$RecordId = 'sid-1')
     $table = @{}
     if ($null -ne $Pre) {
@@ -5495,7 +5495,7 @@ Set-EntrySeen -Entry $script:State['1']
 Assert-Equal (Step-Compact 40 'busy' -Pre 29) 'False|idle|False|20' '圧縮のあいだに既読にした完了を、次の取り直しで未読に戻さない'
 Assert-Equal (Step-Compact 62 'idle' -Pre 29 -Post 61) 'False|idle|False|20' '圧縮のあいだに既読にした完了は、圧縮が終わっても既読のまま'
 
-# 迷ったら知らせる
+# When in doubt, announce it
 $script:State = @{}
 [void](Step-Compact 0 'idle')
 Assert-Equal (Step-Compact 10 'busy' -Pre 10) 'False|idle|False|null' 'プロンプトを送ってすぐ圧縮が始まったターンも、圧縮のあいだは待機のまま見える'
@@ -5551,7 +5551,7 @@ $compactSession.status = 'busy'
 $compactSession.status = 'idle'
 Assert-Equal "$(Update-SessionState -Sessions @($compactSession) -Now $c0.AddSeconds(42))|$($script:State['1'].Unread)" 'True|True' '記録を渡さなければ（hook を足していなければ）、これまでどおり完了として知らせる'
 
-# 裏のシェルだけが動いているセッションと、待ちのセッション
+# Sessions with only background shells, and waiting sessions
 $script:State = @{}
 [void](Step-Compact 0 'shell')
 Assert-Equal (Step-Compact 10 'busy' -Pre 9) 'False|shell|False|null' 'shell のセッションが圧縮されても、shell のまま見せる'
@@ -5619,7 +5619,7 @@ Assert-True ((Get-AndonFunctionText 'Set-AllRead') -match 'Test-EntryAsking \$e\
 Assert-True ((Get-AndonText 'claude.compactAsk' -Language 'ja').Contains('圧縮のきっかけ') -and (Get-AndonText 'claude.compactAsk' -Language 'en').Contains('whether it was manual or automatic')) '確かめる画面に、きっかけも書くと示す'
 # ---------------------------------------------------------------------------
 Write-Host '== リミット（D-259、D-260）: 答えを読む'
-# 例の値は作りもの。本物の claude と codex は起動しない
+# The values are made up. The real claude and codex are not started
 $lmUtc = [datetime]::SpecifyKind([datetime]'2026-01-05T03:30:00', [DateTimeKind]::Utc)
 $lmLocal = $lmUtc.ToLocalTime()
 $lmEpoch = ([DateTimeOffset]$lmUtc).ToUnixTimeSeconds()
@@ -5709,7 +5709,7 @@ Set-LimitResult -State $lm -Windows $lmWindows -Now $lmNow
 Assert-Equal "$(Format-LimitSegments $lm)|$($lm.Failures)|$(($lm.Next - $lmNow).TotalSeconds)" '5h 9%/0[2h30m] 7d 95%/2[2d0h]|0|300' '取れたら、使用率、色の段階、リセットまでの残り時間を出し、5 分後に聞く'
 Assert-Equal (Format-LimitSegments $lm $lmNow.AddMinutes(151)) '5h 9%/0 7d 95%/2[1d21h]' '時間がたつと残り時間が減り、リセットの時刻を過ぎた枠には出さない'
 Assert-Equal (@('5.22:10:00', '1.00:00:00', '23:59:59', '01:00:00', '00:59:59', '00:00:20' | ForEach-Object { "$(Format-LimitRest ([TimeSpan]$_)) $(Format-LimitRest ([TimeSpan]$_) -Short)" }) -join ',') '5日22時間 5d 22h,1日0時間 1d 0h,23時間59分 23h 59m,1時間0分 1h 0m,59分 59m,1分 1m' '残り時間の書き方'
-# 古い値（claude が、サーバーに断られて、前に取っておいた値で答えたとき）
+# Old values (when the server refused claude, and it answered with values it had read earlier)
 $lmOld = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
 $lmOldWindows = @((New-TestWindow '5h' '5 時間' 1 $lmNow.AddHours(4)), (New-TestWindow 'Model A' '週（Model A）' 13 $lmNow.AddDays(2)))
 Set-LimitResult -State $lmOld -Windows $lmOldWindows -Stale -Now $lmNow
@@ -5744,7 +5744,7 @@ Write-Host '== リミット: 本物のパイプで、起動から片付けまで
 $lmDir = Join-Path ([IO.Path]::GetTempPath()) ('andon-limit-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $lmDir
 try {
-    # 1 行読むごとに、決まった行を返す。codex は、標準入力が閉じたら答える前に終わる（本物で見た動き）
+    # Returns fixed lines for each line it reads. codex exits before answering when its standard input is closed (as seen with the real one)
     [IO.File]::WriteAllText((Join-Path $lmDir 'claude.ps1'), (@(
                 '$line = [Console]::In.ReadLine()'
                 'if ($line -cnotmatch "^\{.*get_usage") { [Console]::Out.WriteLine("bad first line"); exit 1 }'
@@ -5758,7 +5758,7 @@ try {
                 '$null = [Console]::In.ReadToEnd()'
             ) -join "`r`n"), [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText((Join-Path $lmDir 'codex.ps1'), (@(
-                '$in = New-Object IO.StreamReader([Console]::OpenStandardInput())'   # [Console]::In の ReadLineAsync は、待ってしまう
+                '$in = New-Object IO.StreamReader([Console]::OpenStandardInput())'   # ReadLineAsync of [Console]::In would wait
                 'for ($i = 0; $i -lt 3; $i++) { $null = $in.ReadLine() }'
                 '[Console]::Out.WriteLine(''{"id":1,"result":{}}'')'
                 '$rest = $in.ReadLineAsync()'
@@ -5779,7 +5779,7 @@ try {
         @{ Agent = 'codex'; Exe = 'codex.cmd'; Expected = '5h 7%/0'; Text = 'Codex: 答えを受け取るまで標準入力を閉じず、値を取るまで通る' }
         @{ Agent = 'claude'; Exe = 'quit.cmd'; Expected = '取得できません/0'; Text = '答える前に終わったら、取れなかったことにする' }
     )
-    # 待つ時間が重なるよう、同時に進める
+    # Run them side by side, so that the waits overlap
     foreach ($c in $lmCases) { $c.State = New-LimitState -Agent $c.Agent -Label 'x' -Exe (Join-Path $lmDir $c.Exe) }
     Assert-Equal "$(Update-LimitState -State $lmCases[0].State -Now (Get-Date) -Wanted $false -Start $lmStart)|$($null -eq $lmCases[0].State.Poll)" 'False|True' '隠しているあいだは、新しくは聞かない'
     foreach ($c in $lmCases) { [void](Update-LimitState -State $c.State -Now (Get-Date) -Wanted $true -Start $lmStart); $c.Process = $c.State.Poll.Process; $c.Id = $c.Process.Id; $c.Changed = $false }
@@ -5792,7 +5792,7 @@ try {
     foreach ($c in $lmCases) {
         Assert-Equal "$($c.Changed)|$(Format-LimitSegments $c.State)|$($null -eq $c.State.Poll)|$($null -eq (Get-Process -Id $c.Id -ErrorAction SilentlyContinue))" "True|$($c.Expected)|True|True" "$($c.Text)（プロセスは残らない）"
     }
-    # 答えないプロセス。時間は、渡す時刻で進める
+    # A process that does not answer. The time goes on with the time that is passed
     $lm = New-LimitState -Agent 'codex' -Label 'x' -Exe (Join-Path $lmDir 'hang.cmd')
     [void](Update-LimitState -State $lm -Now (Get-Date) -Wanted $true -Start $lmStart)
     $lmId = $lm.Poll.Process.Id
@@ -5816,18 +5816,18 @@ finally {
 }
 
 Write-Host '== リミット: 下端の行の並べ方（D-270）'
-# 枠は「名前の幅,残り時間があるか」か「note:文の幅」。すき間 6、使用率 30、残り時間 40、バーは 32〜90
+# A limit is "width of the name,whether it has a time" or "note:width of the text". Gap 6, usage 30, time 40, bar 32 to 90
 function New-TestLimitRow { param([int]$Name, [string]$Items) return [pscustomobject]@{ NameWidth = $Name; Items = @($Items -split ' ' | ForEach-Object { if ($_ -like 'note:*') { [pscustomobject]@{ Label = 0; Timed = $false; Note = [int]$_.Substring(5) } } else { $v = $_ -split ','; [pscustomobject]@{ Label = [int]$v[0]; Timed = $v[1] -eq 't'; Note = 0 } } }) } }
 function Get-TestLimitLayout { param([object[]]$Rows, [int]$Width, [switch]$Vertical) return Select-LimitLayout -Rows $Rows -Width $Width -Gap 6 -Percent 30 -Time 40 -StackLabel 30 -MinBar 32 -MaxBar 90 -Vertical:$Vertical }
 $lmRowA = New-TestLimitRow 40 '20,t 20,t 30,n'
 $lmRowB = New-TestLimitRow 36 '20,t 20,t'
 $lmBoth = @($lmRowA, $lmRowB)
-# バーのほかに要る幅。Claude の行は 40+6+90+12+90+12+60=310、Codex の行は 36+6+90+12+90=234。
-# 1 行なら 6+310+24+234+6=580 とバー 5 本、1 行ずつなら一番長い行の 6+310+6=322 とバー 3 本
+# The width needed besides the bars. The line of Claude is 40+6+90+12+90+12+60=310, and that of Codex 36+6+90+12+90=234.
+# On one line, 6+310+24+234+6=580 and 5 bars. On one line each, 6+310+6=322 of the longest line and 3 bars
 Assert-Equal (@(1030, 1029, 740, 739, 418, 417 | ForEach-Object { $r = Get-TestLimitLayout $lmBoth $_; "$($r.Kind)/$($r.Lines)/$($r.Rows[0].Cells[0].Bar)" }) -join ' ') 'line/1/90 line/1/89 line/1/32 rows/2/90 rows/2/32 stack/5/259' '入る幅なら 1 行、入らなければ 1 行ずつ、それも入らなければ枠ごとに 1 行。バーは幅に合わせて伸ばす'
 Assert-Equal (Get-TestLimitLayout $lmBoth 2000 -Vertical).Kind 'stack' '縦表示では、広くても枠ごとに 1 行'
 Assert-Equal (Get-TestLimitLayout @($lmRowB) 418).Kind 'line' 'Claude か Codex のどちらかだけなら、その行が入るかで決める'
-# 描く場所が、幅からはみ出さず、重ならない
+# The places to draw are within the width and do not overlap
 foreach ($w in 200, 300, 417, 418, 600, 739, 740, 900, 1500) {
     $r = Get-TestLimitLayout $lmBoth $w
     $bad = @(foreach ($row in $r.Rows) {
@@ -5862,7 +5862,7 @@ try {
     $form.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9)
     $script:Palette = Get-ThemePalette -Theme 'Light'
     foreach ($scale in 1, 1.5) {
-        # 画面には出さず、並べた結果だけを見る
+        # Nothing is shown on the screen. Only the result of the arrangement is checked
         $dlg = New-AndonDialog -Title (Get-AndonText 'update.title') -Text (Get-UpdatePrompt -Version '9.8.7' -CurrentVersion '9.8.6') -Yes (Get-AndonText 'update.yes') -No (Get-AndonText 'update.no')
         try {
             [void]$dlg.Handle
@@ -5882,7 +5882,7 @@ try {
         }
         finally { $dlg.Dispose() }
     }
-    # -DefaultNo: Enter と Esc のどちらでも「いいえ」。ボタンが 1 つなら、Enter と Esc のどちらでも閉じる
+    # -DefaultNo: both Enter and Esc mean "No". With one button, both Enter and Esc close it
     $scale = 1
     $dlg = New-AndonDialog -Title 'andon' -Text 'x' -Yes (Get-AndonText 'dialog.yes') -No (Get-AndonText 'dialog.no') -DefaultNo
     try { Assert-Equal "$($dlg.AcceptButton.DialogResult)|$($dlg.CancelButton.DialogResult)|$($dlg.ActiveControl.DialogResult)" 'No|No|No' '外と通信する設定などは、初めから選ばれているのを「いいえ」にする' }
@@ -5927,7 +5927,7 @@ try {
     $a = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
     $b = New-LimitState -Agent 'codex' -Label 'Codex' -Exe 'x'
     $script:LimitStates = @($a, $b)
-    # リミットの行を絵にして、枠のバーの、左から $Part の所の色を返す
+    # Draws the lines of the limits as an image, and returns the color at $Part from the left of the bar of a limit
     function Get-TestBarColor {
         param([int]$Row, [int]$Cell, [double]$Part)
         $bmp = New-Object System.Drawing.Bitmap($limitPanel.Width, $limitPanel.Height)
@@ -5954,20 +5954,20 @@ try {
             Assert-Equal $got $want "${theme}: 幅 $($c.Width) で、残りの少ない枠のバーを赤と黄に、ほかは Codex の色にし、残りは溝の色にする"
         }
     }
-    # 残量で表示は、横並びでも効く
+    # Showing what is left also works in the table layout
     $limitPanel.Width = 1000
     Update-LimitLayout -Width 1000
     $usedPixel = Get-TestBarColor 1 0 0.5
     $miRemaining.Checked = $true
     Assert-True ((Get-TestBarColor 1 0 0.5) -ne $usedPixel) '横並びでも、残量で表示にすると、40% の枠のバーが 60% まで伸びる'
     $miRemaining.Checked = $false
-    # 取れなくなったら灰色にし、いつの値かを最後に添える
+    # When they can no longer be read, they become gray, and the time of the values comes last
     $b.Failures = 1
     Update-LimitLayout -Width 1000
     $cells = $script:LimitLayout.Rows[1].Cells
     Assert-Equal "$((Get-TestBarColor 1 0 0.2) -eq (Get-AccentColor 'idle').ToArgb())|$($cells.Count)|$($cells[1].Note -gt 0)|$($script:LimitLayout.Rows[1].Segments[1].Text -match '^（.+ 時点）\z')" 'True|2|True|True' '取れなくなった値のバーは灰色にし、いつの値かを添える'
     $b.Failures = 0
-    # 残り時間や使用率の桁が変わっても、並べ方は変わらない
+    # The arrangement does not change when the number of digits of the time or the usage changes
     $kinds = @(foreach ($c in @(@{ Used = 1; At = (Get-Date).AddMinutes(5.5) }, @{ Used = 100; At = (Get-Date).AddMinutes(1439.5) })) {
             Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' $c.Used $c.At)) -Now $lmNow
             (@(150..700 | Where-Object { $_ % 5 -eq 0 } | ForEach-Object { Update-LimitLayout -Width $_; "$($script:LimitLayout.Kind)$($script:LimitLayout.Rows[0].Cells[0].Bar)" }) -join ',')
@@ -5977,7 +5977,7 @@ try {
     $lmBefore = $script:LimitLayout
     Update-LimitLayout -Width 0
     Assert-True ([object]::ReferenceEquals($script:LimitLayout, $lmBefore)) '最小化して幅が 0 になっても、並べ方を変えない'
-    # マウスの場所から、どちらの行の上かを決める
+    # Decides from the position of the mouse which line it is on
     $limitPanel.Width = 1000
     Update-LimitLayout -Width 1000
     $split = $script:LimitLayout.Rows[1].X
@@ -5999,7 +5999,7 @@ try {
     $usedPixel = Get-TestBarColor 0 0 0.5
     $miRemaining.Checked = $true
     Assert-True ($usedPixel -ne (Get-TestBarColor 0 0 0.5)) '6% と残量 94% でバー中央の色が変わる'
-    # 取れなくなったら、いつの値かを、枠の下の行に出す
+    # When they can no longer be read, the time of the values is shown on a line below the limits
     $a.Failures = 1
     Update-LimitLayout -Width 273
     $staleRow = $script:LimitLayout.Rows[0]
@@ -6007,7 +6007,7 @@ try {
     Assert-Equal (Get-LimitKeyAt ([Drawing.Point]::new(10, 82))) '#limit:claude' 'いつの値かの行も Claude'
     $a.Failures = 0
 
-    # 縦の一覧の行を、待機の地色が白のときと黒（ハイコントラスト）のときに描く。描く途中の例外は、画面では握りつぶされて行が消える
+    # Draws rows of the vertical list with white and with black (high contrast) as the background of idle. In the window, an exception while drawing is swallowed and the row disappears
     foreach ($fn in 'Show-StatusBadge', 'Show-VerticalItem') { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
     $script:Palette = Get-ThemePalette -Theme 'Light'
     $script:VerticalLine = 17; $script:VerticalPadding = 3; $script:VerticalGap = 8; $script:VerticalHot = 0
@@ -6030,7 +6030,7 @@ try {
         finally { $g.Dispose(); $bmp.Dispose() }
         Assert-Equal $drawn $(if ($ground -eq 'White') { '241,241,241' } else { '0,0,0' }) "マウスを乗せた待機の行を描ける（地色が $ground）"
     }
-    # 待ちとエラーの行は、横の一覧と同じ赤にする。確認したら薄い赤で、待機の色にはしない（D-268）
+    # The rows of waits and errors have the same red as in the table layout. After they are seen, a light red, not the color of idle (D-268)
     foreach ($theme in 'Light', 'Dark') {
         $script:Palette = Get-ThemePalette -Theme $theme
         $lvV = [pscustomobject]@{ BackColor = [Drawing.Color]::White; ForeColor = [Drawing.Color]::Gray; Focused = $false; Font = $limitPanel.Font; ClientSize = [Drawing.Size]::new(273, 57) }

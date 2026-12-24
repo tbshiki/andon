@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""M5GFX（LovyanGFX）の efont（lgfx_efont_ja.c）から、端末で読むフォント（ja16.bin / ja24.bin）を作る。
+"""Makes the fonts that the device reads (ja16.bin / ja24.bin) from efont in M5GFX (LovyanGFX) (lgfx_efont_ja.c).
 
-efont はもともと 16px と 24px のために作られた
-ビットマップのフォントなので、拡大や縮小で字が崩れない。ライセンスは efont の BSD 型（fonts/COPYRIGHT-efont.txt）。
+efont is a bitmap font that was made for 16 px and 24 px,
+so its characters are not distorted by scaling. It has the BSD-style license of efont (fonts/COPYRIGHT-efont.txt).
 
-使い方:
-  python devices/tools/efont_to_jaf.py <lgfx_efont_ja.c のパス> [出力先のフォルダ]
-  lgfx_efont_ja.c は M5GFX の src/lgfx/Fonts/efont/ にある（PlatformIO なら .pio/libdeps/<env>/M5GFX/...）。
+Usage:
+  python devices/tools/efont_to_jaf.py <path of lgfx_efont_ja.c> [output folder]
+  lgfx_efont_ja.c is in src/lgfx/Fonts/efont/ of M5GFX (with PlatformIO, .pio/libdeps/<env>/M5GFX/...).
 
-efont のデータは u8g2 の形（ランレングスで縮めたビット列）。ここで読み解いて、
-ja_font.py が読む形（JAF2。字ごとの送り幅と全角のマスの固定長レコードを、コードポイントの順に並べる）にする。
-送り幅は efont のまま使う（ASCII のほか、→ “” é なども半角の幅）。
+The data of efont is in the format of u8g2 (bits compressed with run lengths). This decodes it and writes
+the format that ja_font.py reads (JAF2: records of a fixed length with the advance width and a full-width cell, in the order of the code points).
+The advance widths stay those of efont (besides ASCII, characters such as → “” é are half-width too).
 """
 import re
 import struct
@@ -19,12 +19,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # devices/
 
-# 24px は帯と接続待ちの画面にだけ使うので、要る字だけにする（全部だと 800KB ほどになる）。
+# 24 px is used only for the header and the screen that waits for a connection, so it has only the characters that are needed (all of them would be about 800 KB).
 UI_24 = "andon接続待ち件実行中0123456789 "
 
 
 def read_c_array(path, name):
-    """C のソースから const uint8_t name[...] = "..." "..."; の中身をバイト列で取り出す。"""
+    """Gets the contents of const uint8_t name[...] = "..." "..."; from C source code as bytes."""
     text = Path(path).read_text(encoding="latin-1")
     m = re.search(r"\b" + re.escape(name) + r"\[\d+\]\s*=\s*", text)
     if not m:
@@ -32,7 +32,7 @@ def read_c_array(path, name):
     out = bytearray()
     lit_re = re.compile(r'\s*"((?:[^"\\]|\\.)*)"', re.S)
     pos = m.end()
-    while True:  # 文字列の中にも ; があるので、文字列が続くあいだだけ読む
+    while True:  # strings can contain ; too, so read only as long as strings follow
         lit = lit_re.match(text, pos)
         if not lit:
             break
@@ -55,12 +55,12 @@ def read_c_array(path, name):
             else:
                 out.append({"n": 10, "t": 9, "r": 13, "0": 0, "a": 7, "b": 8, "f": 12, "v": 11}.get(n, ord(n)))
                 i += 2
-    out.append(0)  # C の文字列の末尾に付く 0。フォントの終わりの印の一部になっている
+    out.append(0)  # the 0 at the end of a C string. It is part of the mark for the end of the font
     return bytes(out)
 
 
 class Bits:
-    """u8g2 のビットの読み方（下位ビットから）。"""
+    """Reads bits as u8g2 does (from the lowest bit)."""
 
     def __init__(self, data, pos):
         self.d = data
@@ -83,7 +83,7 @@ class Bits:
 
 
 def decode_font(data):
-    """{コードポイント: (幅, 高さ, x, y, 行ごとの 0/1 の並び, 送り幅)} と、フォントの大きさの情報を返す。"""
+    """Returns {code point: (width, height, x, y, 0/1 for each row, advance width)} and the information about the size of the font."""
     h = {
         "bits0": data[2], "bits1": data[3], "bw": data[4], "bh": data[5], "bx": data[6], "by": data[7], "bd": data[8],
         "max_w": data[9], "max_h": data[10], "x_off": struct.unpack("b", data[11:12])[0], "y_off": struct.unpack("b", data[12:13])[0],
@@ -95,7 +95,7 @@ def decode_font(data):
         b = Bits(data, pos)
         w, gh = b.u(h["bw"]), b.u(h["bh"])
         x, y = b.s(h["bx"]), b.s(h["by"])
-        adv = b.s(h["bd"])  # 次の字までの送り幅
+        adv = b.s(h["bd"])  # the advance width to the next character
         pix = []
         if w > 0 and gh > 0:
             while len(pix) < w * gh:
@@ -107,12 +107,12 @@ def decode_font(data):
             pix = pix[:w * gh]
         return w, gh, x, y, pix, adv
 
-    pos = 23  # 256 未満の字: 1 バイトの字の番号 + 1 バイトの長さ
+    pos = 23  # characters below 256: 1 byte for the number of the character + 1 byte for the length
     while data[pos + 1] != 0:
         glyphs[data[pos]] = glyph(pos + 2)
         pos += data[pos + 1]
-    # 256 以上の字: 先頭に飛び先の表があり、最初の項目が字の並びの始まりを指す
-    table = 23 + start_unicode  # 位置は、先頭の 23 バイトの後ろから数える
+    # Characters from 256: a table of offsets comes first, and its first entry points to the start of the characters
+    table = 23 + start_unicode  # positions count from after the first 23 bytes
     pos = table + ((data[table] << 8) | data[table + 1])
     while True:
         cp = (data[pos] << 8) | data[pos + 1]
@@ -124,7 +124,7 @@ def decode_font(data):
 
 
 def to_cell(g, size, baseline):
-    """字をマス（size x size、ASCII は左半分）に置いたビットマップ（行ごと、上位ビットが左）にする。"""
+    """Turns a character into a bitmap in a cell (size x size, ASCII in the left half) (by rows, the highest bit is on the left)."""
     w, gh, x, y, pix, _adv = g
     cell = [[0] * size for _ in range(size)]
     top = baseline - (gh + y)
@@ -147,14 +147,14 @@ def to_cell(g, size, baseline):
 
 def build(src, name, size, out_path, only=None):
     glyphs, h = decode_font(read_c_array(src, name))
-    baseline = h["max_h"] + h["y_off"]  # y_off は下に出る分（負）
+    baseline = h["max_h"] + h["y_off"]  # y_off is the part below the baseline (negative)
     cps = sorted(cp for cp in glyphs if cp <= 0xFFFF and (only is None or chr(cp) in only))
     with open(out_path, "wb") as f:
         f.write(b"JAF2" + struct.pack("<BBH", size, size, len(cps)))
         for cp in cps:
             adv = max(0, min(size, glyphs[cp][5]))
             f.write(struct.pack("<HB", cp, adv) + to_cell(glyphs[cp], size, baseline))
-    print("%s: %d 字、%d バイト（max %dx%d、y_off %d）" % (out_path, len(cps), Path(out_path).stat().st_size, h["max_w"], h["max_h"], h["y_off"]))
+    print("%s: %d characters, %d bytes (max %dx%d, y_off %d)" % (out_path, len(cps), Path(out_path).stat().st_size, h["max_w"], h["max_h"], h["y_off"]))
 
 
 def main():

@@ -1,8 +1,8 @@
-"""CoreS3 の画面の組み立て（MicroPython 用。PC のプレビューでも同じものを使う）。
+"""Composes the screen of the CoreS3 (for MicroPython. The preview on a PC uses it too).
 
-gfx は fillRect(x, y, w, h, color) と fillScreen(color) を持つもの（実機は canvas か LCD）。色は 0xRRGGBB。
-画面の大きさは実機から読む。行の数は高さから決める（横長の 320x240 なら 4 行、縦長の 240x320 なら 5 行）。
-字の幅はフォントの送り幅で測る。名前とフォルダの切り詰めは、0.5 秒ごとに描き直すたびに計算しないよう覚えておく。
+gfx has fillRect(x, y, w, h, color) and fillScreen(color) (on the device, a canvas or the LCD). Colors are 0xRRGGBB.
+The size of the screen is read from the device. The number of rows depends on the height (4 rows in landscape at 320x240, 5 rows in portrait at 240x320).
+Text is measured with the advance widths of the font. Shortened names and folders are remembered, so that they are not calculated again at every drawing (every 0.5 seconds).
 """
 from andon_model import (
     fit_tail, format_elapsed, header_right, header_style,
@@ -22,7 +22,7 @@ AGENTS = {"Claude": (255, 192, 156), "Codex": (157, 217, 255)}
 BADGE_SIZE = 24
 LEFT = BADGE_SIZE + 2 * 5
 
-# 24px の枠内に、記号を 3px 単位で描く。
+# Draws the symbols in units of 3 px in a frame of 24 px.
 BADGES = {
     "0": (RED, ("   #", "   #", "   #", "   #", "", "   #")),
     "?": (RED, ("  ###", " #   #", "    #", "   #", "", "   #")),
@@ -35,7 +35,7 @@ BADGES = {
 
 
 def folder_name(path, max_width, width):
-    # Orca の「接続先: パス」は接続先を残す。
+    # For "server: path" of Orca, keep the server.
     split = path.find(": ")
     start = split + 2 if split >= 0 else 0
     cwd = path[start:]
@@ -55,7 +55,7 @@ def summary(state):
                 done += 1
             elif row["status"] in ("permission", "request"):
                 approval += 1
-    # 送信サイズの上限で待ちや完了が欠けたら、全体の件数だけを使う。
+    # If waiting or finished rows are missing because of the size limit, use only the overall counts.
     if pending != state.pending:
         return None
     return approval, done
@@ -72,7 +72,7 @@ class Screen:
         self._fits = {}
 
     def _fit(self, fn, s, max_width):
-        """切り詰めた結果を覚えておく。溜まったら捨てる。"""
+        """Remembers shortened text. Drops all of it when there is too much."""
         key = (fn, s, max_width)
         hit = self._fits.get(key)
         if hit is None:
@@ -147,7 +147,7 @@ class Screen:
         w = self.w
         y = HEADER_H + index * ROW_H
         bg, fg, bold = row_colors(row["style"])
-        if blink_on and row["rank"] <= 1:  # 待ちと完了は点滅する
+        if blink_on and row["rank"] <= 1:  # waiting and finished rows blink
             bg = tuple(min(255, c + 45) for c in bg)
         self.gfx.fillRect(0, y, w, ROW_H, rgb888(*bg))
         self.gfx.fillRect(0, y + ROW_H - 1, w, 1, rgb888(55, 55, 55))
@@ -180,7 +180,7 @@ class Screen:
             self._center(self.f16, tr("empty", state.lang), HEADER_H + (self.h - HEADER_H) // 2 - 8, (160, 160, 160))
 
     def waiting(self, diag_lines=(), lang=None):
-        """接続待ち。diag_lines は画面の下に小さく出す数字（動いている秒、受け取ったバイトなど）。
+        """Waiting for a connection. diag_lines are small numbers at the bottom of the screen (seconds since the start, bytes received and so on).
 
         Before the first state (lang is None), the device does not know the language, so it shows both.
         """

@@ -11,8 +11,8 @@ indent_size = 2
 [*.md]
 trim_trailing_whitespace = false
 
-# Windows PowerShell 5.1 は BOM なし UTF-8 を ANSI として扱うため、
-# 日本語を含むスクリプトは UTF-8 BOM と CRLF にする。
+# Windows PowerShell 5.1 treats UTF-8 without a BOM as ANSI,
+# so scripts are saved as UTF-8 with a BOM and CRLF.
 [*.ps1]
 charset = utf-8-bom
 end_of_line = crlf
