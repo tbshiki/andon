@@ -75,7 +75,7 @@ An installed andon and one run from a clone use different hook paths. `hooks.jso
 ## Troubleshooting
 
 - **No Codex sessions appear:** start `codex` in a terminal, open `/hooks`, and check that andon's hooks are trusted.
-- **Repair Codex integration** **is in the menu:** some hooks are missing. Choose it to add them, and trust the new ones in `/hooks`. Existing hooks and session records are kept. Going back from "permission requested" to "running" needs a Codex version that supports `PreModelRequest`.
+- **Repair Codex integration is in the menu:** some hooks are missing. Choose it to add them, and trust the new ones in `/hooks`. Existing hooks and session records are kept. Going back from "permission requested" to "running" needs a Codex version that supports `PreModelRequest`.
 - **To see the details,** choose **Check Codex integration**. It shows the number of hooks, missing events, the time of the latest record, the number of sessions, and the number of read errors. It cannot show whether the hooks are trusted.
 
 ## How it works

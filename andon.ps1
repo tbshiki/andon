@@ -3734,7 +3734,7 @@ function Get-DeviceStateModel {
         # 色は style で分ける（知らない style を、端末は待機の色で出す。devices/protocol.md）
         if (Test-EntryIgnored $e) { $style = 'ignored'; $rank = 3 }
         elseif (Test-EntrySeen $e) { $style = 'seen'; $rank = 3 }
-        [ordered]@{
+        $row = [ordered]@{
             key    = [string]$e.Key
             rank   = $rank
             style  = $style
@@ -3747,11 +3747,10 @@ function Get-DeviceStateModel {
             since  = if ($e.Since) { [long]([DateTimeOffset]$e.Since).ToUnixTimeSeconds() } else { $null }
             unread = [bool]$e.Unread
         }
+        # The text in andon's language. Left out when it is the same as label, because the bridge sends only about 1 KB per second
+        if ($script:AndonLanguage -cne 'ja') { $row['text'] = Get-StatusLabel $e }
+        $row
     })
-    # The text in andon's language. Left out when it is the same as label, because the bridge sends only about 1 KB per second
-    if ($script:AndonLanguage -cne 'ja') {
-        for ($i = 0; $i -lt $rows.Count; $i++) { $rows[$i]['text'] = Get-StatusLabel @($Entries)[$i] }
-    }
     return [ordered]@{
         v       = 1
         lang    = $script:AndonLanguage

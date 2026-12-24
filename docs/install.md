@@ -83,7 +83,7 @@ Both exit the running andon and remove:
 
 | Under `HKCU\Software` | What it is |
 |---|---|
-| `tbshiki\andon` | andon's [settings](usage.md#window-theme-and-layout). `tbshiki` is also removed if nothing else is in it |
+| `tbshiki\andon` | andon's [settings](usage.md#window-theme-language-and-layout). `tbshiki` is also removed if nothing else is in it |
 | `Microsoft\Windows\CurrentVersion\Uninstall\tbshiki.andon` | The entry in "Installed apps" |
 | `Classes\AppUserModelId\tbshiki.andon` | The name and icon that notifications show. andon writes it each time it starts |
 | `Microsoft\Windows\CurrentVersion\Notifications\Settings\tbshiki.andon` | Notification settings that Windows creates at the first notification |

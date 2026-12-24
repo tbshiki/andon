@@ -6246,12 +6246,13 @@ try {
     $probe = {
         param([string]$Body)
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("[Console]::OutputEncoding = [Text.Encoding]::UTF8`n" + $Body))
+        $ErrorActionPreference = 'Continue'   # in 5.1, an error in the child must fail one check, not stop the tests
         (@(& $shellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $encoded 2>$null) -join '|').Trim()
     }
     Assert-Equal (& $probe ". '$noText\andon.ps1'`n""`$(`$script:TextLoaded),`$(Get-AndonText 'window.refreshed' '01:02'),`$(Get-AndonText 'menu.exit')""") 'False,window.refreshed 01:02,menu.exit' 'andon can still be loaded, and shows the keys'
     Assert-Equal (& $probe ". '$noText\install.ps1'`n""`$(`$script:InstallTextLoaded),`$(Get-AndonText 'install.note')""") 'False,install.note' 'The installer can still be loaded, so that andon can be uninstalled'
     Assert-Equal (& $probe ". '$noText\andon-claude-hook.ps1'`n. '$noText\andon-codex-hook.ps1'`n""`$(Get-AndonClaudeHookText 'hook.eventNotArray' 'x'),`$(Get-AndonCodexHookText 'hook.rootNotObject' 'y')""") 'hook.eventNotArray x,hook.rootNotObject y' 'The hooks work without the table of texts'
-    # The installer explains Constrained Language Mode, so the table must load there
+    # The installer explains Constrained Language Mode, so the table must load there. PowerShell 7 allows more types in this mode, so 5.1 is the stricter check
     Assert-Equal (& $probe "`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'`n. '$root\andon-text.ps1'`n""`$(Get-AndonText 'install.note' -Language 'en'),`$(Get-AndonText 'install.notFound' 'x' 'en'),`$(`$ExecutionContext.SessionState.LanguageMode)""") 'Note:,Not found: x,ConstrainedLanguage' 'The table works in Constrained Language Mode'
 }
 finally { Remove-Item -LiteralPath $noText -Recurse -Force }
