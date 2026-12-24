@@ -34,7 +34,7 @@ Use this list to judge whether something is in scope. andon does only what is li
 andon itself connects only to GitHub. It does not sign in and does not read any credentials.
 
 - **Checking for updates:** shortly after it starts and then once a day, andon requests `https://api.github.com/repos/tbshiki/andon/releases/latest`. This is a plain HTTP request with the User-Agent `andon/<version>`. It sends nothing about your sessions or files. andon does not check if you use `-NoUpdateCheck`, or if there is a `.git` next to `andon.ps1`.
-- **Updating:** only when you choose 「アップデートする」 ("Update") in the update dialog, andon downloads `andon-<version>.zip` from the release in this repository. It uses only published, immutable releases, and checks the zip against the SHA-256 given by the release before it extracts it.
+- **Updating:** only when you choose **Update** (アップデートする) in the update dialog, andon downloads `andon-<version>.zip` from the release in this repository. It uses only published, immutable releases, and checks the zip against the SHA-256 given by the release before it extracts it.
 
 Programs that andon starts can connect to other places:
 
@@ -84,18 +84,18 @@ Programs that andon starts can connect to other places:
 
 **Registry**
 
-- `HKCU\Software\tbshiki\andon`: the size and position of the window, always on top, theme, layout, whether to show the list on an external device, whether to show usage limits, how to treat terminal and Orca sessions, and the IDs of the Orca servers you chose. These are only numbers and a list of IDs. andon reads them when it starts and ignores values it cannot use. It also reads, but does not write, one value from version 0.3.2 (「Orca のセッションも通知する」, "Also notify for Orca sessions").
+- `HKCU\Software\tbshiki\andon`: the size and position of the window, always on top, theme, layout, whether to show the list on an external device, whether to show usage limits, how to treat terminal and Orca sessions, and the IDs of the Orca servers you chose. These are only numbers and a list of IDs. andon reads them when it starts and ignores values it cannot use. It also reads, but does not write, one value that version 0.3.2 wrote (whether to notify for Orca sessions).
 - `HKCU\Software\Classes\AppUserModelId\tbshiki.andon`: the display name and the location of `andon.png`, so that notifications show andon's name and icon.
 - Start at logon (option): deletes the value `andon.lnk` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder`, where Windows records whether Task Manager disabled the shortcut.
 
 **Settings of Claude Code and Codex**
 
-- 「Claude の圧縮を「完了」にしない」 ("Don't show Claude's compaction as finished", option): adds hooks for `PreCompact` and `PostCompact`, which run `andon-claude-hook.ps1`, to Claude Code's `~/.claude/settings.json` (or the one under `CLAUDE_CONFIG_DIR`), or removes them.
+- **Don't show Claude's compaction as finished** (Claude の圧縮を「完了」にしない, option): adds hooks for `PreCompact` and `PostCompact`, which run `andon-claude-hook.ps1`, to Claude Code's `~/.claude/settings.json` (or the one under `CLAUDE_CONFIG_DIR`), or removes them.
   - andon first shows what it will write and asks you to confirm.
   - It edits the file as text and changes only its own hooks, so your other settings stay as they are. If the file had no `hooks`, an empty `hooks` stays after andon's hooks are removed.
   - It copies the file to `settings.json.andon-backup` first. The copy has the same content as `settings.json`, so treat it with the same care.
   - It does not touch the file if it cannot read it as JSON.
-- 「Codex の状態を出す」 ("Show Codex status") and 「Codex の連携を修復する」 ("Repair the Codex integration") (options): add hooks that run `andon-codex-hook.ps1` with `async: true` to `~/.codex/hooks.json` (or the one under `CODEX_HOME`). Unchecking the first one removes them. andon does not change other hooks, copies the file to `hooks.json.andon-backup` first, and does not touch it if it cannot read it as JSON.
+- **Show Codex status** (Codex の状態を出す) and **Repair the Codex integration** (Codex の連携を修復する) (options): add hooks that run `andon-codex-hook.ps1` with `async: true` to `~/.codex/hooks.json` (or the one under `CODEX_HOME`). Unchecking the first one removes them. andon does not change other hooks, copies the file to `hooks.json.andon-backup` first, and does not touch it if it cannot read it as JSON.
 
 **Files**
 
@@ -135,7 +135,7 @@ Claude Code and Codex run these scripts, after you turned on the option that add
 
 ### What the device bridge does
 
-`andon-device-bridge.ps1` runs only while 「外部デバイスに表示する」 ("Show on an external device") is checked. It does not use the network.
+`andon-device-bridge.ps1` runs only while **Show on an external device** (外部デバイスに表示する) is checked. It does not use the network.
 
 - It asks Windows (`Win32_PnPEntity`) for the COM ports of Espressif USB devices (VID 303A), opens them, and sends one line that asks who they are (`{"t":"who"}`), once a second for 8 seconds. Only to a device that answers in the expected form does it send the content of `state.json` and the PC's clock.
 - The answer is what the device says about itself, not authentication. If you plug in a device that pretends to be an andon device, it also receives the names and folders of your sessions.

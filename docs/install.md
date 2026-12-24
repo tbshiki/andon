@@ -29,10 +29,10 @@ The assets of a published release cannot be replaced (immutable releases), so `g
 
 andon opens a window at the bottom right of the screen and puts an icon in the notification area. If andon is already running, a second one exits right away; click the icon to show the hidden window. After you exit andon, start it again from the Start menu. The top of the tray menu shows the installed version.
 
-**Start at logon:** right-click the icon and choose 「ログオン時に起動」 ("Start at logon"). This creates a shortcut in Startup, and choosing it again removes the shortcut. Updates keep your choice.
+**Start at logon:** right-click the icon and choose **Start at logon** (ログオン時に起動). This creates a shortcut in Startup, and choosing it again removes the shortcut. Updates keep your choice.
 
 - In Task Manager's "Startup apps", andon appears as `conhost.exe` by Microsoft Corporation. andon is a PowerShell script that Windows' `conhost.exe` starts, and Task Manager shows the name of the program, not of the shortcut.
-- If you disable it in Task Manager, 「ログオン時に起動」 is unchecked too. Check it again to enable it.
+- If you disable it in Task Manager, **Start at logon** is unchecked too. Check it again to enable it.
 - Running `install.ps1` with `-NoStartup` also removes the Startup shortcut.
 
 ## Startup options
@@ -45,13 +45,13 @@ Add options at the end of "Target" in the properties of andon's shortcut, for ex
 | `-FallbackSec <5-600>` | How often andon refreshes even if nothing seems to have changed, in seconds. The default is 30 |
 | `-NoUpdateCheck` | Do not check for new versions |
 
-The Start menu and Startup have separate shortcuts. The one in Startup is a copy of the one in the Start menu, made when you choose 「ログオン時に起動」. If you already have both, add the option to both.
+The Start menu and Startup have separate shortcuts. The one in Startup is a copy of the one in the Start menu, made when you choose **Start at logon**. If you already have both, add the option to both.
 
 ## Update
 
-andon checks the latest release on GitHub shortly after it starts and then once a day. If there is a new version, 「アップデート（v<version>）」 ("Update (v<version>)") appears at the bottom of the window and in the tray menu, and andon shows one notification each time it starts, until you update.
+andon checks the latest release on GitHub shortly after it starts and then once a day. If there is a new version, **Update (v\<version>)** (アップデート) appears at the bottom of the window and in the tray menu, and andon shows one notification each time it starts, until you update.
 
-Clicking any of them opens a dialog that asks whether to update. If you choose 「しない」 ("Don't update"), you can still update later. If you choose 「アップデートする」 ("Update"), andon:
+Clicking any of them opens a dialog that asks whether to update. If you choose **Don't update** (しない), you can still update later. If you choose **Update** (アップデートする), andon:
 
 1. downloads the zip of that version, and checks that its SHA-256 matches the one in the release
 2. extracts it to a temporary folder
@@ -111,7 +111,7 @@ Start-Process conhost.exe '--headless powershell.exe -NoProfile -STA -ExecutionP
 
 `conhost.exe --headless` runs PowerShell without a console window. `powershell.exe -WindowStyle Hidden` does not work well on Windows 11: the console is handed over to Windows Terminal, is not hidden, and stays on the taskbar.
 
-An andon that runs from a clone has no 「ログオン時に起動」 ("Start at logon") in its menu. To start it at logon, press `Win + R`, open `shell:startup`, and put a shortcut there with this target:
+An andon that runs from a clone has no **Start at logon** in its menu. To start it at logon, press `Win + R`, open `shell:startup`, and put a shortcut there with this target:
 
 ```text
 conhost.exe --headless powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "<clone>\andon.ps1"

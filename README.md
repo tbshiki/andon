@@ -7,20 +7,21 @@ A small window for Windows that **lists your Claude Code and Codex sessions, put
 Instead of checking every window to see what has finished, you see it in one place. andon lists sessions in VS Code (the integrated terminal and the extension panels), Windows Terminal, cmd and PowerShell windows, and [Orca](https://github.com/stablyai/orca). It is named after the andon boards in factories, which light up when a station needs help.
 
 > [!NOTE]
-> andon's window, menus, and notifications are in Japanese only for now. These documents quote on-screen text as it appears, followed by an English translation.
+> andon's window, menus, and notifications are in Japanese only for now. Where you need to find something on the screen, these documents add the Japanese text in parentheses or in an "On screen" column.
 
 This README describes the latest version. For an older version, read the README at that version's [tag](https://github.com/tbshiki/andon/tags).
 
 ## What it shows
 
-| Status | Color | Meaning |
-|---|---|---|
-| 「許可待ち」 (waiting for permission), 「質問待ち」 (waiting for an answer) | Red | Claude or Codex needs your approval or your answer |
-| 「エラー」 (error) | Red | A Codex session stopped because of an error, such as a usage limit. Shown only with the [shared daemon option](docs/codex.md#shared-daemon) |
-| 「完了」 (finished) | Yellow | The reply is finished and you have not looked at it yet |
-| 「実行中」 (running) | Green | Running a tool or writing a reply |
-| 「シェル実行中」 (shell running) | Pale green | The reply is finished and read, but a background shell, such as a build, is still running |
-| 「待機」 (idle) | Gray | Waiting for your next prompt |
+| Status | On screen | Color | Meaning |
+|---|---|---|---|
+| Waiting for permission | 許可待ち | Red | Claude or Codex needs your approval |
+| Waiting for an answer | 質問待ち | Red | Claude or Codex asked you a question |
+| Error | エラー | Red | A Codex session stopped because of an error, such as a usage limit. Shown only with the [shared daemon option](docs/codex.md#shared-daemon) |
+| Finished | 完了 | Yellow | The reply is finished and you have not looked at it yet |
+| Running | 実行中 | Green | Running a tool or writing a reply |
+| Shell running | シェル実行中 | Pale green | The reply is finished and read, but a background shell, such as a build, is still running |
+| Idle | 待機 | Gray | Waiting for your next prompt |
 
 The icon in the notification area is red if a session you have not looked at yet is waiting, yellow if one has finished, green if every session is running, and gray otherwise. When a session starts waiting or finishes while you are in another window, andon also shows a Windows notification.
 
@@ -57,27 +58,27 @@ What the installer does, startup options, and running from a clone are in [docs/
 ## Everyday use
 
 - **Go to a session:** click its row, or click the notification. The session's window comes to the front.
-- **Clear yellow and red:** clicking a row marks it as read. So does using the session's window yourself. A finished session becomes idle, and a waiting one turns a paler red until you answer it. 「すべて既読」 ("Mark all as read") marks every row.
-- **Ignore a session:** right-click its row and choose 「無視する」 ("Ignore"). It moves to the bottom in gray and no longer notifies you.
-- **Hide or show the window:** closing or minimizing the window hides it. Click the icon in the notification area to bring it back. To quit andon, right-click the icon and choose 「終了」 ("Exit").
+- **Clear yellow and red:** clicking a row marks it as read. So does using the session's window yourself. A finished session becomes idle, and a waiting one turns a paler red until you answer it. **Mark all as read** (すべて既読) marks every row.
+- **Ignore a session:** right-click its row and choose **Ignore** (無視する). It moves to the bottom in gray and no longer notifies you.
+- **Hide or show the window:** closing or minimizing the window hides it. Click the icon in the notification area to bring it back. To quit andon, right-click the icon and choose **Exit** (終了).
 - **Keep the icon visible:** Windows 11 hides new icons behind `^` at first. Drag the icon from there to the taskbar.
 
 Right-click the icon in the notification area to change settings.
 
-| Menu | What you can set |
-|---|---|
-| 「表示」 ("View") | Theme, horizontal layout, folder name only |
-| 「利用状況」 ("Usage") | Show Claude and Codex limits, show remaining |
-| 「セッションと通知」 ("Sessions and notifications") | Which sessions to show and notify for, Orca remotes, dev servers |
-| 「Claude と Codex」 ("Claude and Codex") | Claude's compaction, Codex sessions, the shared daemon |
-| 「外部デバイスに表示する」 ("Show on an external device") | Show the list on a [small USB screen](devices/README.md) |
-| 「ログオン時に起動」 ("Start at logon") | Start andon when you sign in to Windows |
+| Menu | On screen | What you can set |
+|---|---|---|
+| View | 表示 | Theme, horizontal layout, folder name only |
+| Usage | 利用状況 | Show Claude and Codex limits, show remaining |
+| Sessions and notifications | セッションと通知 | Which sessions to show and notify for, Orca remotes, dev servers |
+| Claude and Codex | Claude と Codex | Claude's compaction, Codex sessions, the shared daemon |
+| Show on an external device | 外部デバイスに表示する | Show the list on a [small USB screen](devices/README.md) |
+| Start at logon | ログオン時に起動 | Start andon when you sign in to Windows |
 
 Each setting is explained in [docs/usage.md](docs/usage.md).
 
 ## Update
 
-andon checks GitHub for a new version once a day and tells you when there is one. Click the notification or 「アップデート（v<version>）」 ("Update (v<version>)") in the window or the tray menu, then choose 「アップデートする」 ("Update"). andon never updates without asking.
+andon checks GitHub for a new version once a day and tells you when there is one. Click the notification, or **Update (v\<version>)** (アップデート) in the window or the tray menu. Then choose **Update** (アップデートする). andon never updates without asking.
 
 You can also update by hand: download the new zip and double-click its `install.cmd`. Version 0.1.0 can only be updated this way.
 

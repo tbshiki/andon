@@ -2,7 +2,7 @@
 
 What the list shows, how notifications work, and what each setting does. To open the settings, right-click andon's icon in the notification area.
 
-andon's window and menus are in Japanese only for now. On-screen text is quoted as it appears, followed by an English translation.
+andon's window and menus are in Japanese only for now. The Japanese text is in parentheses the first time something is mentioned, or in an "On screen" column.
 
 - [The list](#the-list)
 - [Opening a session](#opening-a-session)
@@ -19,20 +19,20 @@ andon's window and menus are in Japanese only for now. On-screen text is quoted 
 
 Sessions that are waiting come first, then finished ones, running ones, and idle ones. The [README](../README.md#what-it-shows) explains the colors. Some statuses appear with a note:
 
-| Status | Color | Meaning |
-|---|---|---|
-| 「許可待ち（確認済み）」 (waiting for permission, seen), and the same for other waits and errors | Pale red | You have seen it but not answered yet. It stays near the top, but does not count toward the icon's color or the number of waiting sessions |
-| 「無視（待機）」 (ignored, idle), 「無視（許可待ち）」 (ignored, waiting for permission), and so on | Gray | You chose to [ignore](#ignoring-a-session) this session |
-| 「待機（サーバー）」 (idle, server), 「待機（シェル）」 (idle, shell) | Gray | The session is idle, with a [background shell](#background-shells-and-dev-servers) still running |
+| Status | On screen | Color | Meaning |
+|---|---|---|---|
+| Waiting for permission, seen (and the same for other waits and errors) | 許可待ち（確認済み） | Pale red | You have seen it but not answered yet. It stays near the top, but does not count toward the icon's color or the number of waiting sessions |
+| Ignored, with the current status in parentheses | 無視（待機）, 無視（許可待ち） | Gray | You chose to [ignore](#ignoring-a-session) this session |
+| Idle, with a server or a shell | 待機（サーバー）, 待機（シェル） | Gray | The session is idle, with a [background shell](#background-shells-and-dev-servers) still running |
 
-- A session without a name is shown by its folder name. Each session is marked 「Claude」 or 「Codex」. Sessions on Orca remotes are marked the same way.
+- A session without a name is shown by its folder name. Each session is marked "Claude" or "Codex". Sessions on Orca remotes are marked the same way.
 - Claude Code seems to make its automatic session names from the letters and digits in the folder name. A folder without any, such as one with a Japanese name, gets a name like `claude-a1`. andon shows the folder name instead of these. Names you chose yourself are shown as they are, unless they consist of only `claude-` and two hexadecimal digits.
 - Sessions in the Claude Code and Codex extension panels of VS Code are hidden while they are idle, because the Claude Code extension leaves `claude` running after you close a panel. They appear while running, waiting, or finished, and a finished one stays until you mark it as read.
 - Hover over a row to see more: the session name and the full folder path, and, when andon knows them, when the status was detected, when the session started, what started it, whether only dev servers are running in the background, the Orca server, and up to the last 8 characters of the Codex session ID. andon shows only what it already has. Hovering does not cause any extra reading or network access. The details disappear after 10 seconds, or when you move away or click. They also appear while andon is not in front, and do not bring it to the front.
 
 ## Opening a session
 
-Click a row, or right-click it and choose 「開く」 ("Open").
+Click a row, or right-click it and choose **Open** (開く).
 
 | Where the session runs | What comes to the front |
 |---|---|
@@ -45,11 +45,11 @@ Without VS Code, andon still shows the list and notifications. Clicking then ope
 
 ## Marking sessions as read
 
-A finished (yellow) session becomes idle, and a waiting (red) session becomes 「…（確認済み）」 (seen), when you do one of these:
+A finished (yellow) session becomes idle, and a waiting (red) session becomes "seen" (確認済み), when you do one of these:
 
 - click the row
-- right-click it and choose 「既読にする」 ("Mark as read")
-- choose 「すべて既読」 ("Mark all as read")
+- right-click it and choose **Mark as read** (既読にする)
+- choose **Mark all as read** (すべて既読)
 - bring the session's window to the front yourself, and press a key or use the mouse
 
 Sending the next prompt also clears yellow. If the window was already in front when the session finished, the row stays yellow until you press a key or use the mouse, so that you don't miss it if you were away.
@@ -60,11 +60,11 @@ Sending the next prompt also clears yellow. If the window was already in front w
 
 ## Ignoring a session
 
-Right-click a row and choose 「無視する」 ("Ignore"). The session moves to the bottom of the list in gray, with its current status in parentheses. It no longer counts toward the icon's color, the counts, flashing, notifications, or external devices.
+Right-click a row and choose **Ignore** (無視する). The session moves to the bottom of the list in gray, with its current status in parentheses. It no longer counts toward the icon's color, the counts, flashing, notifications, or external devices.
 
 - It stays ignored when its status changes, even if it starts waiting for you, so remember to turn this off when you want to hear from it again.
-- Choose 「無視する」 again to undo it. If the session finished in the meantime, it appears as finished, without a notification.
-- 「すべて既読」 ("Mark all as read") does not affect ignored sessions.
+- Choose **Ignore** again to undo it. If the session finished in the meantime, it appears as finished, without a notification.
+- **Mark all as read** does not affect ignored sessions.
 - andon forgets the choice when the session ends or when you exit andon. For Orca remotes, it also forgets when it can no longer read the paired server or when you close Orca on this PC.
 
 ## Background shells and dev servers
@@ -73,9 +73,9 @@ When Claude finishes a reply but leaves a shell running in the background, andon
 
 After you mark it as read:
 
-- While the shell is still running, the status is 「シェル実行中」 (shell running) in pale green. It is sorted with the running sessions.
-- If all the background shells are running something that listens on a port, such as a dev server, the status is 「待機（サーバー）」 (idle, server) in gray and counts as idle. To turn this off, uncheck 「セッションと通知」→「dev サーバーは待機として出す」 ("Sessions and notifications" → "Show dev servers as idle"). It is on by default.
-- To switch a single session the other way, right-click its row and choose 「待機として出す」 ("Show as idle"). A session with other shells then shows 「待機（シェル）」 (idle, shell). andon remembers this until the session ends or you exit andon.
+- While the shell is still running, the status is "shell running" in pale green. It is sorted with the running sessions.
+- If all the background shells are running something that listens on a port, such as a dev server, the status is "idle (server)" in gray and counts as idle. To turn this off, uncheck **Sessions and notifications → Show dev servers as idle** (セッションと通知 → dev サーバーは待機として出す). It is on by default.
+- To switch a single session the other way, right-click its row and choose **Show as idle** (待機として出す). A session with other shells then shows "idle (shell)". andon remembers this until the session ends or you exit andon.
 - If the shell ends and Claude continues, the session goes back to running. If the shell ends and Claude does not continue, it becomes idle.
 
 You are told that a reply has finished either way.
@@ -84,34 +84,34 @@ You are told that a reply has finished either way.
 
 When a session starts waiting or finishes and andon is not in front, andon shows a Windows notification and flashes its title bar.
 
-- The title is the status and the session name, such as 「許可待ち · api-refactor」. The text is the agent and the folder, such as "Claude Code · backend". The folder is left out when it is the same as the name.
+- The title is the status and the session name, such as "Waiting for permission · api-refactor" (許可待ち · api-refactor). The text is the agent and the folder, such as "Claude Code · backend". The folder is left out when it is the same as the name.
 - If several sessions change at once, the title shows the first one and how many others there are, and the text lists up to three of the others.
 - Click a notification to open the session in its title.
 - Notifications come from `andon`. To stop them or hide the banners, open Settings → System → Notifications in Windows and choose `andon`. If you start `.\andon.ps1` directly in a PowerShell window you are using, they come from PowerShell instead, so that andon's name does not stay on that shell.
 
 Flashing stops when you bring andon or the session's window to the front, or when the session is no longer waiting or finished. andon does not flash if the session's window is already in front. It recognizes VS Code windows by the folder or workspace name in the title, so this does not work if you have changed `window.title` in VS Code. In Windows Terminal and Orca, flashing stops even if you are looking at another tab.
 
-The icon in the notification area is red if a session you have not looked at yet is waiting, yellow if one has finished, green if every session is running, and gray otherwise. The window title and the icon's tooltip show how many red and yellow sessions there are in total, as 「待ち 3 件」 (3 waiting). andon does not appear on the taskbar.
+The icon in the notification area is red if a session you have not looked at yet is waiting, yellow if one has finished, green if every session is running, and gray otherwise. The window title and the icon's tooltip show how many red and yellow sessions there are in total. andon does not appear on the taskbar.
 
 ## Choosing which sessions to show
 
-Under 「セッションと通知」 ("Sessions and notifications"), choose separately for 「ターミナルのセッション」 ("Terminal sessions") and 「Orca のセッション」 ("Orca sessions"):
+Under **Sessions and notifications** (セッションと通知), choose separately for **Terminal sessions** (ターミナルのセッション) and **Orca sessions** (Orca のセッション):
 
-| Choice | List, icon, and flashing | Windows notifications |
-|---|---|---|
-| 「表示して通知する」 ("Show and notify") | Yes | Yes |
-| 「表示するだけ（通知しない）」 ("Show only (no notification)") | Yes | No |
-| 「表示しない」 ("Hide") | No | No |
+| Choice | On screen | List, icon, and flashing | Windows notifications |
+|---|---|---|---|
+| Show and notify | 表示して通知する | Yes | Yes |
+| Show only | 表示するだけ（通知しない） | Yes | No |
+| Hide | 表示しない | No | No |
 
 - "Orca sessions" are sessions in Orca panes and on [Orca remotes](orca.md#orca-remotes). "Terminal sessions" are all the others, including those in VS Code and in the extension panels.
 - Terminal sessions start as "Show and notify". Orca sessions start as "Show only", because Orca has its own notifications.
-- 「Orca のセッション」 appears in the menu while Orca is running, or when you have changed it from "Show only".
+- **Orca sessions** is in the menu while Orca is running, or when you have changed it from "Show only".
 - Sessions that finished while hidden appear as idle when you show them again.
 - andon remembers your choice.
 
 ## Claude's compaction
 
-Claude Code sometimes compacts the conversation of an idle session on its own ("Compacted while idle"). The session is running during that time, so andon would tell you that it finished. To avoid this, check 「Claude と Codex」→「Claude の圧縮を「完了」にしない」 ("Claude and Codex" → "Don't show Claude's compaction as finished").
+Claude Code sometimes compacts the conversation of an idle session on its own ("Compacted while idle"). The session is running during that time, so andon would tell you that it finished. To avoid this, check **Claude and Codex → Don't show Claude's compaction as finished** (Claude と Codex → Claude の圧縮を「完了」にしない).
 
 - andon first shows what it will write and asks you to confirm. It then adds two hooks, `PreCompact` and `PostCompact`, to Claude Code's settings (`~/.claude/settings.json`), after copying the file to `settings.json.andon-backup`. It does not change a single character of your other settings. If the file cannot be read as UTF-8, andon does not touch it.
 - When you uncheck it, andon removes only its own hooks. If the file had no `hooks` before, an empty `hooks` stays.
@@ -122,24 +122,24 @@ Claude Code sometimes compacts the conversation of an idle session on its own ("
 
 ## Usage limits
 
-Check 「利用状況」→「Claude と Codex のリミットを出す」 ("Usage" → "Show Claude and Codex limits") to show how much of your 5-hour and weekly limits you have used, at the bottom of the window. It is off by default.
+Check **Usage → Show Claude and Codex limits** (利用状況 → Claude と Codex のリミットを出す) to show how much of your 5-hour and weekly limits you have used, at the bottom of the window. It is off by default.
 
 - `5h` is the 5-hour limit and `7d` is the weekly one. The time next to the percentage is how long until the limit resets: `4h32m` is 4 hours and 32 minutes. If Claude has limits for specific models, they appear under the model's name.
 - A limit turns yellow when less than 30% is left, and red when less than 10% is left. Hover over it to see when it resets.
-- Check 「残量で表示」 ("Show remaining") to show what is left instead of what you have used. andon does not remember this after it restarts.
+- Check **Show remaining** (残量で表示) to show what is left instead of what you have used. andon does not remember this after it restarts.
 - In the vertical layout, each limit has its own line. In the horizontal layout, Claude and Codex share one line if the window is wide enough, and get one line each if it is not. In a narrow window, each limit has its own line, as in the vertical layout. If there is no room for the time until reset, it is left out.
 - While the window is shown, andon briefly starts the `claude` and `codex` on your PC every 5 minutes to ask for the numbers. It does not send a prompt or read your credentials. You don't need VS Code or its extensions for this.
-- If andon cannot get new numbers, it shows the last ones in gray with their time, such as 「（10:00 時点）」 (as of 10:00), or 「（前の値）」 (previous value) if it does not know the time. The session list is not affected.
+- If andon cannot get new numbers, it shows the last ones in gray with their time, such as "as of 10:00" (10:00 時点), or marked "previous value" (前の値) if it does not know the time. The session list is not affected.
 
 [How it works](how-it-works.md#usage-limits) has the details.
 
 ## Window, theme, and layout
 
-- **Layout:** andon starts in the vertical layout, which has three lines per session: status and elapsed time, session name, and folder. It suits a narrow window at the edge of the screen. The top shows how many permission requests and finished sessions you have not seen yet. Check 「表示」→「横並び」 ("View" → "Horizontal layout") for a table with one row per session. Switching does not change the size or position of the window, and andon remembers your choice.
-- **Folder name only:** in the vertical layout, andon shows only the folder name. Uncheck 「表示」→「フォルダ名のみ表示」 ("View" → "Folder name only") for the full path. A long path is shortened in the middle, keeping the last folder. andon does not remember this after it restarts.
-- **Theme:** under 「表示」→「テーマ」 ("View" → "Theme"), choose 「ライト」 ("Light"), 「ダーク」 ("Dark"), or 「Windows に合わせる」 ("Match Windows", the default). The last one follows the app mode in Settings → Personalization → Colors, and changes as soon as you change it there. The colors of the icon in the notification area are the same in every theme.
-- **Always on top:** 「常に手前」 is a checkbox in the window.
+- **Layout:** andon starts in the vertical layout, which has three lines per session: status and elapsed time, session name, and folder. It suits a narrow window at the edge of the screen. The top shows how many permission requests and finished sessions you have not seen yet. Check **View → Horizontal layout** (表示 → 横並び) for a table with one row per session. Switching does not change the size or position of the window, and andon remembers your choice.
+- **Folder name only:** in the vertical layout, andon shows only the folder name. Uncheck **View → Folder name only** (表示 → フォルダ名のみ表示) for the full path. A long path is shortened in the middle, keeping the last folder. andon does not remember this after it restarts.
+- **Theme:** under **View → Theme** (表示 → テーマ), choose **Light** (ライト), **Dark** (ダーク), or **Match Windows** (Windows に合わせる, the default). The last one follows the app mode in Settings → Personalization → Colors, and changes as soon as you change it there. The colors of the icon in the notification area are the same in every theme.
+- **Always on top** (常に手前) is a checkbox in the window.
 - **Size and position:** andon remembers them. If the window would be off the screen, for example because you disconnected a monitor, andon moves it onto the nearest screen.
-- **Closing:** closing or minimizing the window hides it in the notification area. Click the icon to show or hide it, or choose 「andon を表示」 ("Show andon") in its menu. To quit, right-click the icon and choose 「終了」 ("Exit").
+- **Closing:** closing or minimizing the window hides it in the notification area. Click the icon to show or hide it, or choose **Show andon** (andon を表示) in its menu. To quit, right-click the icon and choose **Exit** (終了).
 
 andon keeps these settings in the registry, under `HKCU\Software\tbshiki\andon`.

@@ -1,6 +1,6 @@
 # External devices
 
-andon can show its session list on a small device connected over USB. This folder holds the programs that run on the devices. The PC side is [`andon-device-bridge.ps1`](../andon-device-bridge.ps1), which andon runs while **外部デバイスに表示する** is checked in its tray menu.
+andon can show its session list on a small device connected over USB. This folder holds the programs that run on the devices. The PC side is [`andon-device-bridge.ps1`](../andon-device-bridge.ps1), which andon runs while **Show on an external device** (外部デバイスに表示する) is checked in its tray menu.
 
 The only device so far is the M5Stack CoreS3, running MicroPython (M5Stack's UIFlow2).
 
@@ -8,7 +8,7 @@ The files in this folder are not part of the Release zip. Get them from this rep
 
 ## What andon does
 
-Nothing is sent to a device until you check **外部デバイスに表示する** ("Show on an external device"). While it is checked:
+Nothing is sent to a device until you check **Show on an external device**. While it is checked:
 
 - andon writes the status, name, folder, and time of the last change of each session in the list to `%LOCALAPPDATA%\andon\device\state.json`, whenever something changes. It does not write any text from prompts or replies.
 - andon runs the bridge as a separate process without a window. The bridge opens the COM ports of Espressif USB devices (ESP32 boards such as the CoreS3), asks each device to identify itself, and sends the content of `state.json` over USB only to those that answer as an andon device. Nothing is sent over the network.
@@ -68,7 +68,7 @@ This erases the firmware that is on the CoreS3. The program was tested with UIFl
 
 ### 2. Copy the program
 
-Uncheck **外部デバイスに表示する** in andon's tray menu first. While it is on, the bridge keeps the COM port open and the copy fails. Then run this from the root of the repository:
+Uncheck **Show on an external device** in andon's tray menu first. While it is on, the bridge keeps the COM port open and the copy fails. Then run this from the root of the repository:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\devices\tools\deploy-cores3.ps1 -Port COM6
@@ -81,19 +81,19 @@ If the text is sideways or upside down, try 0 to 3 for `ROTATION` in `devices/co
 
 ### 3. Show the sessions
 
-Check **外部デバイスに表示する** in andon's tray menu. The list appears on the CoreS3 in a few seconds.
+Check **Show on an external device** in andon's tray menu. The list appears on the CoreS3 in a few seconds.
 
-- The header counts pending approvals (許可待ち) and unread completions (完了). If the bridge message omits pending sessions, the header shows the total pending count instead.
+- The header counts permission requests (許可待ち) and finished sessions (完了) that you have not looked at yet. If the bridge message omits pending sessions, the header shows the total pending count instead.
 - Each row shows a status icon, elapsed time, session name, agent and folder name. Remote folders keep the environment name. The screen fits four rows in landscape and five in portrait.
 - The bridge looks for Espressif USB devices (VID 303A) and asks each one to identify itself. It sends the sessions only to a device that answers (see [protocol.md](protocol.md)), so other ESP32 boards do not receive them.
 - Hold a finger on the screen to mute or unmute the sound.
-- When nothing has arrived for six seconds, the CoreS3 shows 接続待ち (waiting for a connection). The numbers at the bottom are for troubleshooting: seconds since boot (`up`), bytes received (`rx`), time taken to draw once (`draw`), whether off-screen drawing is available (`cv`), and the screen size.
+- When nothing has arrived for six seconds, the CoreS3 shows that it is waiting for a connection (接続待ち). The numbers at the bottom are for troubleshooting: seconds since boot (`up`), bytes received (`rx`), time taken to draw once (`draw`), whether off-screen drawing is available (`cv`), and the screen size.
 
 ### Troubleshooting
 
-- **The CoreS3 stays on 接続待ち:** look at `%LOCALAPPDATA%\andon\device\bridge.log`. A line such as `接続: COM6（cores3）` means that the bridge found it.
-- **The log says 名乗らないので送らない (it did not identify itself):** press the RST button on the CoreS3 briefly. Unplugging the cable is not enough when it runs on its battery.
-- **The screen is black, or nothing changes:** errors are not shown on the screen. Uncheck **外部デバイスに表示する**, then run this to see the error on the PC:
+- **The CoreS3 keeps waiting for a connection (接続待ち):** look at `%LOCALAPPDATA%\andon\device\bridge.log`. A line that starts with `接続:` (connected), such as `接続: COM6（cores3）`, means that the bridge found it.
+- **The log says that the device did not identify itself (名乗らないので送らない):** press the RST button on the CoreS3 briefly. Unplugging the cable is not enough when it runs on its battery.
+- **The screen is black, or nothing changes:** errors are not shown on the screen. Uncheck **Show on an external device**, then run this to see the error on the PC:
 
   ```powershell
   python -m mpremote connect COM6 exec "import main"
