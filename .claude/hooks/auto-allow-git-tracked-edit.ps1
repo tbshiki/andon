@@ -1,13 +1,13 @@
 ﻿#Requires -Version 5.1
 
-# PreToolUse hook: Git 管理下(追跡済み)のファイルへの Edit/Write を自動許可する。
-# 未追跡・無視対象・リポジトリ外のファイルは判定を返さず、通常の許可フローに委ねる。
-# .claude/ と .github/ の下は、追跡済みでも自動許可しない。AI の権限(この hook 自身や deny の設定)と
-# CI を決めるファイルなので、確認なしで書き換えさせない。
-# AGENTS.md と CLAUDE.md(サブフォルダのものも)も自動許可しない。AI への決まりを書いたファイルで、
-# 書き換えると次のセッションからも効くため。
-# -Root で、追跡済みかを確かめるリポジトリを指定できる(既定は Claude Code のプロジェクトの root)。
-# このリポジトリを別のリポジトリの中に置き、外側を root にして開くときに、内側のリポジトリにも使えるようにする。
+# PreToolUse hook: allows Edit/Write automatically for files that Git tracks.
+# For untracked files, ignored files and files outside the repository, it returns no decision and leaves them to the normal permission flow.
+# Files under .claude/ and .github/ are not allowed automatically even if they are tracked. They decide the permissions of the AI
+# (this hook itself and the deny settings) and the CI, so they must not be changed without asking.
+# AGENTS.md and CLAUDE.md (in subfolders too) are not allowed automatically either. They hold the rules for the AI,
+# and a change to them also applies to later sessions.
+# -Root selects the repository in which to check whether a file is tracked (default: the root of the Claude Code project).
+# This lets the hook work for this repository too when it is inside another repository and the outer one is opened as the root.
 param([string]$Root)
 
 $ErrorActionPreference = 'Stop'
@@ -15,8 +15,8 @@ Set-StrictMode -Version 2.0
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 try {
-    # Claude Code は UTF-8 で送る。[Console]::In はコンソールのコードページで読み、日本語のパスが化けるので、
-    # バイト列を UTF-8 として読む
+    # Claude Code sends UTF-8. [Console]::In reads with the code page of the console, which breaks Japanese paths,
+    # so read the bytes as UTF-8
     $stdin = New-Object System.IO.MemoryStream
     [Console]::OpenStandardInput().CopyTo($stdin)
     $payload = [System.Text.Encoding]::UTF8.GetString($stdin.ToArray()).TrimStart([char]0xFEFF) | ConvertFrom-Json
@@ -29,8 +29,8 @@ try {
         $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
     }
 
-    # --literal-pathspecs: [ ] * ? をワイルドカードとして扱わない(未追跡の [a]b.ps1 が追跡済みの ab.ps1 に一致しないように)
-    # --full-name -z: リポジトリの root からの相対パスを、引用符で囲まずに返す
+    # --literal-pathspecs: does not treat [ ] * ? as wildcards (so that an untracked [a]b.ps1 does not match a tracked ab.ps1)
+    # --full-name -z: returns the path relative to the root of the repository, without quotes around it
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'SilentlyContinue'
     $listed = & git -C $root --literal-pathspecs ls-files --error-unmatch --full-name -z -- $filePath 2>$null
@@ -46,7 +46,7 @@ try {
         hookSpecificOutput = @{
             hookEventName            = 'PreToolUse'
             permissionDecision       = 'allow'
-            permissionDecisionReason = 'Git 管理下のファイルのため自動許可'
+            permissionDecisionReason = 'Allowed automatically because Git tracks the file'
         }
     } | ConvertTo-Json -Compress -Depth 4
     exit 0

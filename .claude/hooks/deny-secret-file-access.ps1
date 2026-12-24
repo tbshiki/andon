@@ -1,15 +1,14 @@
 ﻿#Requires -Version 5.1
 
-# PreToolUse hook: シェルコマンド(Bash / PowerShell)が秘密情報ファイル
-# (.env、*.key、*.pem、secrets.*、.credentials.json、.codex/auth.json)を
-# 参照している場合にブロックする。
-# .env.example は除外する。process.env のようなプロパティ参照は誤検知しない
-# (直前が単語文字の ".env" はパスと見なさない)。
-# PowerShell の $e.Key や $a[0].Key のような、変数か括弧のすぐ後ろの大文字の ".Key" も鍵ファイルと見なさない。
-# 小文字の ".key" は、bash の $name.key のようにファイル名になりうるので除外しない。
-# GitHub Actions の式 ${{ secrets.GITHUB_TOKEN }} は、ファイルではないので secrets.* と見なさない。
-# コマンドの文字列を正規表現で調べるだけの補助的な防止であり、文字列の分割や変数を使えば回避できる。
-# 権限の境界としては扱わない。ファイルを読むコマンドは .claude/settings.json で自動許可しないこと。
+# PreToolUse hook: blocks shell commands (Bash / PowerShell) that refer to files with secrets
+# (.env, *.key, *.pem, secrets.*, .credentials.json, .codex/auth.json).
+# .env.example is allowed. Property references such as process.env are not blocked by mistake
+# (".env" right after a word character does not count as a path).
+# An uppercase ".Key" right after a variable or a bracket, as in $e.Key and $a[0].Key of PowerShell, does not count as a key file either.
+# A lowercase ".key" is not left out, because it can be a file name, as in $name.key of bash.
+# The expression ${{ secrets.GITHUB_TOKEN }} of GitHub Actions is not a file, so it does not count as secrets.*.
+# This only checks the text of the command with regular expressions. It is an extra safeguard that can be bypassed by splitting strings or using variables.
+# Do not treat it as a permission boundary. Do not allow commands that read files automatically in .claude/settings.json.
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -27,35 +26,35 @@ function Deny([string]$reason) {
 }
 
 try {
-    # Claude Code は UTF-8 で送る。[Console]::In はコンソールのコードページで読み、日本語が化けるので、
-    # バイト列を UTF-8 として読む
+    # Claude Code sends UTF-8. [Console]::In reads with the code page of the console, which breaks Japanese,
+    # so read the bytes as UTF-8
     $stdin = New-Object System.IO.MemoryStream
     [Console]::OpenStandardInput().CopyTo($stdin)
     $payload = [System.Text.Encoding]::UTF8.GetString($stdin.ToArray()).TrimStart([char]0xFEFF) | ConvertFrom-Json
     $command = [string]$payload.tool_input.command
     if ([string]::IsNullOrWhiteSpace($command)) { exit 0 }
 
-    # 許可対象の .env.example を除去してから判定する
+    # Remove .env.example, which is allowed, before checking
     $scrubbed = $command -ireplace '\.env\.example', ''
 
     if ($scrubbed -imatch '(^|[^\w-])\.env(\.|\b)') {
-        Deny '.env ファイルへのアクセスは禁止されています(AGENTS.md の秘密情報保護ルール)'
+        Deny 'Access to .env files is not allowed (the rule in AGENTS.md that protects secrets)'
     }
-    # 大文字小文字を区別して、プロパティ参照の ".Key" だけを除いてから判定する
+    # Remove only the property reference ".Key" (case-sensitive) before checking
     $keyScrubbed = $scrubbed -creplace '(\$[\w:]+(\.\w+)*|[)\]])\.Key\b', ''
     if ($keyScrubbed -imatch '\.(key|pem)(\b|$)') {
-        Deny '鍵ファイル(*.key / *.pem)へのアクセスは禁止されています(AGENTS.md の秘密情報保護ルール)'
+        Deny 'Access to key files (*.key / *.pem) is not allowed (the rule in AGENTS.md that protects secrets)'
     }
-    # ${{ ... }} の中は GitHub Actions の式なので、取り除いてから判定する
+    # What is inside ${{ ... }} is an expression of GitHub Actions, so remove it before checking
     $expressionScrubbed = $scrubbed -replace '\$\{\{[\s\S]*?\}\}', ''
     if ($expressionScrubbed -imatch '(^|[^\w-])secrets\.\w') {
-        Deny 'secrets.* ファイルへのアクセスは禁止されています(AGENTS.md の秘密情報保護ルール)'
+        Deny 'Access to secrets.* files is not allowed (the rule in AGENTS.md that protects secrets)'
     }
     if ($scrubbed -imatch '\.credentials\.json\b') {
-        Deny '認証情報ファイル(.credentials.json)へのアクセスは禁止されています(AGENTS.md の秘密情報保護ルール)'
+        Deny 'Access to the file with credentials (.credentials.json) is not allowed (the rule in AGENTS.md that protects secrets)'
     }
     if ($scrubbed -imatch '\.codex[\\/]auth\.json\b') {
-        Deny 'Codex 認証情報ファイル(.codex/auth.json)へのアクセスは禁止されています(AGENTS.md の秘密情報保護ルール)'
+        Deny 'Access to the file with the Codex credentials (.codex/auth.json) is not allowed (the rule in AGENTS.md that protects secrets)'
     }
     exit 0
 }

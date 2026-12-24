@@ -1,7 +1,7 @@
 name: release
 
-# v<版> の tag を push すると、tag のコミットでテストし、配る zip（andon-<版>.zip）を付けた下書きの Release を作る。
-# 公開は、ユーザーが GitHub で下書きを確かめてから行う。公開すると、immutable releases で asset と tag が固定される
+# When a tag v<version> is pushed, this tests the commit of the tag and creates a draft release with the zip to distribute (andon-<version>.zip).
+# The user checks the draft on GitHub and then publishes it. Publishing fixes the assets and the tag (immutable releases)
 on:
   push:
     tags: ['v*']
@@ -12,14 +12,14 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    # 境界の判定を誤って GUI が起動しても、既定の 6 時間待ち続けないようにする
+    # If the dot-source boundary fails and the GUI starts, do not wait for the default of 6 hours
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         shell: [powershell, pwsh]
     steps:
-      # test.yml と同じ手順。action は tag ではなくコミットの SHA で固定する。更新は Dependabot が行う
+      # The same steps as in test.yml. Actions are pinned to the SHA of a commit, not to a tag. Dependabot updates them
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -34,27 +34,27 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
-      contents: write   # 下書きの Release を作るため。tag は作らない（--verify-tag）
+      contents: write   # to create the draft release. It does not create the tag (--verify-tag)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0   # tag のコミットが main にあるかを確かめるため、履歴をすべて取る
+          fetch-depth: 0   # the whole history, to check that the commit of the tag is on main
       - name: Check tag and version
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
         run: |
           . ./install.ps1
-          if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)$') { throw "tag が v<MAJOR.MINOR.PATCH> の形ではありません: $env:TAG" }
+          if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)$') { throw "The tag is not in the form v<MAJOR.MINOR.PATCH>: $env:TAG" }
           $version = $Matches[1]
           $inFile = Get-AndonVersion -Path ./andon.ps1
-          if ($version -ne $inFile) { throw "tag の版（$version）と andon.ps1 の版（$inFile）が違います" }
-          # 作業用ブランチのコミットから Release を作らない。main は、ここで取り直したものと比べる
+          if ($version -ne $inFile) { throw "The version of the tag ($version) differs from the version in andon.ps1 ($inFile)" }
+          # Do not create a release from a commit on a working branch. Compares with main as fetched here
           git fetch --no-tags origin main
-          if ($LASTEXITCODE -ne 0) { throw 'main を取れませんでした' }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch main' }
           git merge-base --is-ancestor HEAD FETCH_HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'tag のコミットが main にありません' }
+          if ($LASTEXITCODE -ne 0) { throw 'The commit of the tag is not on main' }
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "VERSION=$version"
       - name: Create draft release
         shell: pwsh
@@ -93,4 +93,4 @@ jobs:
           $notesFile = Join-Path $env:RUNNER_TEMP 'notes.md'
           Set-Content -LiteralPath $notesFile -Value $notes.Replace('{version}', $env:VERSION) -Encoding utf8
           gh release create $env:TAG $zip --draft --verify-tag --title "andon $env:VERSION" --notes-file $notesFile
-          if ($LASTEXITCODE -ne 0) { throw 'gh release create に失敗しました' }
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
