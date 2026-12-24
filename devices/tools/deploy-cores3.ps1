@@ -1,21 +1,21 @@
 ﻿<#
 .SYNOPSIS
-CoreS3（UIFlow2）に、andon の表示のファイルを写して、CoreS3 を起動し直す。
+Copies the files of andon's display to a CoreS3 (UIFlow2) and restarts the CoreS3.
 
 .DESCRIPTION
-mpremote（pip install mpremote）を python -m mpremote で呼んで、/flash/ に次を写す: main.py、config.py、screen.py、ja_font.py、
-andon_model.py（devices/common/ から）、ja16.bin、ja24.bin。
-andon のブリッジが同じ COM ポートを開いていると写せないので、先に、andon のトレイのメニューの「外部デバイスに表示する」を
-外す。
+Calls mpremote (pip install mpremote) as python -m mpremote and copies these to /flash/: main.py, config.py, screen.py, ja_font.py,
+andon_model.py (from devices/common/), ja16.bin, ja24.bin.
+This does not work while andon's bridge has the same COM port open, so first uncheck "Show on a USB device" in andon's
+tray menu.
 
 .PARAMETER Port
-CoreS3 の COM ポート（例: COM5）。
+The COM port of the CoreS3 (for example, COM5).
 
 .PARAMETER Demo
-付けると /flash/demo を置き、作り物の行を出す。付けないと /flash/demo を消す。
+Creates /flash/demo, which shows made-up rows. Without it, /flash/demo is deleted.
 
 .PARAMETER SkipFonts
-フォント（ja16.bin、ja24.bin。合わせて 380KB ほど）を写さない。2 回目からはこれで速くなる。
+Does not copy the fonts (ja16.bin and ja24.bin, about 380 KB together). Makes it faster from the second time on.
 #>
 [CmdletBinding()]
 param(
@@ -41,15 +41,15 @@ if (-not $SkipFonts) {
     $files += @((Join-Path $device 'fonts\ja16.bin'), (Join-Path $device 'fonts\ja24.bin'))
 }
 
-# pip で入れた mpremote は、PATH に入らないことがあるので、python -m で呼ぶ
+# mpremote installed with pip may not be on PATH, so call it with python -m
 function Invoke-Mpremote {
     param([string[]]$Arguments)
     & python -m mpremote connect $Port @Arguments
-    if ($LASTEXITCODE -ne 0) { throw ('mpremote が失敗しました: ' + ($Arguments -join ' ')) }
+    if ($LASTEXITCODE -ne 0) { throw ('mpremote failed: ' + ($Arguments -join ' ')) }
 }
 
-# 失敗してよい呼び出し。Windows PowerShell 5.1 は、ErrorActionPreference が Stop のとき、
-# ネイティブのコマンドが標準エラーに書くだけで止まる（2>$null でも）。ここだけ Continue にする
+# A call that may fail. With ErrorActionPreference set to Stop, Windows PowerShell 5.1 stops
+# when a native command only writes to standard error (even with 2>$null). Use Continue only here
 function Invoke-MpremoteQuiet {
     param([string[]]$Arguments)
     $saved = $ErrorActionPreference
@@ -59,9 +59,9 @@ function Invoke-MpremoteQuiet {
 }
 
 foreach ($file in $files) {
-    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw ('ファイルがありません: ' + $file) }
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw ('File not found: ' + $file) }
     $name = Split-Path -Leaf $file
-    Write-Host ('写す: ' + $name)
+    Write-Host ('Copying: ' + $name)
     Invoke-Mpremote @('fs', 'cp', $file, (':/flash/' + $name))
 }
 
@@ -70,13 +70,13 @@ if ($Demo) {
     [IO.File]::WriteAllText($flag, '')
     Invoke-Mpremote @('fs', 'cp', $flag, ':/flash/demo')
     Remove-Item -LiteralPath $flag
-    Write-Host 'デモの印を置いた'
+    Write-Host 'Created the demo file'
 }
 else {
-    Invoke-MpremoteQuiet @('fs', 'rm', ':/flash/demo')  # ふつうは無いので、失敗してよい
+    Invoke-MpremoteQuiet @('fs', 'rm', ':/flash/demo')  # It usually does not exist, so this may fail
 }
 
-Write-Host '起動し直す'
-# 起動し直すと USB が一度切れるので、mpremote が失敗を返すことがある。ここでは失敗を見ない
+Write-Host 'Restarting'
+# Restarting disconnects USB for a moment, so mpremote may report a failure. Ignore it here
 Invoke-MpremoteQuiet @('exec', 'import machine; machine.reset()')
-Write-Host '済み。数秒で CoreS3 が起動し直す'
+Write-Host 'Done. The CoreS3 restarts in a few seconds'

@@ -1,72 +1,81 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Claude Code の hook から呼ばれ、会話の圧縮（compaction）の前と後の時刻を、andon の記録のフォルダに書く。
+    Called from Claude Code's hooks. Writes the times before and after the compaction of a conversation to andon's folder.
 
 .DESCRIPTION
-    Claude Code は、待機しているセッションの会話を自分で圧縮することがある。そのあいだ claude agents --json は busy を返すので、
-    andon には、利用者のターンが終わったのと見分けられない。利用者がトレイのメニューで選んだときだけ、andon は Claude Code の
-    settings.json に、圧縮の前（PreCompact）と後（PostCompact）に動くこの hook を足す。このスクリプトは、次のものだけを
-    %LOCALAPPDATA%\andon\claude\<セッションの ID>.json に書く。
+    Claude Code sometimes compacts the conversation of an idle session on its own. During that time, claude agents --json returns
+    busy, so andon cannot tell it apart from a turn of the user that has just finished. Only when the user chooses so in the tray
+    menu, andon adds this hook, which runs before (PreCompact) and after (PostCompact) a compaction, to Claude Code's settings.json.
+    This script writes only the following to %LOCALAPPDATA%\andon\claude\<session ID>.json.
 
-    - セッションの ID、圧縮の前の時刻（Pre）、後の時刻（Post）、きっかけ（manual か auto）
+    - The session ID, the times before (Pre) and after (Post) the compaction, and the trigger (manual or auto)
 
-    会話の中身、会話の記録の場所、作業フォルダは書かない。標準出力には何も出さず、終了コードはいつも 0
-    （PreCompact の hook は、出力や終了コードで圧縮を止められるため）。
+    It does not write the conversation, the location of its transcript, or the working folder. It prints nothing, and the exit code
+    is always 0 (the output or the exit code of a PreCompact hook can stop the compaction).
 
-    andon.ps1 と install.ps1 は、settings.json に andon の hook を足す・外す関数を、このファイルからドットソースして使う。
-    settings.json は、JSON として読んで書き直すことをせず、文字のまま、andon の hook のところだけを差し込み、外す
-    （ほかの設定を 1 文字も変えないため）。
+    andon.ps1 and install.ps1 dot-source this file for the functions that add andon's hooks to settings.json and remove them.
+    They do not parse settings.json and write it again. They insert and remove only andon's hooks in the text itself, so that
+    not a single character of the other settings changes.
 
 .EXAMPLE
-    例: '{"session_id":"s1","hook_event_name":"PreCompact","trigger":"auto"}' | powershell.exe -NoProfile -File .\andon-claude-hook.ps1
+    Example: '{"session_id":"s1","hook_event_name":"PreCompact","trigger":"auto"}' | powershell.exe -NoProfile -File .\andon-claude-hook.ps1
 #>
 
 # ---------------------------------------------------------------------------
-# 場所と、settings.json に書くもの
+# Places, and what goes into settings.json
 # ---------------------------------------------------------------------------
 
-# andon が使うイベント
+# The events that andon uses
 $script:AndonClaudeHookEvents = @('PreCompact', 'PostCompact')
-# andon の hook は、handler の文字にこの名前を含むもので見分ける
+# andon's hooks are recognized by this name in the text of the handler
 $script:AndonClaudeHookName = 'andon-claude-hook.ps1'
 
+function Get-AndonClaudeHookText {
+    <# The text of an error, from andon-text.ps1 when andon or install.ps1 has loaded it. Claude Code runs this script alone;
+       nothing is shown then, so the key is enough #>
+    param([string]$Key, [object[]]$Values = @())
+    if (Get-Command Get-AndonText -CommandType Function -ErrorAction SilentlyContinue) { return Get-AndonText $Key $Values }
+    return (@($Key) + $Values) -join ' '
+}
+
 function Get-AndonClaudeHome {
-    <# Claude Code の設定のフォルダ。CLAUDE_CONFIG_DIR があればそこ、なければ ~/.claude #>
+    <# The folder of Claude Code's settings: CLAUDE_CONFIG_DIR if it is set, ~/.claude otherwise #>
     if ($env:CLAUDE_CONFIG_DIR) { return $env:CLAUDE_CONFIG_DIR }
     return Join-Path $env:USERPROFILE '.claude'
 }
 
 function Get-AndonClaudeStateDir {
-    <# hook が書き、andon が読む記録のフォルダ。andon のインストール先の外に置く（アップデートで消えないように） #>
+    <# The folder of the records that the hook writes and andon reads. Outside andon's own folder, so that an update does not delete them #>
     param([string]$LocalAppData = $env:LOCALAPPDATA)
     return Join-Path $LocalAppData 'andon\claude'
 }
 
 function Get-AndonClaudePowerShell {
-    <# hook を動かす Windows PowerShell 5.1 の場所。PATH に左右されないよう、絶対パスにする #>
+    <# The location of Windows PowerShell 5.1, which runs the hook. An absolute path, so that it does not depend on PATH #>
     param([string]$SystemRoot = $env:SystemRoot)
     return Join-Path $SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 }
 
 # ---------------------------------------------------------------------------
-# JSON の文字の中の位置を調べる（値は作らない。settings.json を、文字のまま書き換えるため）
+# Finding positions in the text of the JSON (without creating values, because settings.json is edited as text)
 # ---------------------------------------------------------------------------
 
-# 空白のあとの、文字列（s）、記号（p）、数と true・false・null（v）のどれか 1 つ
+# After white space, one of: a string (s), a punctuation character (p), or a number, true, false or null (v)
 $script:AndonJsonTokenPattern = [regex]'\G[ \t\r\n]*(?:(?<s>"(?:[^"\\]|\\[\s\S])*")|(?<p>[{}\[\]:,])|(?<v>-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null))'
 $script:AndonJsonSpacePattern = [regex]'\G[ \t\r\n]*'
 
 function Read-AndonJsonRoot {
-    <# $Text の全体を、1 つの JSON の object として読み、値ごとの種類（Type）と範囲（Start から End の手前まで）を返す。
-       object は Members（Key、Start（キーの始まり）、End、Value）、array は Items を持つ。JSON として読めなければ、
-       全体が object でなければ、例外。キーは、エスケープを解かない文字のまま（andon が探すキーは、英字だけ）。
-       1 文字ずつ見ると遅いので、正規表現で区切りながら、関数を呼ばずに読む（設定は、数百の値を持つことがある） #>
+    <# Reads the whole of $Text as one JSON object, and returns the type (Type) and the range (from Start to just before End) of each value.
+       An object has Members (Key, Start (where the key starts), End, Value), and an array has Items. Throws if the text is not valid JSON
+       or is not an object. Keys stay as they are written, with their escapes (the keys that andon looks for have only letters).
+       Going through single characters is slow, so this splits the text with a regular expression and calls no functions
+       (the settings can have hundreds of values) #>
     param([string]$Text)
     $stack = New-Object System.Collections.Stack
     $top = $null
     $root = $null
-    # 次に来てよいもの: value、valueOrEnd（配列の初め）、keyOrEnd（オブジェクトの初め）、key、colon、commaOrEnd、end
+    # What may come next: value, valueOrEnd (start of an array), keyOrEnd (start of an object), key, colon, commaOrEnd, end
     $expect = 'value'
     $pos = 0
     $m = $script:AndonJsonTokenPattern.Match($Text, 0)
@@ -82,19 +91,19 @@ function Read-AndonJsonRoot {
                 $expect = 'colon'
             }
             elseif ($wantsValue) { $done = [pscustomobject]@{ Type = 'string'; Start = $s.Index; End = $s.Index + $s.Length; Members = @(); Items = @() } }
-            else { throw 'JSON の文字列の位置が正しくありません' }
+            else { throw (Get-AndonClaudeHookText 'hook.jsonString') }
         }
         elseif ($m.Groups['v'].Success) {
             $v = $m.Groups['v']
-            if (-not $wantsValue) { throw 'JSON の値の位置が正しくありません' }
+            if (-not $wantsValue) { throw (Get-AndonClaudeHookText 'hook.jsonValue') }
             $done = [pscustomobject]@{ Type = 'scalar'; Start = $v.Index; End = $v.Index + $v.Length; Members = @(); Items = @() }
         }
         else {
             $p = $m.Groups['p']
             $c = $p.Value
             if ($c -ceq '{' -or $c -ceq '[') {
-                if (-not $wantsValue) { throw 'JSON の括弧の位置が正しくありません' }
-                if ($stack.Count -ge 64) { throw 'JSON の入れ子が深すぎます' }
+                if (-not $wantsValue) { throw (Get-AndonClaudeHookText 'hook.jsonOpen') }
+                if ($stack.Count -ge 64) { throw (Get-AndonClaudeHookText 'hook.jsonDepth') }
                 $type = 'array'
                 $expect = 'valueOrEnd'
                 if ($c -ceq '{') { $type = 'object'; $expect = 'keyOrEnd' }
@@ -108,7 +117,7 @@ function Read-AndonJsonRoot {
                 $type = 'array'
                 $empty = 'valueOrEnd'
                 if ($c -ceq '}') { $type = 'object'; $empty = 'keyOrEnd' }
-                if (-not $top -or $top.Type -cne $type -or ($expect -cne $empty -and $expect -cne 'commaOrEnd')) { throw 'JSON の閉じ括弧の位置が正しくありません' }
+                if (-not $top -or $top.Type -cne $type -or ($expect -cne $empty -and $expect -cne 'commaOrEnd')) { throw (Get-AndonClaudeHookText 'hook.jsonClose') }
                 $done = $stack.Pop()
                 $done.End = $p.Index + 1
                 if ($type -ceq 'object') { $done.Members = $done.List.ToArray() } else { $done.Items = $done.List.ToArray() }
@@ -116,11 +125,11 @@ function Read-AndonJsonRoot {
                 if ($stack.Count -gt 0) { $top = $stack.Peek() }
             }
             elseif ($c -ceq ':') {
-                if ($expect -cne 'colon') { throw 'JSON の : の位置が正しくありません' }
+                if ($expect -cne 'colon') { throw (Get-AndonClaudeHookText 'hook.jsonColon') }
                 $expect = 'value'
             }
             else {
-                if ($expect -cne 'commaOrEnd' -or -not $top) { throw 'JSON の , の位置が正しくありません' }
+                if ($expect -cne 'commaOrEnd' -or -not $top) { throw (Get-AndonClaudeHookText 'hook.jsonComma') }
                 $expect = 'value'
                 if ($top.Type -ceq 'object') { $expect = 'key' }
             }
@@ -135,16 +144,16 @@ function Read-AndonJsonRoot {
                 $expect = 'commaOrEnd'
             }
         }
-        # 次の区切り。位置を渡して Match を呼び直すより、NextMatch のほうが PowerShell 7 でずっと速い（\G は、前の一致の終わりに当たる）
+        # The next token. NextMatch is much faster in PowerShell 7 than calling Match again with a position (\G matches at the end of the previous match)
         $m = $m.NextMatch()
     }
     $pos += $script:AndonJsonSpacePattern.Match($Text, $pos).Length
-    if ($expect -cne 'end' -or $pos -ne $Text.Length) { throw 'JSON として読めません' }
-    if ($root.Type -cne 'object') { throw 'settings.json の形が、オブジェクトではありません' }
+    if ($expect -cne 'end' -or $pos -ne $Text.Length) { throw (Get-AndonClaudeHookText 'hook.jsonInvalid') }
+    if ($root.Type -cne 'object') { throw (Get-AndonClaudeHookText 'hook.rootNotObject' 'settings.json') }
     return $root
 }
 function Get-AndonJsonMember {
-    <# object の node から、キーが $Key のもの。なければ $null #>
+    <# The member of an object node whose key is $Key, or $null #>
     param($Node, [string]$Key)
     foreach ($m in @($Node.Members)) { if ($m.Key -ceq $Key) { return $m } }
     return $null
@@ -157,7 +166,7 @@ function Get-AndonJsonNewline {
 }
 
 function Get-AndonJsonIndent {
-    <# $Pos のある行の、行頭の空白 #>
+    <# The white space at the start of the line that contains $Pos #>
     param([string]$Text, [int]$Pos)
     $start = 0
     if ($Pos -gt 0) { $start = $Text.LastIndexOf([char]10, $Pos - 1) + 1 }
@@ -165,8 +174,8 @@ function Get-AndonJsonIndent {
 }
 
 function Add-AndonJsonChild {
-    <# object か array の node（$Node）の最後に、$ChildText（「"キー": 値」か、値）を足した文字を返す。
-       $ChildText の 2 行目からは、足す場所の字下げを付ける。ほかの文字は変えない #>
+    <# Returns the text with $ChildText ("key": value, or a value) added at the end of an object or array node ($Node).
+       The second and later lines of $ChildText get the indentation of that place. No other character changes #>
     param([string]$Text, $Node, [string]$ChildText)
     $nl = Get-AndonJsonNewline $Text
     $children = @($Node.Members) + @($Node.Items)
@@ -186,7 +195,7 @@ function Add-AndonJsonChild {
 }
 
 function Remove-AndonJsonChild {
-    <# object か array の node（$Node）から、$Index 番目の子を除いた文字を返す。前後の区切りも除く。ほかの文字は変えない #>
+    <# Returns the text without child number $Index of an object or array node ($Node), and without the comma next to it. No other character changes #>
     param([string]$Text, $Node, [int]$Index)
     $children = @($Node.Members) + @($Node.Items)
     if ($Index -gt 0) { $from = $children[$Index - 1].End; $to = $children[$Index].End }
@@ -196,7 +205,7 @@ function Remove-AndonJsonChild {
 }
 
 function ConvertTo-AndonJsonString {
-    <# 文字を、JSON の文字列（引用符つき）にする。日本語などは、そのまま書く #>
+    <# Turns a text into a JSON string with quotes. Japanese and other non-ASCII characters are written as they are #>
     param([string]$Value)
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append('"')
@@ -211,13 +220,13 @@ function ConvertTo-AndonJsonString {
 }
 
 # ---------------------------------------------------------------------------
-# settings.json の hooks
+# hooks in settings.json
 # ---------------------------------------------------------------------------
 
 function Get-AndonClaudeHookGroupText {
-    <# settings.json のイベントに足す 1 組（andon の hook だけを持つ）の文字。改行は LF、字下げは 2 文字。
-       シェルを挟まないよう、command と args で書く。実行ポリシーに左右されないよう、Windows PowerShell 5.1 を
-       -ExecutionPolicy Bypass で起動する #>
+    <# The text of one group (with only andon's hook) to add to an event in settings.json. Lines end with LF, and the indentation is 2 spaces.
+       It uses command and args, so that no shell is involved, and starts Windows PowerShell 5.1 with -ExecutionPolicy Bypass, so that
+       it does not depend on the execution policy #>
     param([string]$ScriptPath, [string]$PowerShellPath = (Get-AndonClaudePowerShell))
     $lines = @(
         '{'
@@ -242,15 +251,15 @@ function Get-AndonClaudeHookGroupText {
 }
 
 function Find-AndonClaudeHandlers {
-    <# settings.json の文字（$Json）の hooks から、andon の hook（handler）を探す。1 つずつ、イベントの名前（Event）、
-       イベントの member（Member）、組の配列（Groups）、組の番号（GroupIndex）、組の hooks の配列（Handlers）、
-       handler の番号（HandlerIndex）、handler の文字（Text）を出す。hooks がなければ何も出さない。JSON として読めなければ例外 #>
+    <# Finds andon's hooks (handlers) in hooks in the text of settings.json ($Json). For each one, outputs the name of the event (Event),
+       the member of the event (Member), the array of groups (Groups), the number of the group (GroupIndex), the hooks array of the group (Handlers),
+       the number of the handler (HandlerIndex), and the text of the handler (Text). Outputs nothing without hooks. Throws if the text is not valid JSON #>
     param([string]$Json)
     $root = Read-AndonJsonRoot $Json
     $hooks = Get-AndonJsonMember $root 'hooks'
     if (-not $hooks -or $hooks.Value.Type -cne 'object') { return }
     foreach ($ev in @($hooks.Value.Members)) {
-        # andon が使うイベントの中だけを見る（ほかのイベントの hook には、名前を含んでいても触らない）
+        # Look only at the events that andon uses (hooks of other events are left alone, even if they contain the name)
         if ($script:AndonClaudeHookEvents -cnotcontains $ev.Key) { continue }
         if ($ev.Value.Type -cne 'array') { continue }
         $groups = @($ev.Value.Items)
@@ -262,7 +271,7 @@ function Find-AndonClaudeHandlers {
             for ($h = 0; $h -lt $handlers.Count; $h++) {
                 if ($handlers[$h].Type -cne 'object') { continue }
                 $text = $Json.Substring($handlers[$h].Start, $handlers[$h].End - $handlers[$h].Start)
-                # 動かすもの（command か、args の要素）に名前があるものだけ。説明などに名前を含むだけの hook は数えない
+                # Only if the name is in what runs (command, or an element of args). A hook that only mentions the name, such as in a description, does not count
                 $isAndon = $false
                 foreach ($hm in @($handlers[$h].Members)) {
                     $values = @()
@@ -283,10 +292,10 @@ function Find-AndonClaudeHandlers {
 }
 
 function Test-AndonClaudeHooks {
-    <# settings.json の文字に、andon の hook が、andon が使うイベントの全部にあるか。$ScriptPath を渡すと、
-       そのパスを動かすものだけを数える。読めなければ $false #>
+    <# Whether the text of settings.json has andon's hooks in all the events that andon uses. With $ScriptPath, only those that run
+       that path count. $false if the text cannot be read #>
     param([string]$Json, [string]$ScriptPath = '')
-    # 名前がどこにもなければ、JSON として読まずに済ませる（トレイのメニューを開くたびに呼ばれる）
+    # If the name is nowhere, there is no need to parse the JSON (this runs whenever the tray menu opens)
     if (-not $Json -or $Json.IndexOf($script:AndonClaudeHookName, [StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
     try { $found = @(Find-AndonClaudeHandlers $Json) }
     catch { return $false }
@@ -305,7 +314,7 @@ function Test-AndonClaudeHooks {
 }
 
 function Test-AndonClaudeHooksAny {
-    <# settings.json の文字に、andon の hook が 1 つでもあるか。読めなければ $false #>
+    <# Whether the text of settings.json has at least one of andon's hooks. $false if the text cannot be read #>
     param([string]$Json)
     if (-not $Json -or $Json.IndexOf($script:AndonClaudeHookName, [StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
     try { return @(Find-AndonClaudeHandlers $Json).Count -gt 0 }
@@ -313,8 +322,8 @@ function Test-AndonClaudeHooksAny {
 }
 
 function Remove-AndonClaudeHooks {
-    <# settings.json の文字（$Json）から、andon の hook を外した文字を返す。andon の hook だけの組と、それだけのイベントも外す。
-       ほかの文字は変えない。JSON として読めなければ例外 #>
+    <# Returns the text of settings.json ($Json) without andon's hooks. Groups that have only andon's hook, and events that have only such groups,
+       are removed too. No other character changes. Throws if the text is not valid JSON #>
     param([string]$Json)
     for ($i = 0; $i -lt 100; $i++) {
         $found = @(Find-AndonClaudeHandlers $Json)
@@ -325,13 +334,13 @@ function Remove-AndonClaudeHooks {
         $index = [array]::IndexOf(@($f.Hooks.Members), $f.Member)
         $Json = Remove-AndonJsonChild $Json $f.Hooks $index
     }
-    throw 'andon の hook を外しきれませんでした'
+    throw (Get-AndonClaudeHookText 'hook.removeFailed')
 }
 
 function Add-AndonClaudeHooks {
-    <# settings.json の文字（$Json）に、andon の hook を足した文字を返す。前からある andon の hook は外してから、
-       andon が使うイベントごとに、組を最後に足す。ほかの文字は変えない。空なら、hooks だけの設定を作る。
-       JSON として読めなければ、hooks やイベントの形が違えば、例外 #>
+    <# Returns the text of settings.json ($Json) with andon's hooks added. Removes the ones that are already there, then adds a group at the end
+       of each event that andon uses. No other character changes. If the text is empty, makes settings with only hooks.
+       Throws if the text is not valid JSON, or if hooks or an event has another type #>
     param([string]$Json, [string]$ScriptPath, [string]$PowerShellPath = (Get-AndonClaudePowerShell))
     if ([string]::IsNullOrWhiteSpace($Json)) { $Json = "{}`n" }
     $Json = Remove-AndonClaudeHooks $Json
@@ -343,23 +352,23 @@ function Add-AndonClaudeHooks {
             $Json = Add-AndonJsonChild $Json $root '"hooks": {}'
             $hooks = Get-AndonJsonMember (Read-AndonJsonRoot $Json) 'hooks'
         }
-        if ($hooks.Value.Type -cne 'object') { throw 'settings.json の hooks が、オブジェクトではありません' }
+        if ($hooks.Value.Type -cne 'object') { throw (Get-AndonClaudeHookText 'hook.hooksNotObject' 'settings.json') }
         $member = Get-AndonJsonMember $hooks.Value $ev
         if (-not $member) {
             $Json = Add-AndonJsonChild $Json $hooks.Value ((ConvertTo-AndonJsonString $ev) + ': []')
             $member = Get-AndonJsonMember (Get-AndonJsonMember (Read-AndonJsonRoot $Json) 'hooks').Value $ev
         }
-        if ($member.Value.Type -cne 'array') { throw "settings.json の hooks の $ev が、配列ではありません" }
+        if ($member.Value.Type -cne 'array') { throw (Get-AndonClaudeHookText 'hook.eventNotArray' $ev) }
         $Json = Add-AndonJsonChild $Json $member.Value $group
     }
     [void](Read-AndonJsonRoot $Json)
-    if (-not (Test-AndonClaudeHooks -Json $Json -ScriptPath $ScriptPath)) { throw 'andon の hook を足せませんでした' }
+    if (-not (Test-AndonClaudeHooks -Json $Json -ScriptPath $ScriptPath)) { throw (Get-AndonClaudeHookText 'hook.addFailed') }
     return $Json
 }
 
 function Read-AndonClaudeSettingsFile {
-    <# settings.json の中身（先頭の BOM は除く）。なければ空。UTF-8 として読めないバイトがあれば例外
-       （読めないバイトを別の文字に置き換えて書き戻さないため） #>
+    <# The contents of settings.json (without a BOM), or an empty string if there is no file. Throws if there are bytes that are not
+       valid UTF-8 (so that they are not replaced with other characters and written back) #>
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
     $bytes = [IO.File]::ReadAllBytes($Path)
@@ -374,9 +383,9 @@ function Test-AndonUtf8Bom {
 }
 
 function Set-AndonClaudeHooks {
-    <# settings.json に andon の hook を足す（$Enabled）か、外す。書き換える前に、写し（settings.json.andon-backup）を作る。
-       settings.json が JSON として読めなければ、触らずに例外にする。変えなくてよければ書かない。
-       Claude Code は、動いているセッションでもこのファイルを読み直すので、一時ファイルに書いてから置き換える #>
+    <# Adds andon's hooks to settings.json ($Enabled) or removes them. Makes a copy (settings.json.andon-backup) before changing the file.
+       Throws without touching settings.json if it is not valid JSON. Writes nothing if nothing has to change.
+       Claude Code reads this file again even while sessions are running, so this writes a temporary file and then replaces settings.json #>
     param([bool]$Enabled, [string]$Path, [string]$ScriptPath = '', [string]$PowerShellPath = (Get-AndonClaudePowerShell))
     $old = Read-AndonClaudeSettingsFile -Path $Path
     if ($Enabled) {
@@ -391,7 +400,7 @@ function Set-AndonClaudeHooks {
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $exists = Test-Path -LiteralPath $Path -PathType Leaf
-    # BOM があれば、あるまま書く。写しは、バイトのまま作る
+    # Keep a BOM if there is one. The copy is made byte for byte
     $bom = $false
     if ($exists) {
         $bom = Test-AndonUtf8Bom ([IO.File]::ReadAllBytes($Path))
@@ -401,8 +410,8 @@ function Set-AndonClaudeHooks {
     $tmp = '{0}.{1}.andon-tmp' -f $Path, [guid]::NewGuid().ToString('N')
     try {
         [IO.File]::WriteAllText($tmp, $new, $utf8)
-        # 読んでから書くまでのあいだに、ほかのもの（Claude Code など）が書き換えていたら、やめる
-        if ((Read-AndonClaudeSettingsFile -Path $Path) -cne $old) { throw 'settings.json が、書き換えの途中で変わりました。もう一度お試しください' }
+        # Stop if something else, such as Claude Code, changed the file since it was read
+        if ((Read-AndonClaudeSettingsFile -Path $Path) -cne $old) { throw (Get-AndonClaudeHookText 'hook.fileChanged') }
         if ($exists) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }
         else { [IO.File]::Move($tmp, $Path) }
     }
@@ -412,15 +421,15 @@ function Set-AndonClaudeHooks {
 }
 
 # ---------------------------------------------------------------------------
-# hook の本体と、記録
+# The hook itself, and the records
 # ---------------------------------------------------------------------------
 
 function ConvertFrom-AndonClaudeHookEvent {
-    <# hook に渡された JSON を読んだもの（$Payload）から、記録に当てるイベントを決める。当てないものは $null #>
+    <# Decides which event to apply to the record from the JSON that the hook received ($Payload). $null for anything else #>
     param($Payload)
     if ($null -eq $Payload) { return $null }
     $session = [string]$Payload.session_id
-    # ファイル名に使うので、英数字と . _ - だけのものに限る
+    # The ID becomes a file name, so allow only letters, digits, and . _ -
     if ($session -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z') { return $null }
     $name = [string]$Payload.hook_event_name
     if ($script:AndonClaudeHookEvents -cnotcontains $name) { return $null }
@@ -430,7 +439,7 @@ function ConvertFrom-AndonClaudeHookEvent {
 }
 
 function Merge-AndonClaudeCompaction {
-    <# 今の記録（$Current。なければ $null）に、イベント（$Event）を当てた記録を返す。$At はイベントの時刻（UTC の Ticks） #>
+    <# Returns the record ($Current, or $null if there is none) with the event ($Event) applied. $At is the time of the event (UTC ticks) #>
     param($Current, $Event, [long]$At)
     $pre = [long]0; $post = [long]0
     if ($Current) {
@@ -441,7 +450,7 @@ function Merge-AndonClaudeCompaction {
 }
 
 function Read-AndonClaudeCompaction {
-    <# 記録のファイルを読む。なければ、読めなければ、形が違えば $null。hook が置き換える途中でも読めるよう、置き換えを許して開く #>
+    <# Reads a record file. $null if it does not exist, cannot be read, or has another form. Opens it so that a hook can replace it at the same time #>
     param([string]$Path)
     try {
         $info = New-Object IO.FileInfo $Path
@@ -458,8 +467,8 @@ function Read-AndonClaudeCompaction {
 }
 
 function Read-AndonClaudeCompactions {
-    <# 記録のフォルダ（$Dir）を読み、セッションの ID から記録（Pre、Post。UTC の Ticks）を引く表を返す。
-       24 時間より前に書かれた記録は消す（セッションの終わりを知らせるイベントは使わないため）。フォルダがなければ空の表 #>
+    <# Reads the folder of the records ($Dir) and returns a table from the session ID to the record (Pre and Post, in UTC ticks).
+       Deletes records written more than 24 hours ago (andon does not use an event for the end of a session). An empty table if there is no folder #>
     param([string]$Dir, [datetime]$Now)
     $table = @{}
     if (-not $Dir -or -not [IO.Directory]::Exists($Dir)) { return $table }
@@ -476,8 +485,8 @@ function Read-AndonClaudeCompactions {
 }
 
 function Invoke-AndonClaudeHook {
-    <# hook の本体。$Payload を当て、$StateDir の記録を書く。$At はイベントの時刻（UTC の Ticks）。
-       別の hook と同時に書いても壊れないよう、一時ファイルに書いてから置き換える #>
+    <# The hook itself. Applies $Payload and writes the record in $StateDir. $At is the time of the event (UTC ticks).
+       Writes a temporary file and then replaces the record, so that two hooks writing at the same time do not break it #>
     param($Payload, [string]$StateDir, [long]$At)
     $e = ConvertFrom-AndonClaudeHookEvent $Payload
     if (-not $e) { return }
@@ -500,14 +509,14 @@ function Invoke-AndonClaudeHook {
     }
 }
 
-# ドットソースされたときは関数の定義だけで止める（andon.ps1、install.ps1、テスト）
+# When this file is dot-sourced (by andon.ps1, install.ps1 or the tests), stop after defining the functions
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-# Claude Code から呼ばれたとき。失敗しても、Claude Code には何も返さない（標準出力に出さず、終了コードは 0）
+# Called by Claude Code. Even after a failure, return nothing to Claude Code (no output, and exit code 0)
 try {
-    # イベントの時刻は、このプロセスの起動時刻にする（PowerShell の起動にかかる時間の揺れを入れない）
+    # The time of the event is the start time of this process, so that it does not vary with the time PowerShell needs to start
     $at = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks
-    # 標準入力は UTF-8 で読む（[Console]::In は、コンソールのコードページで読んでしまう）
+    # Read standard input as UTF-8 ([Console]::In would use the code page of the console)
     $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
     $payload = ConvertFrom-Json -InputObject ($reader.ReadToEnd()) -ErrorAction Stop
     Invoke-AndonClaudeHook -Payload $payload -StateDir (Get-AndonClaudeStateDir) -At $at | Out-Null

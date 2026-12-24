@@ -1,12 +1,12 @@
-"""CoreS3 の画面の組み立て（MicroPython 用。PC のプレビューでも同じものを使う）。
+"""Composes the screen of the CoreS3 (for MicroPython. The preview on a PC uses it too).
 
-gfx は fillRect(x, y, w, h, color) と fillScreen(color) を持つもの（実機は canvas か LCD）。色は 0xRRGGBB。
-画面の大きさは実機から読む。行の数は高さから決める（横長の 320x240 なら 4 行、縦長の 240x320 なら 5 行）。
-字の幅はフォントの送り幅で測る。名前とフォルダの切り詰めは、0.5 秒ごとに描き直すたびに計算しないよう覚えておく。
+gfx has fillRect(x, y, w, h, color) and fillScreen(color) (on the device, a canvas or the LCD). Colors are 0xRRGGBB.
+The size of the screen is read from the device. The number of rows depends on the height (4 rows in landscape at 320x240, 5 rows in portrait at 240x320).
+Text is measured with the advance widths of the font. Shortened names and folders are remembered, so that they are not calculated again at every drawing (every 0.5 seconds).
 """
 from andon_model import (
     fit_tail, format_elapsed, header_right, header_style,
-    rgb888, row_colors, text_width,
+    rgb888, row_colors, text_width, tr,
 )
 
 HEADER_H = 32
@@ -22,7 +22,7 @@ AGENTS = {"Claude": (255, 192, 156), "Codex": (157, 217, 255)}
 BADGE_SIZE = 24
 LEFT = BADGE_SIZE + 2 * 5
 
-# 24px の枠内に、記号を 3px 単位で描く。
+# Draws the symbols in units of 3 px in a frame of 24 px.
 BADGES = {
     "0": (RED, ("   #", "   #", "   #", "   #", "", "   #")),
     "?": (RED, ("  ###", " #   #", "    #", "   #", "", "   #")),
@@ -35,7 +35,7 @@ BADGES = {
 
 
 def folder_name(path, max_width, width):
-    # Orca の「接続先: パス」は接続先を残す。
+    # For "server: path" of Orca, keep the server.
     split = path.find(": ")
     start = split + 2 if split >= 0 else 0
     cwd = path[start:]
@@ -53,9 +53,9 @@ def summary(state):
             pending += 1
             if row["rank"] == 1:
                 done += 1
-            elif row["label"] in ("許可待ち", "許可要求"):
+            elif row["status"] in ("permission", "request"):
                 approval += 1
-    # 送信サイズの上限で待ちや完了が欠けたら、全体の件数だけを使う。
+    # If waiting or finished rows are missing because of the size limit, use only the overall counts.
     if pending != state.pending:
         return None
     return approval, done
@@ -72,7 +72,7 @@ class Screen:
         self._fits = {}
 
     def _fit(self, fn, s, max_width):
-        """切り詰めた結果を覚えておく。溜まったら捨てる。"""
+        """Remembers shortened text. Drops all of it when there is too much."""
         key = (fn, s, max_width)
         hit = self._fits.get(key)
         if hit is None:
@@ -93,22 +93,23 @@ class Screen:
 
     def header(self, state, muted):
         more = len(state.rows) - self.max_rows
-        right = header_right(more, muted)
+        lang = state.lang
+        right = header_right(more, muted, lang=lang)
         counts = summary(state)
         fg = NEUTRAL
         if counts is not None:
             approval, done = counts
-            a, b = "許可待ち %d" % approval, "完了 %d" % done
+            a, b = tr("permission", lang) % approval, tr("done", lang) % done
             split = 14 + text_width(a, self.f16.width)
             left_end = split + 7 + text_width(b, self.f16.width)
             if left_end + 12 + text_width(right, self.f16.width) > self.w:
-                right = header_right(more, muted, short=True)
+                right = header_right(more, muted, short=True, lang=lang)
             if left_end + 12 + text_width(right, self.f16.width) > self.w:
                 counts = None
         if counts is None:
-            bg, fg, text = header_style(state.alert, state.pending)
+            bg, fg, text = header_style(state.alert, state.pending, lang)
             self.gfx.fillRect(0, 0, self.w, HEADER_H, rgb888(*bg))
-            right = header_right(more, muted, short=True)
+            right = header_right(more, muted, short=True, lang=lang)
             room = self.w - 20 - text_width(right, self.f16.width)
             self._text16(self._fit(fit_tail, text, room), 8, 8, fg, True)
         else:
@@ -119,10 +120,10 @@ class Screen:
             self._right16(right, self.w - 8, 8, fg)
         self.gfx.fillRect(0, HEADER_H - 1, self.w, 1, 0x373737)
 
-    def badge(self, style, label, y):
+    def badge(self, style, status, y):
         key = style
         if style in ("0", "seen"):
-            key = "?" if label.startswith("質問待ち") else "0"
+            key = "?" if status == "question" else "0"
         color, pixels = BADGES.get(key, BADGES["3"])
         if style == "seen":
             color = (223, 153, 153)
@@ -142,17 +143,17 @@ class Screen:
                 if pixel == "#":
                     fill(x + i * 3, top + j * 3, 3, 3, c)
 
-    def row(self, row, index, now_sec, blink_on):
+    def row(self, row, index, now_sec, blink_on, lang="ja"):
         w = self.w
         y = HEADER_H + index * ROW_H
         bg, fg, bold = row_colors(row["style"])
-        if blink_on and row["rank"] <= 1:  # 待ちと完了は点滅する
+        if blink_on and row["rank"] <= 1:  # waiting and finished rows blink
             bg = tuple(min(255, c + 45) for c in bg)
         self.gfx.fillRect(0, y, w, ROW_H, rgb888(*bg))
         self.gfx.fillRect(0, y + ROW_H - 1, w, 1, rgb888(55, 55, 55))
         top = y + 2
-        elapsed = format_elapsed(row["since"], now_sec)
-        self.badge(row["style"], row["label"], y + (ROW_H - BADGE_SIZE) // 2)
+        elapsed = format_elapsed(row["since"], now_sec, lang)
+        self.badge(row["style"], row["status"], y + (ROW_H - BADGE_SIZE) // 2)
         ignored = row["style"] == "ignored"
         if ignored:
             fg = SECONDARY
@@ -174,17 +175,22 @@ class Screen:
         self.gfx.fillScreen(rgb888(*BG))
         self.header(state, muted)
         for i, row in enumerate(state.rows[:self.max_rows]):
-            self.row(row, i, now_sec, blink_on)
+            self.row(row, i, now_sec, blink_on, state.lang)
         if not state.rows:
-            self._center(self.f16, "セッションはありません", HEADER_H + (self.h - HEADER_H) // 2 - 8, (160, 160, 160))
+            self._center(self.f16, tr("empty", state.lang), HEADER_H + (self.h - HEADER_H) // 2 - 8, (160, 160, 160))
 
-    def waiting(self, diag_lines=()):
-        """接続待ち。diag_lines は画面の下に小さく出す数字（動いている秒、受け取ったバイトなど）。"""
+    def waiting(self, diag_lines=(), lang=None):
+        """Waiting for a connection. diag_lines are small numbers at the bottom of the screen (seconds since the start, bytes received and so on).
+
+        Before the first state (lang is None), the device does not know the language, so it shows both.
+        """
         self.gfx.fillScreen(rgb888(*BG))
         mid = self.h // 2
         self._center(self.f24, "andon", mid - 42, (235, 235, 235))
-        self._center(self.f24, "接続待ち", mid - 7, (235, 235, 235))
-        self._center(self.f16, "USBでWindowsに繋いでください", mid + 32, (160, 160, 160))
+        self._center(self.f24, tr("disconnected", lang), mid - 7, (235, 235, 235))
+        self._center(self.f16, tr("connect", lang), mid + 32, (160, 160, 160))
+        if lang is None:
+            self._center(self.f16, tr("connect", "en"), mid + 52, (160, 160, 160))
         y = self.h - 18 * len(diag_lines) - 2
         for line in diag_lines:
             self._center(self.f16, line, y, (235, 200, 80))

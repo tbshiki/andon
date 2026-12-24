@@ -1,11 +1,11 @@
 version: 2
 updates:
-  # GitHub Actions の action を更新する。workflow では SHA で固定しているので、SHA と版のコメントを書き換えた PR が来る
+  # Updates the actions of GitHub Actions. The workflows pin them to a SHA, so its PRs change the SHA and the comment with the version
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    # 公開されたばかりの版はすぐに取り込まない（乗っ取られた版を避けるため）。セキュリティ更新には効かない
+    # Do not take in a version right after it is published (it could be a hijacked one). This does not apply to security updates
     cooldown:
       default-days: 7
     commit-message:

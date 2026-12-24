@@ -19,7 +19,7 @@ The [README](../README.md#install) has the short version. This page covers the d
 - adds andon to "Installed apps" in Windows (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\tbshiki.andon`)
 - starts andon
 
-If it fails, the console shows why and stays open until you press a key. The zip also contains `README.txt`, a short guide in Japanese.
+If it fails, the console shows why and stays open until you press a key. The zip also contains `README.txt`, a short guide in English and Japanese. The messages of the installer follow the display language of Windows.
 
 The assets of a published release cannot be replaced (immutable releases), so `gh release verify-asset` in the README tells you whether your zip is the published one.
 
@@ -29,10 +29,10 @@ The assets of a published release cannot be replaced (immutable releases), so `g
 
 andon opens a window at the bottom right of the screen and puts an icon in the notification area. If andon is already running, a second one exits right away; click the icon to show the hidden window. After you exit andon, start it again from the Start menu. The top of the tray menu shows the installed version.
 
-**Start at logon:** right-click the icon and choose **Start at logon** (ログオン時に起動). This creates a shortcut in Startup, and choosing it again removes the shortcut. Updates keep your choice.
+**Start at sign-in:** right-click the icon and choose **Start at sign-in**. This creates a shortcut in Startup, and choosing it again removes the shortcut. Updates keep your choice.
 
 - In Task Manager's "Startup apps", andon appears as `conhost.exe` by Microsoft Corporation. andon is a PowerShell script that Windows' `conhost.exe` starts, and Task Manager shows the name of the program, not of the shortcut.
-- If you disable it in Task Manager, **Start at logon** is unchecked too. Check it again to enable it.
+- If you disable it in Task Manager, **Start at sign-in** is unchecked too. Check it again to enable it.
 - Running `install.ps1` with `-NoStartup` also removes the Startup shortcut.
 
 ## Startup options
@@ -45,13 +45,13 @@ Add options at the end of "Target" in the properties of andon's shortcut, for ex
 | `-FallbackSec <5-600>` | How often andon refreshes even if nothing seems to have changed, in seconds. The default is 30 |
 | `-NoUpdateCheck` | Do not check for new versions |
 
-The Start menu and Startup have separate shortcuts. The one in Startup is a copy of the one in the Start menu, made when you choose **Start at logon**. If you already have both, add the option to both.
+The Start menu and Startup have separate shortcuts. The one in Startup is a copy of the one in the Start menu, made when you choose **Start at sign-in**. If you already have both, add the option to both.
 
 ## Update
 
-andon checks the latest release on GitHub shortly after it starts and then once a day. If there is a new version, **Update (v\<version>)** (アップデート) appears at the bottom of the window and in the tray menu, and andon shows one notification each time it starts, until you update.
+andon checks the latest release on GitHub shortly after it starts and then once a day. If there is a new version, **Update to v\<version>** appears at the bottom of the window and in the tray menu, and andon shows one notification each time it starts, until you update.
 
-Clicking any of them opens a dialog that asks whether to update. If you choose **Don't update** (しない), you can still update later. If you choose **Update** (アップデートする), andon:
+Clicking any of them opens a dialog that asks whether to update. If you choose **Not now**, you can still update later. If you choose **Update**, andon:
 
 1. downloads the zip of that version, and checks that its SHA-256 matches the one in the release
 2. extracts it to a temporary folder
@@ -83,7 +83,7 @@ Both exit the running andon and remove:
 
 | Under `HKCU\Software` | What it is |
 |---|---|
-| `tbshiki\andon` | andon's [settings](usage.md#window-theme-and-layout). `tbshiki` is also removed if nothing else is in it |
+| `tbshiki\andon` | andon's [settings](usage.md#window-theme-language-and-layout). `tbshiki` is also removed if nothing else is in it |
 | `Microsoft\Windows\CurrentVersion\Uninstall\tbshiki.andon` | The entry in "Installed apps" |
 | `Classes\AppUserModelId\tbshiki.andon` | The name and icon that notifications show. andon writes it each time it starts |
 | `Microsoft\Windows\CurrentVersion\Notifications\Settings\tbshiki.andon` | Notification settings that Windows creates at the first notification |
@@ -111,7 +111,7 @@ Start-Process conhost.exe '--headless powershell.exe -NoProfile -STA -ExecutionP
 
 `conhost.exe --headless` runs PowerShell without a console window. `powershell.exe -WindowStyle Hidden` does not work well on Windows 11: the console is handed over to Windows Terminal, is not hidden, and stays on the taskbar.
 
-An andon that runs from a clone has no **Start at logon** in its menu. To start it at logon, press `Win + R`, open `shell:startup`, and put a shortcut there with this target:
+An andon that runs from a clone has no **Start at sign-in** in its menu. To start it when you sign in, press `Win + R`, open `shell:startup`, and put a shortcut there with this target:
 
 ```text
 conhost.exe --headless powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "<clone>\andon.ps1"
@@ -130,4 +130,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Andon.ps1
 pwsh -NoProfile -File .\tests\Test-Andon.ps1
 ```
 
-Save `*.ps1` files as UTF-8 with BOM and CRLF line endings. Without the BOM, Windows PowerShell 5.1 misreads the Japanese text. The rules for developing with AI are in [`AGENTS.md`](../AGENTS.md) (in Japanese).
+Save `*.ps1` files as UTF-8 with BOM and CRLF line endings. Without the BOM, Windows PowerShell 5.1 misreads the Japanese text. All the text that andon shows, in both languages, is in `andon-text.ps1`. The rules for developing with AI are in [`AGENTS.md`](../AGENTS.md) (in Japanese).

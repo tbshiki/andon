@@ -1,62 +1,71 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Codex（OpenAI の Codex CLI）の hook から呼ばれ、セッションの状態を andon の記録のフォルダに書く。
+    Called from the hooks of Codex (OpenAI's Codex CLI). Writes the state of a session to andon's folder.
 
 .DESCRIPTION
-    andon は、Codex のセッションの状態を、Codex の hooks で受け取る（D-109）。Codex は、イベントのたびに、~/.codex/hooks.json に
-    書いたコマンドを動かし、イベントの中身を JSON で標準入力に渡す。このスクリプトは、そのうち次のものだけを、
-    %LOCALAPPDATA%\andon\codex\<セッションの ID>.json に書く。andon は、そのフォルダを見て一覧に出す。
+    andon gets the state of Codex sessions from Codex's hooks (D-109). At each event, Codex runs the command in ~/.codex/hooks.json
+    and passes the details of the event as JSON on standard input. This script writes only the following to
+    %LOCALAPPDATA%\andon\codex\<session ID>.json. andon watches that folder and shows the sessions in its list.
 
-    - セッションの ID、状態（実行中・許可待ち・完了・待機）、作業フォルダ、イベントの時刻
-    - セッションを動かしている Codex のプロセス（PID、起動時刻、VS Code の拡張機能か）。セッションの最初のイベントのときだけ調べる
+    - The session ID, the state (running, waiting for permission, finished, idle), the working folder, and the time of the event
+    - The Codex process that runs the session (PID, start time, and whether it is the VS Code extension). Looked up only at the first event of a session
 
-    セッションが終了したら、記録を「終了」の印（ID、ended、時刻だけ）に置き換える。hook は裏で動くので、終了より前のイベントが
-    遅れて届くことがあり、記録を消すだけだと、終わったセッションが戻るため（D-231）。印は、andon が 5 分たったら消す。
+    When a session ends, the record is replaced with an "ended" mark (only the ID, ended, and the time). Hooks run in the background, so an
+    event from before the end can arrive late, and if the record were just deleted, the ended session would come back (D-231).
+    andon deletes the mark after 5 minutes.
 
-    プロンプト、コマンド、返事の中身は書かない。標準出力には何も出さない（SessionStart などの出力は、Codex がモデルに渡すため）。
-    hooks.json には async: true で登録するので、Codex はこのスクリプトの終わりを待たず、このスクリプトは許可などの判断に関われない
-    （SessionEnd だけは、async でも Codex が最大 3 秒待ち、過ぎたら止める。Codex 0.177.3 のソースで確かめた）。
+    It does not write prompts, commands or replies. It prints nothing (Codex passes the output of SessionStart and some others to the model).
+    It is registered in hooks.json with async: true, so Codex does not wait for it to finish, and it cannot take part in decisions such as permissions
+    (only for SessionEnd, Codex waits up to 3 seconds even with async, and then stops it. Checked in the source of Codex 0.177.3).
 
-    andon.ps1 と install.ps1 は、hooks.json に andon の hook を足す・消す関数を、このファイルからドットソースして使う。
+    andon.ps1 and install.ps1 dot-source this file for the functions that add andon's hooks to hooks.json and remove them.
 
 .EXAMPLE
-    例: '{"session_id":"s1","hook_event_name":"UserPromptSubmit","cwd":"C:\\work"}' | powershell.exe -NoProfile -File .\andon-codex-hook.ps1
+    Example: '{"session_id":"s1","hook_event_name":"UserPromptSubmit","cwd":"C:\\work"}' | powershell.exe -NoProfile -File .\andon-codex-hook.ps1
 #>
 
 # ---------------------------------------------------------------------------
-# 場所と、hooks.json に書くもの
+# Places, and what goes into hooks.json
 # ---------------------------------------------------------------------------
 
-# andon が使うイベント（D-111、D-115）。PreToolUse と PostToolUse は使わない
+# The events that andon uses (D-111, D-115). It does not use PreToolUse and PostToolUse
 $script:AndonCodexHookEvents = @('SessionStart', 'UserPromptSubmit', 'PermissionRequest', 'PreModelRequest', 'Stop', 'Interrupt', 'SessionEnd')
-# andon の hook は、コマンドにこの名前を含むもので見分ける
+# andon's hooks are recognized by this name in the command
 $script:AndonCodexHookName = 'andon-codex-hook.ps1'
-# 記録を読み書きするあいだ取るミューテックス（hook どうしと、andon の読み取りが重ならないように）
+# The mutex to hold while reading and writing a record (so that hooks do not overlap with each other or with andon reading)
 $script:AndonCodexLockName = 'Local\andon-codex'
 
 function Get-AndonCodexHome {
-    <# Codex の設定のフォルダ。CODEX_HOME があればそこ、なければ ~/.codex #>
+    <# The folder of Codex's settings: CODEX_HOME if it is set, ~/.codex otherwise #>
     if ($env:CODEX_HOME) { return $env:CODEX_HOME }
     return Join-Path $env:USERPROFILE '.codex'
 }
 
 function Get-AndonCodexStateDir {
-    <# hook が書き、andon が読む記録のフォルダ。andon のインストール先の外に置く（アップデートで消えないように） #>
+    <# The folder of the records that the hook writes and andon reads. Outside andon's own folder, so that an update does not delete them #>
     param([string]$LocalAppData = $env:LOCALAPPDATA)
     return Join-Path $LocalAppData 'andon\codex'
 }
 
 function Get-AndonCodexHookCommand {
-    <# hooks.json に書くコマンド。Codex は、hook のコマンドを PowerShell で動かす（2026-11-07 に確かめた）。
-       パスは単一引用符で囲む（$ などを展開させない。単一引用符は 2 つ重ねる）。実行ポリシーに左右されないよう、
-       Windows PowerShell 5.1 を -ExecutionPolicy Bypass で起動する #>
+    <# The command for hooks.json. Codex runs hook commands with PowerShell (checked on 2026-11-07).
+       The path is in single quotes (so that $ and the like are not expanded; a single quote is doubled). To not depend on the execution policy,
+       it starts Windows PowerShell 5.1 with -ExecutionPolicy Bypass #>
     param([string]$ScriptPath)
     return "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{0}'" -f $ScriptPath.Replace("'", "''")
 }
 
+function Get-AndonCodexHookText {
+    <# The text of an error, from andon-text.ps1 when andon or install.ps1 has loaded it. Codex runs this script alone;
+       nothing is shown then, so the key is enough #>
+    param([string]$Key, [object[]]$Values = @())
+    if (Get-Command Get-AndonText -CommandType Function -ErrorAction SilentlyContinue) { return Get-AndonText $Key $Values }
+    return (@($Key) + $Values) -join ' '
+}
+
 function Test-AndonCodexHandler {
-    <# hooks.json の 1 つの handler が、andon の hook か #>
+    <# Whether a handler in hooks.json is andon's hook #>
     param($Handler)
     if ($null -eq $Handler) { return $false }
     $p = $Handler.PSObject.Properties['command']
@@ -65,20 +74,20 @@ function Test-AndonCodexHandler {
 }
 
 function ConvertFrom-AndonCodexHooksJson {
-    <# hooks.json の中身を読む。空なら、空の hooks を返す。JSON として読めなければ例外（触らずに知らせるため） #>
+    <# Reads the contents of hooks.json. If empty, returns empty hooks. Throws if the text is not valid JSON (so that andon reports it without touching the file) #>
     param([string]$Json)
     if ([string]::IsNullOrWhiteSpace($Json)) { return [pscustomobject]@{ hooks = [pscustomobject]@{} } }
     $root = ConvertFrom-Json -InputObject $Json -ErrorAction Stop
-    if ($null -eq $root -or $root -is [array] -or $root -is [string] -or $root -is [ValueType]) { throw 'hooks.json の形が、オブジェクトではありません' }
+    if ($null -eq $root -or $root -is [array] -or $root -is [string] -or $root -is [ValueType]) { throw (Get-AndonCodexHookText 'hook.rootNotObject' 'hooks.json') }
     if (-not $root.PSObject.Properties['hooks']) { $root | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{}) }
-    elseif ($null -eq $root.hooks -or $root.hooks -is [array] -or $root.hooks -is [string] -or $root.hooks -is [ValueType]) { throw 'hooks.json の hooks が、オブジェクトではありません' }
+    elseif ($null -eq $root.hooks -or $root.hooks -is [array] -or $root.hooks -is [string] -or $root.hooks -is [ValueType]) { throw (Get-AndonCodexHookText 'hook.hooksNotObject' 'hooks.json') }
     return $root
 }
 
 function Remove-AndonCodexHandlers {
-    <# hooks.json を読んだもの（$Root）から、andon の hook を除く。中身がなくなった組とイベントも除く。$ExceptEvents の
-       イベントには触らない。ほかの hook の組の並びは変えないが、andon の hook の後ろにあるものは前に詰まる
-       （Codex は、hook の信頼を、イベントの中の位置と中身で覚えているので、詰まった hook は信頼し直しになる。D-116） #>
+    <# Removes andon's hooks from the parsed hooks.json ($Root), and also groups and events that become empty. Leaves the events in $ExceptEvents alone.
+       The order of the other groups does not change, but those after andon's hook move forward
+       (Codex remembers which hooks are trusted by their position in the event and their contents, so a hook that moves has to be trusted again. D-116) #>
     param($Root, [string[]]$ExceptEvents = @())
     foreach ($ev in @($Root.hooks.PSObject.Properties)) {
         if ($ExceptEvents -contains $ev.Name) { continue }
@@ -109,11 +118,11 @@ function ConvertTo-AndonCodexHooksText {
 }
 
 function Add-AndonCodexHooks {
-    <# hooks.json の中身（$Json）に、andon の hook を足した中身を返す。ほかの hook の位置を変えない（D-115 の 8、D-116）。
-       - andon の hook がまだないイベントでは、andon の組を最後に足す。
-       - andon の hook がもうあるイベントでは、その場で書き換える（パスが変わったときなど。消して足し直すと、後ろの hook が詰まる）。
-         andon の hook が 2 つ以上あれば、最初の 1 つだけを残す。
-       - andon が使わなくなったイベントに残っている andon の hook は消す #>
+    <# Returns the contents of hooks.json ($Json) with andon's hooks added. Does not change the position of other hooks (item 8 of D-115, D-116).
+       - In an event without andon's hook, adds andon's group at the end.
+       - In an event that already has andon's hook, rewrites it in place (for example, when the path changed. Removing and adding it would move the hooks after it).
+         If there are two or more of andon's hooks, keeps only the first.
+       - Removes andon's hooks from events that andon no longer uses #>
     param([string]$Json, [string]$Command, [switch]$MissingOnly)
     $root = ConvertFrom-AndonCodexHooksJson $Json
     $events = $script:AndonCodexHookEvents
@@ -123,7 +132,7 @@ function Add-AndonCodexHooks {
     }
     else { Remove-AndonCodexHandlers $root -ExceptEvents $events }
     foreach ($ev in $events) {
-        # SessionEnd と Interrupt は、Codex の時間の上限が 3 秒（長い値を書いても、3 秒に縮められる）
+        # Codex limits SessionEnd and Interrupt to 3 seconds (a longer value is cut to 3 seconds)
         $timeout = 30
         if ($ev -eq 'SessionEnd' -or $ev -eq 'Interrupt') { $timeout = 3 }
         $handler = [pscustomobject][ordered]@{ type = 'command'; command = $Command; async = $true; timeout = $timeout }
@@ -142,7 +151,7 @@ function Add-AndonCodexHooks {
             $handlers = @()
             foreach ($h in @($hp.Value)) {
                 if (-not (Test-AndonCodexHandler $h)) { $handlers += , $h; continue }
-                if ($found) { continue }   # 2 つ目からの andon の hook は除く
+                if ($found) { continue }   # Leave out the second and later of andon's hooks
                 $handlers += , $handler
                 $found = $true
             }
@@ -157,9 +166,9 @@ function Add-AndonCodexHooks {
 }
 
 function Get-AndonCodexHooksShifted {
-    <# andon の hook を消すと、後ろのほかの hook が前に詰まる（Codex で信頼し直しになる）イベントの名前を、1 つずつ出す。
-       イベントの中で、andon の hook より後ろに、ほかの hook があるもの。読めなければ何も出さない。
-       呼ぶ側は @(...) で受ける（なければ空の配列） #>
+    <# Outputs the names of the events in which removing andon's hook would move other hooks forward (and Codex would ask to trust them again):
+       the events that have another hook after andon's hook. Outputs nothing if the text cannot be read.
+       The caller uses @(...) (an empty array if there are none) #>
     param([string]$Json)
     $result = @()
     try { $root = ConvertFrom-AndonCodexHooksJson $Json }
@@ -180,7 +189,7 @@ function Get-AndonCodexHooksShifted {
 }
 
 function Remove-AndonCodexHooks {
-    <# hooks.json の中身（$Json）から、andon の hook を除いた中身を返す #>
+    <# Returns the contents of hooks.json ($Json) without andon's hooks #>
     param([string]$Json)
     $root = ConvertFrom-AndonCodexHooksJson $Json
     Remove-AndonCodexHandlers $root
@@ -202,7 +211,7 @@ function Get-MissingCodexHooks {
 }
 
 function Test-AndonCodexHooks {
-    <# hooks.json の中身に、andon の hook があるか。読めなければ $false #>
+    <# Whether the contents of hooks.json have andon's hook. $false if they cannot be read #>
     param([string]$Json)
     try { $root = ConvertFrom-AndonCodexHooksJson $Json }
     catch { return $false }
@@ -216,15 +225,15 @@ function Test-AndonCodexHooks {
 }
 
 function Read-AndonCodexHooksFile {
-    <# hooks.json の中身。なければ空 #>
+    <# The contents of hooks.json, or an empty string if there is no file #>
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
     return [IO.File]::ReadAllText($Path, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 function Set-AndonCodexHooks {
-    <# hooks.json に andon の hook を足す（$Enabled）か、消す。書き換える前に、写し（hooks.json.andon-backup）を作る。
-       hooks.json が JSON として読めなければ、触らずに例外にする。変えなくてよければ書かない。消して空になっても、ファイルは残す #>
+    <# Adds andon's hooks to hooks.json ($Enabled) or removes them. Makes a copy (hooks.json.andon-backup) before changing the file.
+       Throws without touching hooks.json if it is not valid JSON. Writes nothing if nothing has to change. Keeps the file even if it becomes empty #>
     param([bool]$Enabled, [string]$Path, [string]$Command, [switch]$MissingOnly)
     $old = Read-AndonCodexHooksFile -Path $Path
     if (-not $Enabled -and -not (Test-AndonCodexHooks $old)) { return }
@@ -239,26 +248,26 @@ function Set-AndonCodexHooks {
 }
 
 # ---------------------------------------------------------------------------
-# hook の本体（イベントから、記録に書く状態を決める）
+# The hook itself (decides the state to write from the event)
 # ---------------------------------------------------------------------------
 
 function Test-AndonCodexThreadId {
-    <# サブエージェントのスレッドの ID として扱う形か（英数字で始まり、英数字と . _ - だけの 128 文字まで） #>
+    <# Whether the text has the form of a subagent's thread ID (starts with a letter or digit, and up to 128 letters, digits, and . _ -) #>
     param([string]$Id)
     return $Id -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z'
 }
 
 function ConvertFrom-AndonCodexHookEvent {
-    <# hook に渡された JSON を読んだもの（$Payload）から、記録に当てるイベントを決める。当てないものは $null。
-       SessionStart は、記録がまだないときだけ待機で作る（最初のプロンプトの UserPromptSubmit とほぼ同時に起き、順が入れ替わるため）。
-       Stop は完了。サブエージェントの Stop（agent_id か agent_type があるもの）は、親のセッションの ID で届くので当てない。
-       サブエージェントの PermissionRequest も親の ID で届くので、サブエージェントのスレッドの ID（agent_id）を AgentId に入れる
-       （andon が、利用者を待っているかを共有デーモンに尋ねるのに使う。D-261）。ID がないか、形が違えば「-」にする。種類は書かない。
-       Interrupt は待機（既読）。SessionEnd は終了（記録を、終了の印に置き換える） #>
+    <# Decides which event to apply to the record from the JSON that the hook received ($Payload). $null for anything else.
+       SessionStart makes an idle record only if there is none yet (it happens at almost the same time as UserPromptSubmit of the first prompt, and the order can change).
+       Stop means finished. The Stop of a subagent (with agent_id or agent_type) arrives with the ID of the parent session, so it is not applied.
+       The PermissionRequest of a subagent also arrives with the ID of the parent, so AgentId gets the thread ID of the subagent (agent_id)
+       (andon uses it to ask the shared daemon whether it is waiting for the user. D-261). "-" if there is no ID or it has another form. The type is not written.
+       Interrupt means idle (and read). SessionEnd means ended (the record is replaced with the ended mark) #>
     param($Payload)
     if ($null -eq $Payload) { return $null }
     $session = [string]$Payload.session_id
-    # ファイル名に使うので、英数字と . _ - だけのものに限る
+    # The ID becomes a file name, so allow only letters, digits, and . _ -
     if ($session -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z') { return $null }
     $e = [pscustomobject]@{
         SessionId = $session; Status = ''; WaitingFor = ''; Done = $false; Interrupted = $false; CreateOnly = $false
@@ -268,7 +277,7 @@ function ConvertFrom-AndonCodexHookEvent {
         'SessionStart' { $e.Status = 'idle'; $e.CreateOnly = $true }
         'UserPromptSubmit' { $e.Status = 'busy' }
         'PreModelRequest' {
-            # 同じターンの親が次の推論を始めたときだけ、許可要求を解除する。
+            # Clear a permission request only when the parent starts the next inference in the same turn
             if (-not $e.Turn -or $Payload.agent_id -or $Payload.agent_type) { return $null }
             $e.Status = 'busy'
             $e | Add-Member -NotePropertyName ModelRequest -NotePropertyValue $true
@@ -291,19 +300,19 @@ function ConvertFrom-AndonCodexHookEvent {
 }
 
 function Get-AndonCodexEndMargin {
-    <# 終了（SessionEnd）と比べるときに、$Entry（イベントか記録）の時刻から差し引く幅（Ticks）。完了・許可待ち・中断は 2 秒、ほかは 0。
-       hook の起動の順は、ほぼ同時のイベントでは入れ替わる（起動時刻の差は数ミリ秒）。再開したセッションの完了・許可待ち・中断は、
-       プロンプトを送ったあとにしか起きないので、終了から 2 秒以内のものは、終わったセッションのものとみなす（D-232） #>
+    <# How much to subtract from the time of $Entry (an event or a record) when comparing it with an end (SessionEnd), in ticks: 2 seconds for finished, waiting
+       for permission, and interrupted, 0 for the others. Hooks for events at almost the same time can start in another order (a few milliseconds apart).
+       In a resumed session, these three happen only after a prompt was sent, so one within 2 seconds after an end belongs to the session that ended (D-232) #>
     param($Entry)
     if ($Entry.CreateOnly -or @('waiting', 'idle') -notcontains [string]$Entry.Status) { return [long]0 }
     return [long](2 * [TimeSpan]::TicksPerSecond)
 }
 
 function Add-AndonCodexAsk {
-    <# 今の記録（$Current。なければ $null）に、サブエージェントの許可要求（$Event）を足した記録を返す。書かないなら $null。
-       足すのは AgentAsks（スレッドの ID と、最後に許可を求めた時刻。新しいものから 8 つまで）だけで、親の状態は変えない。
-       サブエージェントは並んで動くので、ID ごとに持つ。親が終わったあとに、それより前の許可要求が遅れて届いたら、書かない。
-       記録がなければ、親は実行中だったことにする（時刻は、許可要求の直前） #>
+    <# Returns the record ($Current, or $null if there is none) with the permission request of a subagent ($Event) added, or $null to write nothing.
+       It adds only AgentAsks (thread ID and the last time it asked for permission, the newest 8), and does not change the state of the parent.
+       Subagents run side by side, so there is one entry per ID. If a request from before the parent finished arrives late, nothing is written.
+       Without a record, the parent is assumed to have been running (with a time just before the request) #>
     param($Current, $Event, [long]$At, $HostInfo)
     $asks = [ordered]@{}
     if ($Current) {
@@ -331,16 +340,16 @@ function Add-AndonCodexAsk {
 }
 
 function Merge-AndonCodexState {
-    <# 今の記録（$Current。なければ $null）に、イベント（$Event）を当てた記録を返す。書かないなら $null。
-       $At は、このイベントの時刻（この hook のプロセスの起動時刻。UTC の Ticks）。hook は裏で動くので、届く順が入れ替わりうる。
-       記録のほうが新しければ書かない。ただし、SessionStart だけの記録（CreateOnly）は、ほかのイベントがあれば新しくても置き換える
-       （SessionStart の hook のほうが後に起動して、先に書くことがあるため）。同じターンで Interrupt のあとに届いた Stop は、完了にしない。
-       Codex のプロセス（$HostInfo）は、記録にあればそれを使う。
-       終了は、記録を「終了」の印に置き換える。記録のほうが新しければ（再開したあとなら）置き換えない。記録が終了の印なら、それより
-       新しいイベントだけを、記録がないときと同じように当てる（別のプロセスで再開するので、印には Codex のプロセスを残さない）。
-       サブエージェントの許可要求は、親の状態を変えずに AgentAsks に足す（Add-AndonCodexAsk）。親が待機か終了になったら消す #>
+    <# Returns the record ($Current, or $null if there is none) with the event ($Event) applied, or $null to write nothing.
+       $At is the time of the event (the start time of this hook's process, in UTC ticks). Hooks run in the background, so events can arrive in another order.
+       If the record is newer, nothing is written. But a record made only by SessionStart (CreateOnly) is replaced by another event even if it is newer
+       (the hook of SessionStart can start later and still write first). A Stop that arrives after an Interrupt in the same turn does not count as finished.
+       The Codex process ($HostInfo) is taken from the record if it is there.
+       An end replaces the record with the ended mark, unless the record is newer (the session was resumed). If the record is an ended mark, only a newer event
+       is applied, as if there were no record (a resumed session runs in another process, so the mark does not keep the Codex process).
+       A permission request of a subagent is added to AgentAsks without changing the state of the parent (Add-AndonCodexAsk). It is removed when the parent becomes idle or ends #>
     param($Current, $Event, [long]$At, $HostInfo)
-    # 実行中でも同じターンの推論時刻を At に残す。遅れて書きに来た古い許可要求は下の時刻比較で除く。
+    # Keep the time of an inference in the same turn in At even while running. An old permission request that is written late is dropped by the comparison below
     if ($Event.ModelRequest -and (-not $Current -or $Current.Status -notin @('busy', 'waiting') -or
         $Current.Turn -cne $Event.Turn)) { return $null }
     if ($Event.Status -eq 'ended') {
@@ -376,7 +385,7 @@ function Merge-AndonCodexState {
 }
 
 function Test-CodexHostAlive {
-    <# Codex のプロセスがまだ動いているか。起動時刻が違えば、PID が使い回されたものとして $false。起動時刻を読めなければ $true #>
+    <# Whether the Codex process is still running. If the start time differs, the PID was reused, so $false. If the start time cannot be read, $true #>
     param([int]$HostPid, [long]$HostStart)
     $p = $null
     try { $p = [Diagnostics.Process]::GetProcessById($HostPid) }
@@ -391,10 +400,10 @@ function Test-CodexHostAlive {
 }
 
 function Find-AndonCodexHost {
-    <# $Processes（ProcessId、ParentProcessId、CreationDate、Name、CommandLine を持つもの。Win32_Process の一覧）から、
-       $Id のプロセスの先祖のうち、最初の codex.exe を探す。親は、子より前に起動したものだけたどる（PID の使い回しのため）。
-       Kind は、VS Code の拡張機能の app-server（親が VS Code）なら vscode、共有のデーモンなら daemon、それ以外は terminal。
-       見つからなければ $null #>
+    <# Finds the nearest codex.exe among the ancestors of process $Id in $Processes (a list of Win32_Process, with ProcessId, ParentProcessId, CreationDate,
+       Name and CommandLine). Follows a parent only if it started before its child (because PIDs are reused).
+       Kind is vscode for the app-server of the VS Code extension (its parent is VS Code), daemon for the shared daemon, and terminal for anything else.
+       $null if not found #>
     param([object[]]$Processes, [int]$Id)
     $byId = @{}
     foreach ($p in $Processes) { if ($null -ne $p) { $byId[[int]$p.ProcessId] = $p } }
@@ -420,9 +429,9 @@ function Find-AndonCodexHost {
 }
 
 function Enter-AndonCodexLock {
-    <# 記録を読み書きするミューテックスを取る。$WaitMs ミリ秒待っても取れなければ Busy が $true。ミューテックスを作れない、開けないとき
-       （管理者として動いているプロセスが先に作ったときなど）は、Taken も Busy も $false（ロックなしで続ける）。
-       終わったら Exit-AndonCodexLock に渡す #>
+    <# Takes the mutex for reading and writing records. Busy is $true if it could not be taken within $WaitMs milliseconds. If the mutex cannot be created or opened
+       (for example, because an elevated process created it first), both Taken and Busy are $false (go on without a lock).
+       Pass the result to Exit-AndonCodexLock when done #>
     param([int]$WaitMs)
     $lock = [pscustomobject]@{ Mutex = $null; Taken = $false; Busy = $false }
     try {
@@ -431,7 +440,7 @@ function Enter-AndonCodexLock {
         $lock.Busy = -not $lock.Taken
     }
     catch {
-        # 持っていたプロセスが、放さずに終わった（Codex が時間切れで止めたときなど）。この例外のときも、ミューテックスは取れている
+        # The process that held it ended without releasing it (for example, stopped by Codex after a timeout). The mutex is taken in this case, too
         if ($_.Exception.GetBaseException() -is [System.Threading.AbandonedMutexException]) { $lock.Taken = $true }
     }
     return $lock
@@ -445,7 +454,7 @@ function Exit-AndonCodexLock {
 }
 
 function Invoke-AndonCodexRetry {
-    <# $Action を行い、失敗したら $WaitMs ミリ秒ずつ待って、$Times 回まで試す。最後も失敗なら、その例外のまま #>
+    <# Runs $Action. After a failure, waits $WaitMs milliseconds and tries again, up to $Times times. The last failure is thrown as it is #>
     param([scriptblock]$Action, [int]$Times, [int]$WaitMs)
     for ($i = 1; ; $i++) {
         try { return (& $Action) }
@@ -457,8 +466,8 @@ function Invoke-AndonCodexRetry {
 }
 
 function Read-AndonCodexText {
-    <# 記録のファイルの文字。読んでいるあいだも、ほかのプロセスが書き換え、置き換え、消せるように開く（[IO.File]::ReadAllText で
-       開くと、そのあいだ hook が置き換えられない）。置き換えの途中で一瞬開けないことがあるので、少し試し直す #>
+    <# The text of a record file. Opens it so that other processes can write, replace and delete it at the same time (while [IO.File]::ReadAllText has it open,
+       a hook cannot replace it). For a moment during a replacement it cannot be opened, so this tries a few times #>
     param([string]$Path)
     return Invoke-AndonCodexRetry -Times 4 -WaitMs 20 -Action {
         $stream = New-Object System.IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
@@ -468,7 +477,7 @@ function Read-AndonCodexText {
 }
 
 function Read-AndonCodexState {
-    <# 記録のファイルを読む。なければ、読めなければ $null #>
+    <# Reads a record file. $null if it does not exist or cannot be read #>
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
     try { return (ConvertFrom-Json -InputObject (Read-AndonCodexText -Path $Path) -ErrorAction Stop) }
@@ -476,8 +485,8 @@ function Read-AndonCodexState {
 }
 
 function Write-AndonCodexState {
-    <# 記録を書く。別の hook と同時に書いても壊れないよう、一時ファイルに書いてから置き換える。ほかのプロセスが記録を開いていて
-       置き換えられなければ、少し試し直す。それでもだめなら、一時ファイルを消して例外 #>
+    <# Writes a record. Writes a temporary file and then replaces the record, so that two hooks writing at the same time do not break it. If another process has
+       the record open and it cannot be replaced, tries a few times. If that fails too, deletes the temporary file and throws #>
     param([string]$Path, $State)
     $tmp = '{0}.{1}.tmp' -f $Path, [guid]::NewGuid().ToString('N')
     try {
@@ -490,8 +499,8 @@ function Write-AndonCodexState {
 }
 
 function Invoke-AndonCodexHook {
-    <# hook の本体。$Payload を当て、$StateDir の記録を書く。$GetProcesses は、Codex のプロセスを探すときに
-       プロセスの一覧を返す scriptblock（テストで差し替える）。$At はイベントの時刻（UTC の Ticks） #>
+    <# The hook itself. Applies $Payload and writes the record in $StateDir. $GetProcesses is a script block that returns the list of processes
+       when looking for the Codex process (the tests replace it). $At is the time of the event (UTC ticks) #>
     param($Payload, [string]$StateDir, [long]$At, [scriptblock]$GetProcesses, [int]$SelfId = $PID,
         [scriptblock]$IsAlive = { param($id, $start) Test-CodexHostAlive $id $start })
     $e = ConvertFrom-AndonCodexHookEvent $Payload
@@ -500,10 +509,10 @@ function Invoke-AndonCodexHook {
     $hostInfo = $null
     $known = $null
     if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
-    # SessionEnd の hook は、Codex が 3 秒までしか待たない。終了の印に Codex のプロセスは要らないので、探さない
+    # Codex waits only 3 seconds for the hook of SessionEnd. The ended mark does not need the Codex process, so do not look for it
     $staleHost = $false
     if ($e.Status -ne 'ended' -and -not $e.ModelRequest) {
-        # Codex のプロセスを探すのは数百ミリ秒かかるので、ミューテックスを取る前に済ませる
+        # Finding the Codex process takes hundreds of milliseconds, so do it before taking the mutex
         $known = Read-AndonCodexState -Path $path
         $hasHost = $known -and [int]$known.HostPid -gt 0
         if ($hasHost -and ($e.CreateOnly -or $e.Status -eq 'busy')) {
@@ -513,17 +522,17 @@ function Invoke-AndonCodexHook {
             try { $hostInfo = Find-AndonCodexHost -Processes @(& $GetProcesses) -Id $SelfId } catch { $hostInfo = $null }
         }
     }
-    # 探すあいだに別の hook が書いているかもしれないので、記録を読み直してから当てる（#6）。待っても取れなければ、取らずに書く
-    # （イベントを捨てるより良い）
+    # Another hook may have written in the meantime, so read the record again before applying the event (#6). If the mutex cannot be taken in time, write without it
+    # (better than losing the event)
     $lock = Enter-AndonCodexLock -WaitMs 1500
     try {
         $current = Read-AndonCodexState -Path $path
-        # 異常終了後の再開。調査中に別の hook が書いた新しい記録は残す。
+        # Resumed after a crash. Keep a newer record that another hook wrote during the lookup
         if ($staleHost -and $current -and $current.At -eq $known.At -and $current.At -le $At -and
             $current.HostPid -eq $known.HostPid -and $current.HostStart -eq $known.HostStart) { $current = $null }
-        # 取る前にあった記録が無くなっていたら、書かない（#8）。記録が消えるのは、Codex のプロセスが終わったか、最後のイベントから
-        # 24 時間たったと、andon が見たときだけ。書くと、Codex のプロセスが分からない記録になり、andon がプロセスの終了で消せない。
-        # 終了の印は、5 分たつと消えるので、無くなっていても書く
+        # If a record that was there before is gone, do not write (#8). A record disappears only when andon saw that the Codex process has ended, or that
+        # 24 hours have passed since the last event. Writing would make a record without a known Codex process, and andon could not delete it when the process ends.
+        # The ended mark disappears after 5 minutes, so in that case write even if it is gone
         if (-not $staleHost -and $known -and [string]$known.Status -ne 'ended' -and -not $current -and -not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
         $state = Merge-AndonCodexState -Current $current -Event $e -At $At -HostInfo $hostInfo
         if ($state) { Write-AndonCodexState -Path $path -State $state }
@@ -531,14 +540,14 @@ function Invoke-AndonCodexHook {
     finally { Exit-AndonCodexLock $lock }
 }
 
-# ドットソースされたときは関数の定義だけで止める（andon.ps1、install.ps1、テスト）
+# When this file is dot-sourced (by andon.ps1, install.ps1 or the tests), stop after defining the functions
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-# Codex から呼ばれたとき。失敗しても、Codex には何も返さない（標準出力に出さず、終了コードは 0）
+# Called by Codex. Even after a failure, return nothing to Codex (no output, and exit code 0)
 try {
-    # イベントの時刻は、このプロセスの起動時刻にする（PowerShell の起動にかかる時間の揺れを入れない）
+    # The time of the event is the start time of this process, so that it does not vary with the time PowerShell needs to start
     $at = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks
-    # 標準入力は UTF-8 で読む（[Console]::In は、コンソールのコードページで読んでしまう）
+    # Read standard input as UTF-8 ([Console]::In would use the code page of the console)
     $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
     $payload = ConvertFrom-Json -InputObject ($reader.ReadToEnd()) -ErrorAction Stop
     Invoke-AndonCodexHook -Payload $payload -StateDir (Get-AndonCodexStateDir) -At $at -GetProcesses {

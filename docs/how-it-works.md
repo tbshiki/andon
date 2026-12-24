@@ -50,7 +50,7 @@ andon starts `Code.exe` directly, because the `code` command goes through `cmd.e
 
 ## Claude's compaction
 
-During a compaction, `claude agents --json` returns `busy`, as for any other work. If you checked **Don't show Claude's compaction as finished** (Claude の圧縮を「完了」にしない), andon tells them apart with hooks.
+During a compaction, `claude agents --json` returns `busy`, as for any other work. If you checked **Don't count Claude's compaction as finished**, andon tells them apart with hooks.
 
 - `andon-claude-hook.ps1` runs at `PreCompact` and `PostCompact`. It writes only the session ID, the times before and after the compaction, and the trigger (`manual` or `auto`) to `%LOCALAPPDATA%\andon\claude\<session ID>.json`. It does not write the conversation, the location of its transcript, or the working directory. It prints nothing and always exits with code 0, so it never stops a compaction.
 - When an idle session, or one with only a shell running, starts running, andon remembers the previous status. If the compaction started around that moment (from 5 seconds before andon last saw the session not running, to 2 seconds after it saw it running), andon keeps showing the previous status.
@@ -60,7 +60,7 @@ During a compaction, `claude agents --json` returns `busy`, as for any other wor
 
 ## Usage limits
 
-If you checked **Show Claude and Codex limits** (Claude と Codex のリミットを出す), andon starts `claude` and `codex`, asks through standard input, and uses only the limits' names, the percentages, and the reset times. It closes standard input when it has the answer, and stops the process after 20 seconds without one.
+If you checked **Show usage limits**, andon starts `claude` and `codex`, asks through standard input, and uses only the limits' names, the percentages, and the reset times. It closes standard input when it has the answer, and stops the process after 20 seconds without one.
 
 - **Claude Code:** `claude -p --input-format stream-json --output-format stream-json`, with one line that asks for `get_usage` (tested with 2.1.354). The conversation is not saved (`--no-session-persistence`), and your settings, such as hooks and plugins, and MCP servers are not loaded (`--setting-sources ""`, `--strict-mcp-config`). For the 1 to 2 seconds that it runs, this `claude` is in `claude agents --json` as an idle session. andon chooses its session ID (`--session-id`) and leaves it out of the list.
 - **Codex:** `codex app-server`, with `initialize` and `account/rateLimits/read` (tested with 0.177.4). andon does not connect to the shared daemon for this.
@@ -68,7 +68,7 @@ If you checked **Show Claude and Codex limits** (Claude と Codex のリミッ�
 
 ## Starting, exiting, and updating
 
-- **Start at logon** is checked if Startup has an andon shortcut and Task Manager has not disabled it. Checking it copies the Start menu shortcut to Startup and deletes the state that Windows recorded for Task Manager. Unchecking it deletes both. Windows keeps that state even when the shortcut is gone, so an old "disabled" would otherwise apply to a new shortcut.
+- **Start at sign-in** is checked if Startup has an andon shortcut and Task Manager has not disabled it. Checking it copies the Start menu shortcut to Startup and deletes the state that Windows recorded for Task Manager. Unchecking it deletes both. Windows keeps that state even when the shortcut is gone, so an old "disabled" would otherwise apply to a new shortcut.
 - **Exiting for an update or uninstall:** `install.ps1` signals the named event `Local\andon-exit` and waits until the mutex `Local\andon`, which prevents a second andon, is gone. Without waiting, the new andon would take itself for a second one and exit. Old versions that do not know the signal are stopped by ending the PowerShell process that runs `andon.ps1` with `-File`; their icon stays until you move the mouse over it.
 - **Checking for updates:** andon asks the GitHub API for `releases/latest` without blocking the window, and asks again after a day, or after an hour if it failed. It ignores drafts, pre-releases, and releases that are not immutable.
 - **Checking the zip:** andon downloads only `andon-<version>.zip` from the release of that tag in this repository. It checks the SHA-256 given by the release, that `andon.ps1` and `install.ps1` are at the top level of the zip, and that no entry is a folder or contains a path. It does not compare the files with its own list, so that it can update to a version with new files. The new `install.ps1` installs only the files on its own list.
@@ -87,7 +87,7 @@ If you checked **Show Claude and Codex limits** (Claude と Codex のリミッ�
 - Sessions that were idle when andon started are shown as idle, because andon does not know when they finished.
 - andon can miss that a reply finished if it took less time than the check interval (`-ScanMs`) plus one call of `claude agents --json`.
 - `~/.claude/sessions` is internal to Claude Code and may change. andon would then still follow the status every `-FallbackSec` seconds. If `shell` disappeared or changed its meaning, sessions with a background shell would be shown as running.
-- Dev servers are recognized only by whether they listen on a port. Another tool that listens, such as a test runner, also counts as one, and a dev server that does not listen stays "shell running". An MCP server started through a shell such as `bash.exe` counts as a background shell. If andon is wrong, right-click the row and choose **Show as idle** (待機として出す).
+- Dev servers are recognized only by whether they listen on a port. Another tool that listens, such as a test runner, also counts as one, and a dev server that does not listen stays "shell running". An MCP server started through a shell such as `bash.exe` counts as a background shell. If andon is wrong, right-click the row and choose **Treat as idle**.
 - If andon cannot tell whether a session belongs to Orca or to a terminal, it shows the session and notifies you, whatever you chose for either. This happens when it could not read the processes, when the session's process is gone, or when it does not know the kind of a Codex process.
 
 **Usage limits**

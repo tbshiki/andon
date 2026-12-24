@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""PC の Python で動かすテスト。python devices/tests/test_model.py で実行する（pytest でも動く）。
+"""Tests that run in Python on a PC, with python devices/tests/test_model.py (pytest works too).
 
-andon_model.py（共通の判定）と、CoreS3 のフォントと画面の組み立てを確かめる。
-画面のテストは Pillow が無ければ飛ばす。
+They check andon_model.py (the shared logic), and the fonts and the screen of the CoreS3.
+The test of the screen is skipped without Pillow.
 """
 import json
 import sys
@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "common"))
 sys.path.insert(0, str(ROOT / "cores3"))
 
 from andon_model import (  # noqa: E402
-    LineBuffer, State, char_width, fit_folder, fit_tail, format_elapsed, header_right, header_style, hello_line,
+    LineBuffer, State, TEXTS, char_width, fit_folder, fit_tail, format_elapsed, header_right, header_style, hello_line,
     parse_line, rgb888, text_width,
 )
 from ja_font import JaFont  # noqa: E402
@@ -26,11 +26,36 @@ def test_format_elapsed():
     assert format_elapsed(1000, 1000 + 125) == "2分"
     assert format_elapsed(1000, 1000 + 3725) == "1時間2分"
     assert format_elapsed(0, 5000) == ""
-    assert format_elapsed(2000, 1000) == "0秒"  # 時計がずれて未来でも、負にしない
+    assert format_elapsed(2000, 1000) == "0秒"  # never negative, even if the clocks differ and it is in the future
+
+
+def test_english():
+    assert [format_elapsed(1000, 1000 + s, "en") for s in (30, 125, 3725)] == ["30s", "2m", "1h 2m"]
+    assert header_style("waiting", 2, "en")[2] == "2 waiting" and header_style("busy", 0, "en")[2] == "Running"
+    assert header_right(2, True, lang="en") == "+2 more  Muted" and header_right(3, True, short=True, lang="en") == "+3 Muted"
+    for key, (ja, en) in TEXTS.items():
+        assert ja.count("%d") == en.count("%d"), key
+        assert all(ord(c) < 0x7F for c in en), key  # the fonts have every ASCII character
+
+
+def test_language():
+    """lang, status and text are new in andon 0.7.0. The state of an older andon still works."""
+    st = State()
+    assert st.lang is None
+    old = {"rank": 0, "style": "0", "label": "質問待ち"}
+    st.apply({"rows": [old, dict(old, label="許可要求"), dict(old, label="エラー")]}, 0)
+    assert st.lang == "ja" and [r["status"] for r in st.rows] == ["question", "request", ""]
+    assert st.rows[0]["label"] == "質問待ち"
+    new = {"rank": 0, "style": "0", "label": "質問待ち", "status": "question", "text": "Needs answer"}
+    st.apply({"lang": "en", "rows": [new, dict(new, text=None), dict(new, text=5, status=5)]}, 0)
+    assert st.lang == "en" and [r["label"] for r in st.rows] == ["Needs answer", "質問待ち", "質問待ち"]
+    assert [r["status"] for r in st.rows] == ["question"] * 3
+    st.apply({"lang": ["en"], "rows": []}, 0)
+    assert st.lang == "ja"
 
 
 def test_rgb888():
-    assert rgb888(200, 50, 50) == 0xC83232  # UIFlow2 は 0xRRGGBB で受け取る（RGB565 で渡すと色が変わる）
+    assert rgb888(200, 50, 50) == 0xC83232  # UIFlow2 takes 0xRRGGBB (RGB565 would change the color)
     assert rgb888(0, 0, 255) == 0x0000FF
 
 
@@ -50,21 +75,21 @@ def w16(ch):
 
 
 def test_fit():
-    assert fit_tail("abcdef", 24, w16) == "ab…"  # 「…」も半角の幅
+    assert fit_tail("abcdef", 24, w16) == "ab…"  # "…" is half-width too
     assert fit_tail("abc", 100, w16) == "abc"
-    assert fit_tail("abcdef", 4, w16) == "…"  # 「…」も入らないときは「…」だけ
+    assert fit_tail("abcdef", 4, w16) == "…"  # only "…" if even that does not fit
     assert fit_tail("あいう", 40, w16) == "あい…"
     assert text_width("aあ", w16) == 24
     assert text_width("…", w16) == 8
     assert fit_folder("C:\\src\\app", 308, w16) == "C:\\src\\app"
     got = fit_folder("C:\\very\\long\\path\\to\\leaf-name", 120, w16)
     assert got.startswith("…\\") and got.endswith("name") and text_width(got, w16) <= 120
-    assert got == "…\\leaf-name"  # 最後のフォルダ名が入るなら、そのまま残す
+    assert got == "…\\leaf-name"  # the name of the last folder stays if it fits
     assert fit_folder("C:\\x\\" + "y" * 50, 40, w16) == "…\\yyy"
 
 
 def test_fit_cost():
-    """切り詰めは、字の幅を数回しか測らない（前は 1 字削るたびに全体を測り直していた）。"""
+    """Shortening measures each character only a few times (it used to measure the whole text again for every character it removed)."""
     calls = [0]
 
     def counting(ch):
@@ -81,11 +106,11 @@ def test_fit_cost():
 def test_line_buffer():
     lb = LineBuffer(limit=10)
     got = [lb.feed(b) for b in b'{"a":1}\r\n']
-    assert got[-1] == b'{"a":1}' and all(g is None for g in got[:-1])  # \r は捨てる
-    assert lb.feed(10) is None  # 空の行は渡さない
-    assert all(lb.feed(b) is None for b in b"0123456789ABCDEF")  # 長すぎる行は、
-    assert lb.feed(10) is None  # 改行まで捨てる（途中から別の行として渡さない）
-    assert [lb.feed(b) for b in b"ok\n"][-1] == b"ok"  # 次の行は読める
+    assert got[-1] == b'{"a":1}' and all(g is None for g in got[:-1])  # \r is dropped
+    assert lb.feed(10) is None  # an empty line is not returned
+    assert all(lb.feed(b) is None for b in b"0123456789ABCDEF")  # a line that is too long
+    assert lb.feed(10) is None  # is dropped up to the newline (its rest is not returned as another line)
+    assert [lb.feed(b) for b in b"ok\n"][-1] == b"ok"  # the next line can be read
 
 
 def test_parse_line():
@@ -98,22 +123,22 @@ def test_parse_line():
     hello = json.loads(hello_line("cores3"))
     assert hello["t"] == "hello" and hello["device"] == "cores3"
 
-    def str_only_loads(s):  # MicroPython の json.loads と同じく、文字列しか受け付けない
+    def str_only_loads(s):  # accepts only strings, like json.loads of MicroPython
         if not isinstance(s, str):
             raise TypeError("str only")
         return json.loads(s)
     assert parse_line(b'{"t":"hb","now":5}', str_only_loads) == ("hb", 5)
     line = '{"t":"state","state":{"rows":[{"name":"日本語"}]}}'.encode("utf-8")
     assert parse_line(line, str_only_loads) == ("state", {"rows": [{"name": "日本語"}]})
-    assert parse_line(b"\xff\xfe", str_only_loads) == (None, None)  # UTF-8 でないものは捨てる
+    assert parse_line(b"\xff\xfe", str_only_loads) == (None, None)  # what is not UTF-8 is dropped
 
 
 def test_row_colors():
     from andon_model import row_colors
     assert row_colors("0")[2] and row_colors(0) == row_colors("0")
     seen = row_colors("seen")
-    assert seen[0] != row_colors("0")[0] and seen[0][0] > seen[0][1] and not seen[2]  # 確認した待ちは、薄い赤で太字でない
-    assert row_colors("ignored") == row_colors("3") == row_colors("unknown")  # 無視と知らない style は、待機の色
+    assert seen[0] != row_colors("0")[0] and seen[0][0] > seen[0][1] and not seen[2]  # a wait that was seen is light red and not bold
+    assert row_colors("ignored") == row_colors("3") == row_colors("unknown")  # ignored and unknown styles have the color of idle
 
 
 def test_state_sounds():
@@ -121,18 +146,18 @@ def test_state_sounds():
     row = {"key": "a", "rank": 0, "style": "0", "label": "許可待ち", "since": 9900}
     assert st.apply({"now": 10000, "alert": "waiting", "pending": 1, "rows": [row]}, 500) == "waiting"
     assert st.epoch_sec(500) == 10000
-    assert st.apply({"now": 10002, "alert": "waiting", "pending": 1, "rows": [row]}, 502) is None  # 続いている待ちでは鳴らさない
+    assert st.apply({"now": 10002, "alert": "waiting", "pending": 1, "rows": [row]}, 502) is None  # no sound while the same wait goes on
     busy = dict(row, rank=2, style="2")
     assert st.apply({"now": 10003, "alert": "busy", "rows": [busy]}, 503) is None
     done = dict(row, rank=1, style="1")
-    assert st.apply({"now": 10004, "alert": "done", "rows": [done]}, 504) == "done"  # 実行中から完了になったら鳴らす
+    assert st.apply({"now": 10004, "alert": "done", "rows": [done]}, 504) == "done"  # a sound when it goes from running to finished
     idle = dict(row, rank=3, style="3")
     assert st.apply({"now": 10006, "rows": [idle]}, 506) is None
-    assert st.apply({"rows": ["bad", idle]}, 507) is None and len(st.rows) == 1  # 形の違う行は飛ばす
+    assert st.apply({"rows": ["bad", idle]}, 507) is None and len(st.rows) == 1  # a row of another form is skipped
 
 
 def test_state_bad_types():
-    """型の違う値で例外にしない（例外で止まると、古い一覧のまま固まる）。"""
+    """Values of another type do not cause an exception (if it stopped, an old list would stay on the screen)."""
     st = State()
     bad = {"now": "x", "alert": 5, "pending": "2", "rows": [
         {"key": {"a": 1}, "rank": None, "style": None, "label": 5, "agent": [], "name": None, "folder": 3,
@@ -144,24 +169,24 @@ def test_state_bad_types():
     r = st.rows[0]
     assert r["rank"] == 3 and r["style"] == "3" and r["label"] == "" and r["agent"] == "" and r["since"] == 0
     assert st.rows[1]["rank"] == 3 and st.rows[1]["since"] == 1500000000
-    assert st.rows[2]["rank"] == 3  # 真偽値は数とみなさない
+    assert st.rows[2]["rank"] == 3  # a boolean does not count as a number
     assert st.alert == "none" and st.pending == 0
     assert st.apply({"rows": "x"}, 11) is None and st.rows == []
-    assert st.apply({"rows": [{"rank": 0}]}, 12) == "waiting"  # key が無くても鳴らす
+    assert st.apply({"rows": [{"rank": 0}]}, 12) == "waiting"  # a sound even without key
     st.set_clock("x", 13)
     st.set_clock(None, 13)
-    assert header_style("waiting", "3")[2] == "andon"  # 数でない件数は 0 とみなす
+    assert header_style("waiting", "3")[2] == "andon"  # a count that is not a number is 0
     assert format_elapsed("5", 10) == ""
 
 
 def test_clock():
-    """ハートビートで時計を合わせたあとは、state の now（古いことがある）で戻さない。"""
+    """After a heartbeat has set the clock, now in state (which can be old) does not set it back."""
     st = State()
     st.apply({"now": 1000, "rows": []}, 100)
-    assert st.epoch_sec(100) == 1000  # ハートビートの前は state の now を使う
+    assert st.epoch_sec(100) == 1000  # before a heartbeat, now in state is used
     st.set_clock(5000, 200)
     assert st.epoch_sec(200) == 5000
-    st.apply({"now": 1000, "rows": []}, 210)  # ブリッジが送り直した、古い now の状態
+    st.apply({"now": 1000, "rows": []}, 210)  # a state with an old now that the bridge sent again
     assert st.epoch_sec(210) == 5010
 
 
@@ -173,11 +198,11 @@ def test_font():
         assert f16.has(ch), ch
     for ch in "待ち件実行中接続andon":
         assert f24.has(ch), ch
-    assert not f16.has("\U0001F600")  # 絵文字は無い（枠になる）
+    assert not f16.has("\U0001F600")  # there are no emoji (they become a box)
     box = f16.spans("\U0001F600")
-    assert (0, 1, 16) in box and (0, 14, 16) in box and (0, 7, 1) in box and (15, 7, 1) in box  # 上下と左右の辺
+    assert (0, 1, 16) in box and (0, 14, 16) in box and (0, 7, 1) in box and (15, 7, 1) in box  # the top, bottom, left and right edges
     assert len(f16.spans("許")) > 5
-    # 送り幅は efont のまま。→ “ é も半角
+    # The advance widths are those of efont. → “ é are half-width too
     for ch, w in (("A", 8), ("あ", 16), ("…", 8), ("→", 8), ("“", 8), ("é", 8), ("許", 16), ("\U0001F600", 16)):
         assert f16.width(ch) == w, (ch, f16.width(ch))
     assert f24.width("待") == 24 and f24.width("1") == 12
@@ -196,22 +221,28 @@ def test_vertical_layout():
     assert summary(st) == (2, 1)
     st.apply({"pending": 5, "rows": rows[:4]}, 0)
     assert summary(st) is None
+    # With "status", the text of the row does not matter
+    rows = [{"rank": r, "status": code, "text": "x"} for r, code in (
+        (0, "request"), (0, "permission"), (0, "question"), (0, "error"), (1, "done"), (3, "permission"))]
+    st.apply({"lang": "en", "pending": 5, "rows": rows}, 0)
+    assert summary(st) == (2, 1)
 
 
 def test_screen():
     try:
         import PIL  # noqa: F401
     except ImportError:
-        print("SKIP test_screen（Pillow が無い）")
+        print("SKIP test_screen (no Pillow)")
         return
     sys.path.insert(0, str(ROOT / "tools"))
     import preview as pv
-    for kind, w, h in (("list", 320, 240), ("list", 240, 320), ("waiting", 320, 240)):
-        gfx = pv.render(kind, w, h, muted=True)
-        assert gfx.calls > 50, (kind, w, h)
-        assert gfx.img.size == (w, h)
-        assert gfx.outside == 0, (kind, w, h, gfx.outside)  # 画面の外に描かない
-    # 型の違う値でも、描くところで例外にしない
+    for kind, w, h in (("list", 320, 240), ("list", 240, 320), ("waiting", 320, 240), ("waiting", 240, 320)):
+        for lang in ("ja", "en", None):
+            gfx = pv.render(kind, w, h, muted=True, lang=lang)
+            assert gfx.calls > 50, (kind, w, h, lang)
+            assert gfx.img.size == (w, h)
+            assert gfx.outside == 0, (kind, w, h, lang, gfx.outside)  # nothing is drawn outside the screen
+    # Values of another type do not cause an exception while drawing either
     from andon_model import State as St
     from screen import Screen
     from ja_font import JaFont as F
@@ -222,7 +253,7 @@ def test_screen():
 
 
 if __name__ == "__main__":
-    # 日本語を書けない文字コードの出力（CI の Windows など）でも、表示で止まらないようにする
+    # Do not stop at the output if its encoding cannot write Japanese (such as Windows in CI)
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     failed = 0

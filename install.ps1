@@ -1,36 +1,36 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    andon を、このユーザーの場所（%LOCALAPPDATA%\Programs\andon）に入れる。新しいバージョンでもう一度実行するとアップデートになる。
+    Installs andon for this user (%LOCALAPPDATA%\Programs\andon). Running it again with a new version updates andon.
 
 .DESCRIPTION
-    このスクリプトと同じフォルダにある andon.ps1 を入れる。ネットワークからは何も落とさない。
-    管理者の権限は要らない。ユーザーや PC の実行ポリシーは変えない（ショートカットは、andon のプロセスだけを Bypass で起動する）。
-    同じフォルダの install.cmd をダブルクリックしても、このスクリプトを実行する。
+    Installs the andon.ps1 that is in the same folder as this script. Downloads nothing.
+    Needs no administrator rights. Does not change the execution policy of the user or the PC (the shortcuts start only andon's process with Bypass).
+    Double-clicking install.cmd in the same folder also runs this script.
 
-    1. 動いている andon を終わらせる（名前付きのイベント Local\andon-exit で合図し、mutex Local\andon が消えるのを待つ）
-    2. 配るファイル（Get-AndonPayload）を置き、ダウンロードした印（Mark of the Web）を外す
-    3. スタートメニューに andon のショートカットを作る。スタートアップ（ログオン時に起動）のショートカットは、
-       新しくインストールするときは作らない（andon のトレイのメニューの「ログオン時に起動」で作る）。アップデートのときは、あれば書き直す
-    4. Windows の「インストールされているアプリ」に andon を登録する（HKCU の Uninstall\tbshiki.andon）
-    5. andon を起動する
+    1. Tells a running andon to exit (with the named event Local\andon-exit) and waits until the mutex Local\andon is gone
+    2. Copies the files (Get-AndonPayload) and removes the mark of downloaded files (Mark of the Web)
+    3. Creates a shortcut to andon in the Start menu. For a new installation, it does not create the shortcut in the Startup folder (start at sign-in);
+       "Start at sign-in" in andon's tray menu does that. For an update, it rewrites that shortcut if it exists
+    4. Registers andon in the "Installed apps" of Windows (Uninstall\tbshiki.andon in HKCU)
+    5. Starts andon
 
 .PARAMETER Uninstall
-    andon を終わらせ、ショートカット、andon と Windows が作ったレジストリのキー、入れたファイルを消す。
+    Closes andon, and deletes the shortcuts, the registry keys that andon and Windows created, and the installed files.
 
 .PARAMETER NoStartup
-    ログオン時に起動するショートカットを、あれば消す。
-    付けなければ、新しくインストールするときは作らず、アップデートのときは前の状態（スタートアップのショートカットがあるかないか）を引き継ぐ。
+    Deletes the shortcut that starts andon at sign-in, if there is one.
+    Without it, a new installation does not create that shortcut, and an update keeps things as they were (with or without the shortcut).
 
 .PARAMETER PauseOnError
-    失敗したときに、理由を読めるよう、Enter キーを押すまで閉じない。
-    「インストールされているアプリ」から消すとき（登録したアンインストールのコマンド）に付ける。
+    After a failure, waits for the Enter key before closing, so that the reason can be read.
+    Used when uninstalling from "Installed apps" (in the registered uninstall command).
 
 .EXAMPLE
-    例: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+    Example: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 .EXAMPLE
-    例: powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\andon\install.ps1" -Uninstall
+    Example: powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\andon\install.ps1" -Uninstall
 #>
 [CmdletBinding()]
 param(
@@ -39,47 +39,61 @@ param(
     [switch]$PauseOnError
 )
 
+# The messages, in Japanese and English (andon-text.ps1). The installer follows the display language of Windows.
+# Without the file, uninstalling still works and shows the keys of the messages
+$script:InstallTextLoaded = $false
+try {
+    . (Join-Path $PSScriptRoot 'andon-text.ps1')
+    $script:InstallTextLoaded = $true
+}
+catch {
+    if (-not (Get-Command Get-AndonText -CommandType Function -ErrorAction SilentlyContinue)) {
+        function Get-AndonText { param([string]$Key, [object[]]$Values = @()) return (@($Key) + @($Values)) -join ' ' }
+    }
+}
+
 # ---------------------------------------------------------------------------
-# 実際の場所に依存しない部分（ドットソースして単体で確かめられる）
+# The part that does not depend on the real locations (can be dot-sourced and tested alone)
 # ---------------------------------------------------------------------------
 
 function Get-AndonPayload {
-    <# 配るファイル。Release の zip に入れるもの。入れるときは、andon.ps1 は必須、ほかはあれば置く。
-       名前は、英数字と . _ - だけにする（古い andon は、アップデートの zip を展開する前に、項目の名前をこの形に限って確かめる）
-       - install.cmd: ダブルクリックで install.ps1 を実行する入口
-       - README.txt: zip を開いた人が読む、入れ方の説明
-       - andon.png: 通知の送り元に出すアイコン（andon.ico はウィンドウとショートカット用）
-       - andon-codex-hook.ps1: Codex の hooks から呼ばれ、Codex のセッションの状態を書く。名前を変えない
-         （利用者の ~/.codex/hooks.json に、インストール先のこのファイルのパスが書かれ、Codex はそれを信頼している）
-       - andon-device-bridge.ps1: 外部デバイスへの表示のブリッジ。andon が、トレイのメニューで選ばれているあいだ動かす
-       - andon-claude-hook.ps1: Claude Code の hooks から呼ばれ、会話の圧縮の前と後の時刻を書く。名前を変えない
-         （利用者の Claude Code の settings.json に、インストール先のこのファイルのパスが書かれる） #>
-    return @('andon.ps1', 'install.ps1', 'install.cmd', 'README.txt', 'andon.ico', 'andon.png', 'LICENSE', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1', 'andon-claude-hook.ps1')
+    <# The files to distribute, which go into the zip of a release. For installing, andon.ps1 is required, and the others are copied if they are there.
+       The names may have only letters, digits, and . _ - (before extracting the zip of an update, an older andon accepts only names of this form)
+       - install.cmd: runs install.ps1 with a double-click
+       - README.txt: how to install, for people who open the zip
+       - andon.png: the icon shown as the sender of notifications (andon.ico is for the window and the shortcuts)
+       - andon-codex-hook.ps1: called from Codex's hooks, writes the state of Codex sessions. Do not rename it
+         (the user's ~/.codex/hooks.json contains the path of the installed file, and Codex trusts that command)
+       - andon-device-bridge.ps1: the bridge to external devices. andon runs it while the option in the tray menu is on
+       - andon-text.ps1: the text that andon and the installer show, in Japanese and English
+       - andon-claude-hook.ps1: called from Claude Code's hooks, writes the times before and after a compaction. Do not rename it
+         (the user's settings.json of Claude Code contains the path of the installed file) #>
+    return @('andon.ps1', 'install.ps1', 'install.cmd', 'README.txt', 'andon.ico', 'andon.png', 'LICENSE', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1', 'andon-claude-hook.ps1', 'andon-text.ps1')
 }
 
 function New-AndonPackage {
-    <# 配るファイルを zip（andon-<版>.zip）にまとめ、zip のパスを返す。Release の workflow が使う。
-       入れるときと違い、配るファイルが 1 つでも欠けていれば例外にする（欠けた zip を配らない） #>
+    <# Packs the files into a zip (andon-<version>.zip) and returns its path. Used by the release workflow.
+       Unlike installing, this throws if any of the files is missing (so that an incomplete zip is not released) #>
     param([string]$SourceDir, [string]$OutDir, [string]$Version)
-    if ($Version -notmatch '^\d+\.\d+\.\d+\z') { throw "版の形が MAJOR.MINOR.PATCH ではありません: $Version" }
+    if ($Version -notmatch '^\d+\.\d+\.\d+\z') { throw (Get-AndonText 'install.badVersion' $Version) }
     $files = foreach ($name in Get-AndonPayload) {
         $path = Join-Path $SourceDir $name
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "配るファイルがありません: $name" }
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw (Get-AndonText 'install.payloadMissing' $name) }
         $path
     }
     if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
     $zip = Join-Path $OutDir "andon-$Version.zip"
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-    # zip の直下に置く。エクスプローラーの「すべて展開」は、zip の名前のフォルダを作ってそこに展開する
+    # The files are at the top level of the zip. "Extract All" in File Explorer creates a folder with the name of the zip and extracts into it
     Compress-Archive -LiteralPath $files -DestinationPath $zip
     return $zip
 }
 
 function Remove-AndonClaudeData {
-    <# アンインストールのとき、Claude Code の settings.json から andon の hook を外す（ほかの設定は 1 文字も変えない）。
-       settings.json を扱う関数は andon-claude-hook.ps1（$HookScript）にある。$SettingsPath を渡さなければ、
-       Claude Code の設定のフォルダの settings.json。出すメッセージを返す。hook が書いた記録は、Remove-AndonCodexData が
-       フォルダごと消す #>
+    <# For uninstalling: removes andon's hooks from Claude Code's settings.json (not a single character of the other settings changes).
+       The functions for settings.json are in andon-claude-hook.ps1 ($HookScript). Without $SettingsPath, uses settings.json in
+       the folder of Claude Code's settings. Returns the messages to show. The records that the hook wrote are deleted by
+       Remove-AndonCodexData, together with the folder #>
     param([string]$HookScript, [string]$SettingsPath = '')
     $lines = @()
     if (-not (Test-Path -LiteralPath $HookScript -PathType Leaf)) { return $lines }
@@ -90,22 +104,22 @@ function Remove-AndonClaudeData {
         if (-not $SettingsPath) { $SettingsPath = Join-Path (Get-AndonClaudeHome) 'settings.json' }
         $shown = $SettingsPath
         $current = Read-AndonClaudeSettingsFile -Path $SettingsPath
-        # 名前がどこにもなければ、JSON として読めなくても、することはない
+        # If the name is nowhere, there is nothing to do, even if the text is not valid JSON
         if ($current.IndexOf('andon-claude-hook.ps1', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
             Set-AndonClaudeHooks -Enabled $false -Path $SettingsPath
-            if ((Read-AndonClaudeSettingsFile -Path $SettingsPath) -cne $current) { $lines += "andon の hook を消しました: $SettingsPath" }
+            if ((Read-AndonClaudeSettingsFile -Path $SettingsPath) -cne $current) { $lines += Get-AndonText 'install.hookRemoved' $SettingsPath }
         }
     }
     catch {
-        $lines += "注意: Claude Code の設定から andon の hook を消せませんでした。$shown から、andon-claude-hook.ps1 を動かす hook を手で消してください: $($_.Exception.Message)"
+        $lines += Get-AndonText 'install.claudeHookFailed' $shown, $_.Exception.Message
     }
     return $lines
 }
 
 function Remove-AndonCodexData {
-    <# アンインストールのとき、Codex の hooks.json から andon の hook を消し（ほかの hook は残す）、andon の hook が書いた
-       記録のフォルダ（$DataDir）を消す。hooks.json を扱う関数は andon-codex-hook.ps1（$HookScript）にある。
-       $HooksPath を渡さなければ、Codex の設定のフォルダの hooks.json。出すメッセージを返す #>
+    <# For uninstalling: removes andon's hooks from Codex's hooks.json (other hooks stay), and deletes the folder of the records that
+       andon's hooks wrote ($DataDir). The functions for hooks.json are in andon-codex-hook.ps1 ($HookScript).
+       Without $HooksPath, uses hooks.json in the folder of Codex's settings. Returns the messages to show #>
     param([string]$HookScript, [string]$DataDir, [string]$HooksPath = '')
     $lines = @()
     if (Test-Path -LiteralPath $HookScript -PathType Leaf) {
@@ -117,31 +131,31 @@ function Remove-AndonCodexData {
             $shown = $HooksPath
             $current = Read-AndonCodexHooksFile -Path $HooksPath
             if (Test-AndonCodexHooks $current) {
-                # andon の hook の後ろにあるほかの hook は前に詰まり、Codex で信頼し直しになる（D-116）。確かめられないので知らせる
+                # Other hooks after andon's hook move forward, and Codex asks to trust them again (D-116). There is no way to check that here, so tell the user
                 $shifted = @(Get-AndonCodexHooksShifted $current)
                 Set-AndonCodexHooks -Enabled $false -Path $HooksPath -Command ''
-                $lines += "andon の hook を消しました: $HooksPath"
+                $lines += Get-AndonText 'install.hookRemoved' $HooksPath
                 if ($shifted.Count -gt 0) {
-                    $lines += "注意: andon の hook の後ろにあった hook（$($shifted -join '、')）は、Codex で信頼し直しが要ります。ターミナルで codex を起動し、/hooks を開いて、信頼し直してください。"
+                    $lines += Get-AndonText 'install.codexTrust' ($shifted -join (Get-AndonText 'list.separator'))
                 }
             }
         }
         catch {
-            $lines += "注意: Codex の hooks から andon の hook を消せませんでした。$shown から、andon-codex-hook.ps1 を動かす hook を手で消してください: $($_.Exception.Message)"
+            $lines += Get-AndonText 'install.codexHookFailed' $shown, $_.Exception.Message
         }
     }
     if ($DataDir -and (Test-Path -LiteralPath $DataDir)) {
         try {
             Remove-Item -LiteralPath $DataDir -Recurse -Force
-            $lines += "消しました: $DataDir"
+            $lines += Get-AndonText 'install.removed' $DataDir
         }
-        catch { $lines += "注意: フォルダを消しきれませんでした: $DataDir" }
+        catch { $lines += Get-AndonText 'install.folderLeft' $DataDir }
     }
     return , $lines
 }
 
 function Get-AndonLayout {
-    <# 入れる場所と、ショートカットの場所と、「インストールされているアプリ」に登録するキー #>
+    <# Where to install, where the shortcuts go, and the key for "Installed apps" #>
     return [pscustomobject]@{
         InstallDir   = Join-Path $env:LOCALAPPDATA 'Programs\andon'
         StartMenu    = Join-Path ([Environment]::GetFolderPath('Programs')) 'andon.lnk'
@@ -151,7 +165,7 @@ function Get-AndonLayout {
 }
 
 function Get-AndonVersion {
-    <# andon.ps1 に書いてある版（$script:AndonVersion）。読めなければ $null #>
+    <# The version written in andon.ps1 ($script:AndonVersion), or $null if it cannot be read #>
     param([string]$Path)
     $text = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
     if (-not $text) { return $null }
@@ -161,10 +175,10 @@ function Get-AndonVersion {
 }
 
 function Test-ExecutionPolicyAllowed {
-    <# グループ ポリシーで決めた実行ポリシーのもとで、署名のない andon を起動できるか。
-       グループ ポリシーがなければ、ショートカットの -ExecutionPolicy Bypass が効く。グループ ポリシーはそれより強い。
-       RemoteSigned は、ダウンロードした印を外したファイルなら動く。AllSigned と Restricted は署名がないと動かない。
-       コンピューターのポリシー（MachinePolicy）が、ユーザーのポリシー（UserPolicy）より優先する #>
+    <# Whether andon, which is not signed, can start under an execution policy set by Group Policy.
+       Without Group Policy, -ExecutionPolicy Bypass in the shortcuts works. Group Policy is stronger than that.
+       RemoteSigned runs files whose mark of the web was removed. AllSigned and Restricted need a signature.
+       The policy of the computer (MachinePolicy) comes before the policy of the user (UserPolicy) #>
     param([string]$MachinePolicy, [string]$UserPolicy)
     $effective = $MachinePolicy
     if (-not $effective -or $effective -eq 'Undefined') { $effective = $UserPolicy }
@@ -172,7 +186,7 @@ function Test-ExecutionPolicyAllowed {
 }
 
 function Get-ExtraArguments {
-    <# ショートカットの引数のうち、andon.ps1 の後ろに付けたもの（-ScanMs 500 など）。更新しても引き継ぐ #>
+    <# The arguments after andon.ps1 in a shortcut (such as -ScanMs 500). An update keeps them #>
     param([string]$Arguments)
     if (-not $Arguments) { return '' }
     $m = [regex]::Match($Arguments, '(?i)[\\/]andon\.ps1"?\s+(\S.*)$')
@@ -181,21 +195,21 @@ function Get-ExtraArguments {
 }
 
 function Get-InheritedExtraArguments {
-    <# 書き直すショートカットに引き継ぐ、andon.ps1 の後ろの引数。スタートメニューとスタートアップのショートカットは、
-       それぞれ自分の引数を引き継ぐ（ログオンで動くスタートアップの方にだけ -NoUpdateCheck などを付けた人の設定を消さない）。
-       自分のショートカットがなければ（新しく作るとき）、もう一方のショートカットの引数を使う。
-       $Own と $Other は、ショートカットの引数（Get-ShortcutArguments。ショートカットがなければ $null） #>
+    <# The arguments after andon.ps1 to keep in a shortcut that is written again. The shortcuts in the Start menu and the Startup folder each keep
+       their own arguments (so that the settings of someone who added -NoUpdateCheck only to the one that runs at sign-in are not lost).
+       If a shortcut does not exist yet, it gets the arguments of the other one.
+       $Own and $Other are the arguments of the shortcuts (Get-ShortcutArguments. $null if there is no shortcut) #>
     param([string]$Own, [string]$Other)
     if ($Own) { return Get-ExtraArguments -Arguments $Own }
     return Get-ExtraArguments -Arguments $Other
 }
 
 function Get-AndonLaunch {
-    <# andon を起動するコマンド。ショートカットにも、入れたあとの起動にも使う。
-       - Windows PowerShell 5.1 に固定する。どの Windows にもあり、Windows はトレイのアイコンの表示の設定を
-         実行ファイルごとに覚えるので、5.1 と 7 を切り替えると、アイコンを出し直すことになるため
-       - conhost.exe --headless で、PowerShell のコンソールをウィンドウなしで動かす
-       - -File で andon.ps1 を渡す。andon は、自分のためだけのプロセスと判定してアプリ ID を付ける（Test-DedicatedProcess） #>
+    <# The command that starts andon. Used for the shortcuts and for starting andon after the installation.
+       - Always Windows PowerShell 5.1: every Windows has it, and Windows remembers whether to show a tray icon for each executable,
+         so switching between 5.1 and 7 would mean showing the icon again
+       - conhost.exe --headless runs the PowerShell console without a window
+       - andon.ps1 is passed with -File. andon sees that the process is only for itself, and sets the app ID (Test-DedicatedProcess) #>
     param([string]$InstallDir, [string]$ExtraArguments, [string]$SystemRoot = $env:SystemRoot)
     $ps = Join-Path $SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $arguments = '--headless "{0}" -NoProfile -STA -ExecutionPolicy Bypass -File "{1}"' -f $ps, (Join-Path $InstallDir 'andon.ps1')
@@ -209,25 +223,25 @@ function Get-AndonLaunch {
 }
 
 function Test-AndonCommandLine {
-    <# プロセスの起動引数が、andon.ps1 を -File で動かしているものか。合図を受けられない古い版の andon を止めるときに、
-       止める相手を選ぶのに使う。andon.ps1 を引数に渡しただけのもの、andon.ps1 を読むだけのコマンドは数えない #>
+    <# Whether the command line of a process runs andon.ps1 with -File. Used to choose what to stop when an old andon does not understand
+       the signal to exit. Commands that only have andon.ps1 as an argument, or only read it, do not count #>
     param([string]$CommandLine)
     if (-not $CommandLine) { return $false }
     return [regex]::IsMatch($CommandLine, '(?i)(?:^|\s)-f(?:ile)?\s+(?:"(?:[^"]*[\\/])?andon\.ps1"|(?:[^\s"]*[\\/])?andon\.ps1)(?=\s|$)')
 }
 
 function Test-AndonRunning {
-    <# andon が動いているか（二重起動を防ぐ mutex があるか）。開いた mutex はすぐ閉じる。
-       閉じずにいると mutex が残り、次に起動した andon が二重起動と判断して終わってしまう #>
+    <# Whether andon is running (the mutex that prevents a second andon exists). Closes the mutex right away:
+       if it stayed open, the mutex would remain, and the next andon would think that another one is running and exit #>
     param([string]$MutexName = 'Local\andon')
     $m = $null
     try { return [System.Threading.Mutex]::TryOpenExisting($MutexName, [ref]$m) }
-    catch [System.UnauthorizedAccessException] { return $true }   # あるが開けない
+    catch [System.UnauthorizedAccessException] { return $true }   # It exists, but cannot be opened
     finally { if ($m) { $m.Dispose() } }
 }
 
 function Send-AndonExit {
-    <# 動いている andon に、終わるよう合図する。合図を受ける andon がなければ $false #>
+    <# Tells a running andon to exit. $false if there is no andon that receives the signal #>
     param([string]$EventName = 'Local\andon-exit')
     $e = $null
     try {
@@ -239,7 +253,7 @@ function Send-AndonExit {
 }
 
 function Wait-AndonExit {
-    <# andon が終わる（mutex が消える）のを待つ。時間内に終われば $true #>
+    <# Waits until andon has exited (the mutex is gone). $true if it exited in time #>
     param([string]$MutexName = 'Local\andon', [int]$TimeoutSec = 10)
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while (Test-AndonRunning -MutexName $MutexName) {
@@ -250,9 +264,9 @@ function Wait-AndonExit {
 }
 
 function Get-StartupAction {
-    <# スタートアップのショートカットをどうするか。create（書き直す）、remove（消す）、none（何もしない）。
-       新しく入れるときは作らない（andon のトレイのメニューの「ログオン時に起動」で作る）。
-       更新のときは、前の状態を引き継ぐ。あれば、新しい起動のコマンドで書き直す。消した人のために、作り直さない #>
+    <# What to do with the shortcut in the Startup folder: create (write it again), remove, or none.
+       A new installation does not create it ("Start at sign-in" in andon's tray menu does).
+       An update keeps things as they were: an existing shortcut is written again with the new command, and a deleted one is not created again #>
     param([bool]$NoStartup, [bool]$IsUpdate, [bool]$Exists)
     if ($NoStartup) {
         if ($Exists) { return 'remove' }
@@ -263,13 +277,13 @@ function Get-StartupAction {
 }
 
 function Copy-AndonFiles {
-    <# 配るファイルを $SourceDir から $InstallDir に置き、ダウンロードした印を外す。置いたファイルのパスを返す。
-       同じフォルダ（入れた場所の install.ps1 を実行したとき）なら写さず、印だけ外す #>
+    <# Copies the files from $SourceDir to $InstallDir and removes the mark of the web. Returns the paths of the copied files.
+       If both are the same folder (install.ps1 was run from where andon is installed), only removes the mark #>
     param([string]$SourceDir, [string]$InstallDir)
     $src = [IO.Path]::GetFullPath($SourceDir).TrimEnd('\')
     $dst = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
     if (-not (Test-Path -LiteralPath (Join-Path $src 'andon.ps1') -PathType Leaf)) {
-        throw "andon.ps1 が見つかりません: $src"
+        throw (Get-AndonText 'install.sourceMissing' $src)
     }
     if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
     $placed = @()
@@ -278,7 +292,7 @@ function Copy-AndonFiles {
         if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { continue }
         $to = Join-Path $dst $name
         if ($src -ine $dst) {
-            # 写す途中で失敗しても置いてあるファイルが壊れないよう、別の名前に写してから置き換える
+            # Copy to another name first and then replace, so that a failure does not break the installed files
             $tmp = $to + '.new'
             Copy-Item -LiteralPath $from -Destination $tmp -Force
             Move-Item -LiteralPath $tmp -Destination $to -Force
@@ -290,7 +304,7 @@ function Copy-AndonFiles {
 }
 
 function New-AndonShortcut {
-    <# andon を起動するショートカット（.lnk）を作る。あれば書き直す #>
+    <# Creates a shortcut (.lnk) that starts andon, or writes it again #>
     param([string]$Path, $Launch)
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
@@ -303,14 +317,14 @@ function New-AndonShortcut {
         $iconPath = Join-Path $Launch.WorkingDirectory 'andon.ico'
         if (Test-Path -LiteralPath $iconPath -PathType Leaf) { $lnk.IconLocation = $iconPath + ',0' }
         else { $lnk.IconLocation = $Launch.PowerShell + ',0' }
-        $lnk.Description = 'Claude Code・Codex のセッションの待ち・完了を一覧する'
+        $lnk.Description = Get-AndonText 'install.shortcut'
         $lnk.Save()
     }
     finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
 }
 
 function Get-ShortcutArguments {
-    <# ショートカットの引数。ショートカットがなければ $null #>
+    <# The arguments of a shortcut, or $null if there is no shortcut #>
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
     $shell = New-Object -ComObject WScript.Shell
@@ -319,14 +333,14 @@ function Get-ShortcutArguments {
 }
 
 function Test-AndonShortcut {
-    <# andon.ps1 を起動するショートカットか #>
+    <# Whether a shortcut starts andon.ps1 #>
     param([string]$Path)
     $arguments = Get-ShortcutArguments -Path $Path
     return [bool]($arguments -and $arguments -match '(?i)[\\/"\s]andon\.ps1')
 }
 
 function Remove-AndonShortcut {
-    <# andon.ps1 を起動するショートカットなら消す。消したら $true。同じ名前でも、別のものを起動するショートカットは消さない #>
+    <# Deletes a shortcut if it starts andon.ps1, and returns $true if it did. A shortcut with the same name that starts something else stays #>
     param([string]$Path)
     if (-not (Test-AndonShortcut -Path $Path)) { return $false }
     Remove-Item -LiteralPath $Path -Force
@@ -334,9 +348,9 @@ function Remove-AndonShortcut {
 }
 
 function Test-StartupDisabled {
-    <# タスク マネージャーの「スタートアップ アプリ」で、andon のショートカット（andon.lnk）を無効にしているか。
-       Windows は StartupApproved\StartupFolder に、ショートカットの名前で記録する。確かめた値は、先頭のバイトが
-       02 なら有効、03 なら無効。ほかの値も、先頭のバイトの下位のビットで見分ける #>
+    <# Whether andon's shortcut (andon.lnk) is disabled under "Startup apps" in Task Manager.
+       Windows records this in StartupApproved\StartupFolder under the name of the shortcut. In the values seen so far, the first byte is
+       02 for enabled and 03 for disabled. Other values are also told apart by the lowest bit of the first byte #>
     param([string]$StartupApprovedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder')
     if (-not (Test-Path -LiteralPath $StartupApprovedKey)) { return $false }
     $value = (Get-Item -LiteralPath $StartupApprovedKey).GetValue('andon.lnk')
@@ -344,11 +358,11 @@ function Test-StartupDisabled {
 }
 
 function Get-AndonUninstallEntry {
-    <# 「インストールされているアプリ」に書く値（名前と値の組。[int] は DWORD、ほかは文字列）。
-       アンインストールのコマンドは、cmd.exe を通さず、Windows PowerShell 5.1 を絶対パスで直接起動する。
-       - cmd.exe は、パスの %VAR% を展開する
-       - install.cmd から消すと、実行中の install.cmd を自分で消すことになる
-       パスは引用符で囲む。失敗したときは、理由を読めるよう -PauseOnError で Enter キーを待つ #>
+    <# The values for "Installed apps" (pairs of name and value; [int] is a DWORD, the others are strings).
+       The uninstall command starts Windows PowerShell 5.1 directly with an absolute path, without cmd.exe:
+       - cmd.exe expands %VAR% in paths
+       - uninstalling through install.cmd would delete install.cmd while it runs
+       Paths are in quotes. After a failure, -PauseOnError waits for the Enter key, so that the reason can be read #>
     param([string]$InstallDir, [string]$Version, [string]$PowerShell, [long]$SizeBytes = 0, [datetime]$Date = (Get-Date))
     $values = [ordered]@{
         DisplayName     = 'andon'
@@ -367,7 +381,7 @@ function Get-AndonUninstallEntry {
 }
 
 function Set-AndonUninstallEntry {
-    <# 「インストールされているアプリ」に andon を登録する。あれば書き直す（入れるたびに書き、バージョンをそろえる） #>
+    <# Registers andon in "Installed apps", or writes the entry again (at every installation, so that the version matches) #>
     param([string]$Key, [System.Collections.IDictionary]$Values)
     if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
     foreach ($name in $Values.Keys) {
@@ -379,14 +393,14 @@ function Set-AndonUninstallEntry {
 }
 
 function Remove-AndonRegistry {
-    <# andon と Windows が作ったレジストリのキーと値を消す。消したものを返す。
-       - アプリ ID の表示名（andon が起動のたびに書く）と、通知の設定（最初の通知で Windows が作る）。
-         表示名を登録できなかったときに andon が使う ID（andon）の通知の設定も消す
-       - 「インストールされているアプリ」への登録（install.ps1 が入れるたびに書く）
-       - スタートアップのショートカットの有効・無効（Windows がショートカットの名前 andon.lnk で記録する。
-         タスク マネージャーの「スタートアップ アプリ」で切り替えるもの）。残すと、入れ直したときに前の状態を引き継ぐ
-       - andon の設定（andon が書く $SettingsRoot\andon。ウィンドウの位置と大きさ、「常に手前」）。
-         $SettingsRoot（tbshiki）は、ほかに何もなければ消す #>
+    <# Deletes the registry keys and values that andon and Windows created. Returns what was deleted.
+       - The display name of the app ID (andon writes it at every start) and the notification settings (Windows creates them at the first notification).
+         Also the notification settings of the ID that andon uses when it could not register the display name (andon)
+       - The entry in "Installed apps" (install.ps1 writes it at every installation)
+       - Whether the shortcut in the Startup folder is enabled (Windows records it under the name andon.lnk; it is what
+         "Startup apps" in Task Manager switches). If it stayed, a new installation would inherit the old state
+       - andon's settings ($SettingsRoot\andon, written by andon: the position and size of the window, "On top", and so on).
+         $SettingsRoot (tbshiki) is deleted if nothing else is in it #>
     param(
         [string]$ClassesRoot = 'HKCU:\Software\Classes\AppUserModelId',
         [string]$NotificationsRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings',
@@ -415,32 +429,32 @@ function Remove-AndonRegistry {
     return $removed
 }
 
-# ドットソースされたときは関数の定義だけで止める
+# When this file is dot-sourced, stop after defining the functions
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 # ---------------------------------------------------------------------------
-# 実行
+# Run
 # ---------------------------------------------------------------------------
 
 function Exit-Install {
-    <# 終了コードを返して終わる。-PauseOnError を付けたときは、失敗したら、理由を読めるよう Enter キーを押すまで閉じない #>
+    <# Exits with the exit code. With -PauseOnError, waits for the Enter key after a failure, so that the reason can be read #>
     param([int]$Code)
-    if ($Code -ne 0 -and $PauseOnError) { [void](Read-Host 'Enter キーで閉じます') }
+    if ($Code -ne 0 -and $PauseOnError) { [void](Read-Host (Get-AndonText 'install.pressEnter')) }
     exit $Code
 }
 
-# 署名のないスクリプトが Constrained Language Mode で動く PC（App Control など）では、andon は Add-Type と
-# Windows Forms を使えないので動かない。入れても動かないので、ここで止める
+# On a PC where unsigned scripts run in Constrained Language Mode (App Control and the like), andon cannot use Add-Type and
+# Windows Forms, so it does not work. There is no point in installing it, so stop here
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
-    Write-Host 'この PC では PowerShell が制限された言語モード（Constrained Language Mode）で動くため、andon は動きません。' -ForegroundColor Red
+    Write-Host (Get-AndonText 'install.languageMode') -ForegroundColor Red
     Exit-Install 1
 }
 
 $ErrorActionPreference = 'Stop'
 
 function Stop-AndonProcess {
-    <# 合図を受けられない古い版の andon を止める。andon.ps1 を -File で動かしている PowerShell だけを選ぶ。
-       対話で使っているシェルで直接動かした andon は、起動引数で見分けられないので止めない #>
+    <# Stops an old andon that does not understand the signal to exit. Chooses only a PowerShell that runs andon.ps1 with -File.
+       An andon that was run directly in an interactive shell cannot be told apart by its command line, so it is not stopped #>
     $stopped = 0
     foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue)) {
         if ($p.ProcessId -eq $PID) { continue }
@@ -451,18 +465,18 @@ function Stop-AndonProcess {
 }
 
 function Stop-RunningAndon {
-    <# 動いている andon を終わらせる。終わらせられなければ $false #>
+    <# Closes a running andon. $false if that is not possible #>
     if (-not (Test-AndonRunning)) { return $true }
-    Write-Host '動いている andon を終了します。'
+    Write-Host (Get-AndonText 'install.stopping')
     if ((Send-AndonExit) -and (Wait-AndonExit -TimeoutSec 10)) { return $true }
-    # 合図を受けられない古い版は、プロセスを止める。トレイのアイコンは、マウスを重ねるまで残る
+    # An old version does not understand the signal, so stop its process. Its tray icon stays until the mouse moves over it
     if ((Stop-AndonProcess) -gt 0) { [void](Wait-AndonExit -TimeoutSec 10) }
     return -not (Test-AndonRunning)
 }
 
 function Start-Andon {
-    <# andon を起動する。PowerShell 7 から実行したときに、7 のモジュールのパスを Windows PowerShell 5.1 の andon に
-       引き継がない（5.1 が 7 のモジュールを読もうとして失敗することがある）。PSModulePath がなければ、5.1 は既定のパスを使う #>
+    <# Starts andon. When this runs in PowerShell 7, the module path of 7 is not passed on to andon in Windows PowerShell 5.1
+       (5.1 can fail when it tries to load the modules of 7). Without PSModulePath, 5.1 uses its default path #>
     param($Launch)
     $saved = $env:PSModulePath
     try {
@@ -474,85 +488,92 @@ function Start-Andon {
 
 try {
     $layout = Get-AndonLayout
-    $notStopped = 'andon を終了できませんでした。トレイのアイコンを右クリックして「終了」を選んでから、もう一度実行してください。'
+    $notStopped = Get-AndonText 'install.notStopped'
+    $note = Get-AndonText 'install.note'   # the beginning of the messages to show in yellow
 
     if ($Uninstall) {
         if (-not (Stop-RunningAndon)) { Write-Host $notStopped -ForegroundColor Red; Exit-Install 1 }
-        # 外部デバイスへの表示のブリッジは、andon が終わると自分で終わる。終わる前に下でログのフォルダを消すと、作り直されるので待つ
+        # The bridge to external devices exits on its own after andon. If the log folder were deleted below before that, it would be created again, so wait
         [void](Wait-AndonExit -MutexName 'Local\andon-bridge' -TimeoutSec 5)
         foreach ($lnk in @($layout.StartMenu, $layout.Startup)) {
-            if (Remove-AndonShortcut -Path $lnk) { Write-Host "消しました: $lnk" }
+            if (Remove-AndonShortcut -Path $lnk) { Write-Host (Get-AndonText 'install.removed' $lnk) }
         }
-        foreach ($key in @(Remove-AndonRegistry)) { Write-Host "消しました: $key" }
-        # Claude Code の settings.json と Codex の hooks.json から andon の hook を消し、hook が書いた記録を消す。インストール先を消す前に行う
+        foreach ($key in @(Remove-AndonRegistry)) { Write-Host (Get-AndonText 'install.removed' $key) }
+        # Remove andon's hooks from Claude Code's settings.json and Codex's hooks.json, and delete the records of the hooks. Before deleting the installed files
         foreach ($line in @(Remove-AndonClaudeData -HookScript (Join-Path $PSScriptRoot 'andon-claude-hook.ps1'))) {
-            if ($line.StartsWith('注意:')) { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
+            if ($line.StartsWith($note)) { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
         }
         foreach ($line in @(Remove-AndonCodexData -HookScript (Join-Path $PSScriptRoot 'andon-codex-hook.ps1') -DataDir (Join-Path $env:LOCALAPPDATA 'andon'))) {
-            if ($line.StartsWith('注意:')) { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
+            if ($line.StartsWith($note)) { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
         }
         if (Test-Path -LiteralPath $layout.InstallDir) {
-            # 消すフォルダを作業フォルダにしていると、フォルダを消せない
+            # A folder cannot be deleted while it is the working folder
             Set-Location -LiteralPath $env:USERPROFILE
             [Environment]::CurrentDirectory = $env:USERPROFILE
             try {
                 Remove-Item -LiteralPath $layout.InstallDir -Recurse -Force
-                Write-Host "消しました: $($layout.InstallDir)"
+                Write-Host (Get-AndonText 'install.removed' $layout.InstallDir)
             }
             catch {
-                # 起動したシェルなど、ほかのプロセスがそのフォルダを作業フォルダにしていると、中身を消してもフォルダが残る
-                Write-Host "注意: フォルダを消しきれませんでした。そのフォルダを開いているシェルやエクスプローラーを閉じてから消してください: $($layout.InstallDir)" -ForegroundColor Yellow
+                # If another process, such as the shell that started this one, has it as its working folder, the folder stays even though it is empty
+                Write-Host (Get-AndonText 'install.folderInUse' $layout.InstallDir) -ForegroundColor Yellow
             }
         }
-        Write-Host 'andon を消しました。'
+        Write-Host (Get-AndonText 'install.uninstalled')
         Exit-Install 0
     }
 
-    # 64 ビットの Windows で 32 ビットの PowerShell から実行すると、System32 が SysWOW64 に読み替えられ、andon を起動する
-    # conhost.exe が見えない（32 ビットのプログラムから開いたときなど）。install.cmd は、64 ビットの PowerShell で実行する
+    # In 32-bit PowerShell on 64-bit Windows, System32 is redirected to SysWOW64, and conhost.exe, which starts andon, cannot be found
+    # (for example, when opened from a 32-bit program). install.cmd uses the 64-bit PowerShell
     if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
-        Write-Host ('この PowerShell（{0}）は 32 ビットなので、andon をインストールできません。install.cmd をダブルクリックするか、64 ビットの PowerShell（{1}）で実行してください。' -f $PSHOME, (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')) -ForegroundColor Red
+        Write-Host (Get-AndonText 'install.need64Bit' $PSHOME, (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')) -ForegroundColor Red
         Exit-Install 1
     }
 
     $source = $PSScriptRoot
     if (-not $source -or -not (Test-Path -LiteralPath (Join-Path $source 'andon.ps1') -PathType Leaf)) {
-        Write-Host 'andon.ps1 が見つかりません。install.ps1 は、andon.ps1 と同じフォルダに置いたまま、ファイルとして実行してください。' -ForegroundColor Red
+        Write-Host (Get-AndonText 'install.runAsFile') -ForegroundColor Red
+        Exit-Install 1
+    }
+    # andon would show the keys instead of its texts. Only part of the zip was extracted
+    if (-not $script:InstallTextLoaded) {
+        Write-Host 'andon-text.ps1 was not found next to install.ps1. Extract all the files in the zip, then try again.' -ForegroundColor Red
+        Write-Host 'andon-text.ps1 が見つかりません。zip を「すべて展開」してから、もう一度実行してください。' -ForegroundColor Red
         Exit-Install 1
     }
     $version = Get-AndonVersion -Path (Join-Path $source 'andon.ps1')
 
-    # グループ ポリシーの実行ポリシーは、ショートカットの -ExecutionPolicy Bypass より強い
+    # An execution policy from Group Policy is stronger than -ExecutionPolicy Bypass in the shortcuts
     $machinePolicy = ''
     $userPolicy = ''
     try {
         $machinePolicy = [string](Get-ExecutionPolicy -Scope MachinePolicy)
         $userPolicy = [string](Get-ExecutionPolicy -Scope UserPolicy)
     }
-    catch { }   # 調べられなければ、起動できるものとして進める
+    catch { }   # If this cannot be checked, assume that andon can start
     if (-not (Test-ExecutionPolicyAllowed -MachinePolicy $machinePolicy -UserPolicy $userPolicy)) {
-        Write-Host "グループ ポリシーで実行ポリシーが決められているため（MachinePolicy: $machinePolicy、UserPolicy: $userPolicy）、署名のない andon は起動できません。" -ForegroundColor Red
+        Write-Host (Get-AndonText 'install.policy' $machinePolicy, $userPolicy) -ForegroundColor Red
         Exit-Install 1
     }
 
-    # 起動に使うものは、ショートカットを作る前に確かめる
+    # Check what is needed for starting before creating the shortcuts
     $launch = Get-AndonLaunch -InstallDir $layout.InstallDir
     foreach ($required in @($launch.FilePath, $launch.PowerShell)) {
-        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { Write-Host "見つかりません: $required" -ForegroundColor Red; Exit-Install 1 }
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { Write-Host (Get-AndonText 'install.notFound' $required) -ForegroundColor Red; Exit-Install 1 }
     }
-    # なくても入れられる。andon は、起動したときに見つからなければ、Claude Code の監視を省く（後から入れたら、andon を起動し直す）
+    # andon can be installed without it. If andon does not find it at start, it does not watch Claude Code (after installing Claude Code, restart andon)
     if (-not (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue)) {
-        Write-Host 'claude が PATH に見つからないため Claude Code の監視を省きます。Codex 単独でも利用できます。' -ForegroundColor Yellow
+        Write-Host (Get-AndonText 'install.noClaude') -ForegroundColor Yellow
     }
-    # VS Code はなくても動く。クリックで VS Code を開けないだけ（VS Code の外のターミナルのウィンドウは前面に出せる）
+    # andon also works without VS Code. Only a click cannot open VS Code then (terminal windows outside VS Code still come to the front)
     $codeCmd = @((Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\bin\code.cmd'), (Join-Path $env:ProgramFiles 'Microsoft VS Code\bin\code.cmd')) |
         Where-Object { Test-Path -LiteralPath $_ }
     if (-not (Get-Command code.cmd -CommandType Application -ErrorAction SilentlyContinue) -and -not $codeCmd) {
-        Write-Host '注意: VS Code の code.cmd が見つかりません。andon は動きますが、クリックしても VS Code では開けません（cmd や PowerShell のウィンドウは前面に出せます）。' -ForegroundColor Yellow
+        Write-Host (Get-AndonText 'install.noVSCode') -ForegroundColor Yellow
     }
 
-    # andon.ps1 の後ろに付けた引数（-ScanMs など）は、ショートカットごとに、前のショートカットから引き継ぐ。
-    # インストールしたあとの起動には、スタートメニューの方を使う
+    # Arguments after andon.ps1 (such as -ScanMs) are taken over from the previous shortcut, for each shortcut separately.
+    # Starting andon after the installation uses those of the Start menu
     $isUpdate = Test-Path -LiteralPath (Join-Path $layout.InstallDir 'andon.ps1') -PathType Leaf
     $menuArguments = Get-ShortcutArguments -Path $layout.StartMenu
     $startupArguments = Get-ShortcutArguments -Path $layout.Startup
@@ -568,7 +589,7 @@ try {
         'remove' { [void](Remove-AndonShortcut -Path $layout.Startup) }
     }
 
-    # 「インストールされているアプリ」に登録する。登録できなくても andon は動くので、止めずに知らせる
+    # Register in "Installed apps". andon works without it, so a failure is reported but does not stop the installation
     try {
         $size = 0
         foreach ($file in $placed) { $size += (Get-Item -LiteralPath $file).Length }
@@ -576,15 +597,15 @@ try {
         Set-AndonUninstallEntry -Key $layout.UninstallKey -Values $entry
     }
     catch {
-        Write-Host ('注意: 「インストールされているアプリ」に登録できませんでした: ' + $_.Exception.Message) -ForegroundColor Yellow
+        Write-Host (Get-AndonText 'install.registerFailed' $_.Exception.Message) -ForegroundColor Yellow
     }
 
-    # 手で置いた別のショートカット（clone を起動するものなど）が残っていると、どちらが起動するか決まらない
+    # If another shortcut that someone created by hand remains (such as one that starts a clone), it is not clear which one starts
     $startupDir = Split-Path -Parent $layout.Startup
     foreach ($other in @(Get-ChildItem -LiteralPath $startupDir -Filter '*.lnk' -File -ErrorAction SilentlyContinue)) {
         if ($other.FullName -ieq $layout.Startup) { continue }
         if (Test-AndonShortcut -Path $other.FullName) {
-            Write-Host "注意: スタートアップに、andon を起動する別のショートカットがあります。要らなければ消してください: $($other.FullName)" -ForegroundColor Yellow
+            Write-Host (Get-AndonText 'install.otherShortcut' $other.FullName) -ForegroundColor Yellow
         }
     }
 
@@ -592,18 +613,18 @@ try {
 
     $name = 'andon'
     if ($version) { $name = "andon $version" }
-    Write-Host ('{0} をインストールして、起動しました: {1}' -f $name, $layout.InstallDir)
-    Write-Host 'トレイから「終了」したあとは、スタートメニューの「andon」で起動できます。'
+    Write-Host (Get-AndonText 'install.done' $name, $layout.InstallDir)
+    Write-Host (Get-AndonText 'install.startAgain')
     if (Test-AndonShortcut -Path $layout.Startup) {
-        if (Test-StartupDisabled) { Write-Host 'スタートアップは、タスク マネージャーで無効にしてあるので、ログオンしたときには起動しません。トレイのアイコンを右クリックして「ログオン時に起動」を選ぶと、有効に戻ります。' }
-        else { Write-Host 'ログオンしたときにも起動します（スタートアップ）。' }
+        if (Test-StartupDisabled) { Write-Host (Get-AndonText 'install.logonDisabled') }
+        else { Write-Host (Get-AndonText 'install.logonOn') }
     }
-    else { Write-Host 'ログオンしたときにも起動するには、トレイのアイコンを右クリックして「ログオン時に起動」を選びます。' }
-    Write-Host '消すときは、Windows の「設定」→「アプリ」→「インストールされているアプリ」で andon を選びます。'
-    Write-Host ('PowerShell から消すときは: powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" -Uninstall' -f (Join-Path $layout.InstallDir 'install.ps1'))
+    else { Write-Host (Get-AndonText 'install.logonOff') }
+    Write-Host (Get-AndonText 'install.howToRemove')
+    Write-Host (Get-AndonText 'install.removeCommand' (Join-Path $layout.InstallDir 'install.ps1'))
     Exit-Install 0
 }
 catch {
-    Write-Host ('失敗しました: ' + $_.Exception.Message) -ForegroundColor Red
+    Write-Host (Get-AndonText 'install.failed' $_.Exception.Message) -ForegroundColor Red
     Exit-Install 1
 }

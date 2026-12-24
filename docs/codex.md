@@ -12,7 +12,7 @@ andon can also list the sessions of Codex CLI (`codex`) and of the Codex extensi
 
 ## Set up
 
-1. Right-click andon's icon in the notification area and choose **Claude and Codex → Show Codex status** (Claude と Codex → Codex の状態を出す). andon adds its hooks to Codex's hook settings (`~/.codex/hooks.json`), after copying the file to `hooks.json.andon-backup`. It does not change other hooks.
+1. Right-click andon's icon in the notification area and choose **Claude and Codex → Show Codex sessions**. andon adds its hooks to Codex's hook settings (`~/.codex/hooks.json`), after copying the file to `hooks.json.andon-backup`. It does not change other hooks.
 2. Start `codex` in a terminal, open `/hooks`, and trust andon's hooks (the ones that run `andon-codex-hook.ps1`). Codex does not run hooks that you have not trusted.
 3. If you use the Codex extension, restart VS Code. The extension reads the hooks when it starts.
 
@@ -23,7 +23,7 @@ Sessions appear from the first event after that.
 | Status | When |
 |---|---|
 | Running | You sent a prompt |
-| Permission requested (許可要求) | Codex asked for permission |
+| Permission requested | Codex asked for permission |
 | Finished | The reply is finished |
 | Idle | The session is waiting for your next prompt, or you interrupted it |
 
@@ -38,7 +38,7 @@ Waits for an answer and errors need the [shared daemon option](#shared-daemon).
 
 ## Shared daemon
 
-`codex` started normally in a terminal runs inside a daemon that its sessions share. andon can ask this daemon whether a session is really waiting for you. Check **Claude and Codex → Use the Codex shared daemon for waits and errors** (Claude と Codex → Codex の共有デーモンで待ちとエラーを補う). It is off by default.
+`codex` started normally in a terminal runs inside a daemon that its sessions share. andon can ask this daemon whether a session is really waiting for you. Check **Claude and Codex → Detect Codex questions and errors (shared daemon)**. It is off by default.
 
 > [!IMPORTANT]
 > Depending on which app connects first, the app name that Codex reports to OpenAI can become andon until the daemon restarts.
@@ -52,7 +52,7 @@ With this option on:
 
 This covers only running and waiting sessions on the shared daemon that andon already knows from its hooks, and subagents that asked for permission. Sessions in the VS Code extension, and `codex` running on its own in a terminal, still rely on hooks alone.
 
-The option needs `codex app-server proxy` to work on your PC. **Diagnose the Codex integration** (Codex の連携を診断する) shows whether andon is connected.
+The option needs `codex app-server proxy` to work on your PC. **Check Codex integration** shows whether andon is connected.
 
 ## Clicking a Codex session
 
@@ -61,7 +61,7 @@ The option needs `codex app-server proxy` to work on your PC. **Diagnose the Cod
 
 ## Turning it off
 
-Choose **Show Codex status** again to uncheck it. andon removes only its own hooks.
+Choose **Show Codex sessions** again to uncheck it. andon removes only its own hooks.
 
 Codex remembers which hooks you trust by their position in `hooks.json`. This has some side effects:
 
@@ -75,8 +75,8 @@ An installed andon and one run from a clone use different hook paths. `hooks.jso
 ## Troubleshooting
 
 - **No Codex sessions appear:** start `codex` in a terminal, open `/hooks`, and check that andon's hooks are trusted.
-- **Repair the Codex integration** (Codex の連携を修復する) **is in the menu:** some hooks are missing. Choose it to add them, and trust the new ones in `/hooks`. Existing hooks and session records are kept. Going back from "permission requested" to "running" needs a Codex version that supports `PreModelRequest`.
-- **To see the details,** choose **Diagnose the Codex integration**. It shows the number of hooks, missing events, the time of the latest record, the number of sessions, and the number of read errors. It cannot show whether the hooks are trusted.
+- **Repair Codex integration is in the menu:** some hooks are missing. Choose it to add them, and trust the new ones in `/hooks`. Existing hooks and session records are kept. Going back from "permission requested" to "running" needs a Codex version that supports `PreModelRequest`.
+- **To see the details,** choose **Check Codex integration**. It shows the number of hooks, missing events, the time of the latest record, the number of sessions, and the number of read errors. It cannot show whether the hooks are trusted.
 
 ## How it works
 

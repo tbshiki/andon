@@ -1,29 +1,30 @@
 ﻿<#
 .SYNOPSIS
-andon のデバイス表示のブリッジ。state.json を読み、USB シリアルで端末（CoreS3 など）へ送る。
+The bridge for andon's external devices. Reads state.json and sends it to a device (such as a CoreS3) over USB serial.
 
 .DESCRIPTION
-andon が %LOCALAPPDATA%\andon\device\state.json に書いた状態を、改行区切りの JSON で
-COM ポートへ送る。2 秒ごとにハートビートも送る。ネットワークは使わない。
-送る前に {"t":"who"} で名乗りを求め、{"t":"hello","device":"<名前>"} と答えた端末にだけ送る
-（devices/protocol.md）。ほかの目的で挿した ESP32 のボードに、セッションの名前やフォルダを送らないため。
-USB を抜くと送信は止まり、繋ぎ直すとポートを探し直して再開する。
-state.json が無いあいだ（andon の書き出しがオフ、または andon 終了後）と、形が違うあいだは何も送らない
-（端末は 6 秒で接続待ちになる）。状態は、変わったときのほか、30 秒ごとにも送り直す。
+Sends the state that andon wrote to %LOCALAPPDATA%\andon\device\state.json to a COM port, as JSON separated by newlines.
+Also sends a heartbeat every 2 seconds. Does not use the network.
+Before sending, it asks the device to identify itself with {"t":"who"}, and sends only to a device that answers
+{"t":"hello","device":"<name>"} (devices/protocol.md), so that the names and folders of the sessions do not reach an ESP32 board
+that is plugged in for another purpose.
+When the USB cable is unplugged, sending stops. After it is plugged in again, the bridge looks for the port and goes on.
+While there is no state.json (the option in andon is off, or andon has exited), or while it has an unexpected form, nothing is sent
+(after 6 seconds, the device shows that it is waiting for a connection). The state is sent when it changes, and again every 30 seconds.
 
-andon は、トレイのメニューの「外部デバイスに表示する」がオンのあいだ、このブリッジを -ParentPid 付きで動かす。
-ブリッジは、andon が終了したとき（落ちたときも）と、止める合図（名前付きのイベント）を受けたときに終了する。
-ほかのブリッジが動いていれば、10 秒待っても終わらなければ、終了コード 2 で終わる。
+andon runs this bridge with -ParentPid while "Show on a USB device" is checked in its tray menu.
+The bridge exits when andon exits (or crashes), and when it is told to stop (a named event).
+If another bridge is running and has not exited after 10 seconds, it exits with code 2.
 
 .PARAMETER Port
-使う COM ポート（例: COM5）。省略すると Espressif の USB（VID_303A）から探す。
-指定しても、名乗らない機器には送らない。
+The COM port to use (for example, COM5). Without it, the bridge looks for a USB device by Espressif (VID_303A).
+Even with it, nothing is sent to a device that does not identify itself.
 
 .PARAMETER PollMs
-state.json の変化を見る間隔（ミリ秒）。
+How often to look for changes in state.json, in milliseconds.
 
 .PARAMETER ParentPid
-andon のプロセスの番号。このプロセスが終わったら、ブリッジも終了する。0 なら見ない（手で起動したとき）。
+The ID of andon's process. The bridge exits when this process ends. 0 to ignore it (when started by hand).
 #>
 [CmdletBinding()]
 param(
@@ -37,7 +38,7 @@ $ErrorActionPreference = 'Stop'
 
 $script:StatePath = Join-Path $env:LOCALAPPDATA 'andon\device\state.json'
 $script:LogPath = Join-Path $env:LOCALAPPDATA 'andon\device\bridge.log'
-# 二重起動を防ぐミューテックスと、andon が止めるときに送る合図。どちらも同じログオンのセッションの中だけ
+# The mutex that prevents a second bridge, and the event that andon sets to stop this one. Both exist only within the same logon session
 $script:MutexName = 'Local\andon-bridge'
 $script:StopEventName = 'Local\andon-device-bridge-stop'
 
@@ -54,36 +55,36 @@ function Write-BridgeLog {
     catch { }
 }
 
-# 名乗りを待つ長さ（起動の途中の端末は最初の問いを取りこぼすので、そのあいだ 1 秒ごとに問い直す）
+# How long to wait for a device to identify itself (a device that is still booting misses the first question, so ask again every second)
 $script:HelloTimeoutMs = 8000
-# 名乗らなかったポートは、USB から外れる（ポートの一覧から消える）まで開かない。ほかの目的の ESP32 のボードを
-# esptool や mpremote で使うときに、ポートを取り合わないため。抜き差しや電源の入れ直しではポートが一度消えるので、
-# 端末はすぐ試し直される。消えたのを見逃したとき（名乗る前に断ったときなど）のために、この秒数ごとに 1 回だけ試し直す
+# A port that did not identify itself is not opened again until it is gone from USB (from the list of ports), so that the bridge does not
+# compete for the port when someone uses an ESP32 board for another purpose with esptool or mpremote. The port disappears for a moment when
+# the board is plugged in again or powered on again, so a device gets another try soon. In case that was missed (for example, if it was turned down earlier), try once in this many seconds
 $script:RetrySilentSeconds = 300
-# 開けなかったポート（ほかのプログラムが使っている、挿した直後など）は、名乗らなかったのとは分けて、早めに試し直す
+# A port that could not be opened (another program uses it, or it was just plugged in) is not the same as one that did not identify itself. Try it again sooner
 $script:RetryOpenFailedSeconds = 15
-# 状態が変わらなくても送り直す間隔。端末が状態の行を取りこぼしたり、端末だけが起動し直したりしても、戻るように
+# How often to send the state again even if it did not change, so that a device recovers after it missed a line or restarted on its own
 $script:ResendSeconds = 30
-# 端末が受ける 1 行の上限（devices/protocol.md）
+# The longest line that a device accepts (devices/protocol.md)
 $script:MaxLineBytes = 16384
-# Espressif の機器を WMI で探し直す間隔。COM ポートの一覧が変わったときは、すぐ探す（WMI は 1 回 0.5 秒ほどかかる）
+# How often to look for Espressif devices with WMI. When the list of COM ports changes, look at once (WMI takes about 0.5 seconds each time)
 $script:PortScanSeconds = 60
 
-# 止めるかの判断に使うもの。メインの流れで入れる（テストでは入れない）
-$script:StopEvent = $null    # andon が止めるときに Set する、名前付きのイベント
-$script:Parent = $null       # andon のプロセス（HasExited を見る）
-$script:StopReason = ''      # 止めると決めた理由（空なら、まだ止めない）
+# What decides whether to stop. The main flow fills these in (the tests do not)
+$script:StopEvent = $null    # The named event that andon sets to stop the bridge
+$script:Parent = $null       # andon's process (for HasExited)
+$script:StopReason = ''      # Why the bridge decided to stop (empty while it goes on)
 
 function Test-BridgeStop {
-    <# 止めるときなら $true。理由を $script:StopReason に残す #>
+    <# $true if it is time to stop. Keeps the reason in $script:StopReason #>
     if ($script:StopReason) { return $true }
-    if ($script:StopEvent -and $script:StopEvent.WaitOne(0)) { $script:StopReason = '止める合図を受けた'; return $true }
-    if ($script:Parent -and $script:Parent.HasExited) { $script:StopReason = 'andon が終了した'; return $true }
+    if ($script:StopEvent -and $script:StopEvent.WaitOne(0)) { $script:StopReason = 'told to stop'; return $true }
+    if ($script:Parent -and $script:Parent.HasExited) { $script:StopReason = 'andon has exited'; return $true }
     return $false
 }
 
 function Wait-Bridge {
-    <# Milliseconds だけ待つ。そのあいだも、止める合図と andon の終了を 0.25 秒ごとに見る。止めるなら $true を返す #>
+    <# Waits for Milliseconds, and checks every 0.25 seconds whether it was told to stop or andon has exited. Returns $true if it is time to stop #>
     param([int]$Milliseconds)
     $left = $Milliseconds
     while ($true) {
@@ -91,7 +92,7 @@ function Wait-Bridge {
         if ($left -le 0) { return $false }
         $step = [Math]::Min(250, $left)
         if ($script:StopEvent) {
-            if ($script:StopEvent.WaitOne($step)) { $script:StopReason = '止める合図を受けた'; return $true }
+            if ($script:StopEvent.WaitOne($step)) { $script:StopReason = 'told to stop'; return $true }
         }
         else {
             Start-Sleep -Milliseconds $step
@@ -101,8 +102,8 @@ function Wait-Bridge {
 }
 
 function Select-PortToTry {
-    <# 試すポートを返す。Rejected は ポート -> 試し直してよくなる時刻（秒。Now と同じ時計）。
-       いまは無いポート（Present に無い）は、Rejected から消し、試すものからも除く #>
+    <# Returns the ports to try. Rejected maps a port to the time (in seconds, on the same clock as Now) when it may be tried again.
+       Ports that are gone now (not in Present) are removed from Rejected and are not tried #>
     param([string[]]$Candidates, [hashtable]$Rejected, [string[]]$Present, [double]$Now)
     foreach ($key in @($Rejected.Keys)) {
         if ($Present -notcontains $key) { $Rejected.Remove($key) }
@@ -113,7 +114,7 @@ function Select-PortToTry {
 }
 
 function Test-PortScanDue {
-    <# WMI で探し直すか。COM ポートの一覧（名前だけ。安く取れる）が前に探したときと違えばすぐ、同じなら ScanSeconds ごと #>
+    <# Whether to look with WMI again: at once if the list of COM ports (only the names, which is cheap) differs from the last look, otherwise every ScanSeconds #>
     param([string[]]$Present, [string[]]$LastPresent, [double]$SinceScan, [double]$ScanSeconds = $script:PortScanSeconds)
     $now = (@($Present) | Sort-Object) -join ','
     $last = (@($LastPresent) | Sort-Object) -join ','
@@ -121,10 +122,10 @@ function Test-PortScanDue {
 }
 
 function Read-DeviceState {
-    <# state.json を読み、送ってよいかを確かめる。返すのは @{ Status; Json; Bytes }。
-       Status: ok（送ってよい）、missing（無い）、busy（andon が置き換えている途中などで読めない。この回は飛ばす）、
-       invalid（JSON のオブジェクトでない、または生の制御文字がある）、toolarge（端末の 1 行の上限を超える）。
-       生の改行は行を分け、生の 0x03 は端末の MicroPython を止める（Ctrl+C）ので、送らない #>
+    <# Reads state.json and checks whether it may be sent. Returns @{ Status; Json; Bytes }.
+       Status: ok (may be sent), missing (no file), busy (cannot be read, for example while andon replaces it; skip this time),
+       invalid (not a JSON object, or it has raw control characters), toolarge (longer than a line that a device accepts).
+       A raw newline would split the line, and a raw 0x03 would stop MicroPython on the device (Ctrl+C), so these are not sent #>
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return @{ Status = 'missing' } }
     try { $json = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) }
@@ -138,19 +139,19 @@ function Read-DeviceState {
     if ($null -eq $doc -or $doc.PSObject.BaseObject -isnot [System.Management.Automation.PSCustomObject]) {
         return @{ Status = 'invalid'; Bytes = $bytes }
     }
-    # 送る行は {"t":"state","state":<中身>} と改行
+    # The line is {"t":"state","state":<contents>} and a newline
     if ($bytes + 23 -gt $script:MaxLineBytes) { return @{ Status = 'toolarge'; Bytes = $bytes } }
     return @{ Status = 'ok'; Json = $json; Bytes = $bytes }
 }
 
 function Test-StateDue {
-    <# 状態を送るか。中身が変わったとき（大文字と小文字だけの違いも）と、前に送ってから ResendSeconds たったとき #>
+    <# Whether to send the state: when it changed (also if only the case changed), and when ResendSeconds have passed since the last time #>
     param([string]$Json, [string]$LastSent, [double]$SinceSentSeconds, [double]$ResendSeconds = $script:ResendSeconds)
     return ($Json -cne $LastSent) -or ($SinceSentSeconds -ge $ResendSeconds)
 }
 
 function Find-DevicePort {
-    <# Espressif（ESP32）の USB シリアルの COM ポートを、すべて返す。無ければ空 #>
+    <# Returns all COM ports of USB serial devices by Espressif (ESP32), or nothing #>
     $ports = @()
     try {
         $devices = Get-CimInstance Win32_PnPEntity -Filter "DeviceID LIKE 'USB\\VID_303A%'" -OperationTimeoutSec 10 -ErrorAction Stop
@@ -163,8 +164,8 @@ function Find-DevicePort {
 }
 
 function Get-HelloDevice {
-    <# 端末から届いた文字（何行でもよい）から名乗りの行を探し、端末の名前を返す。無ければ $null。
-       名乗りの行は {"t":"hello","device":"<名前>"}。JSON でない行（起動の表示など）と、途中までの行は飛ばす #>
+    <# Looks for the line in which a device identifies itself in the text that arrived (any number of lines), and returns the name of the device, or $null.
+       The line is {"t":"hello","device":"<name>"}. Skips lines that are not JSON (such as boot messages) and incomplete lines #>
     param([string]$Text)
     foreach ($line in ($Text -split "`r?`n")) {
         $t = $line.Trim()
@@ -177,12 +178,12 @@ function Get-HelloDevice {
 }
 
 function Wait-DeviceHello {
-    <# 開いたポートに名乗りを求め、答えた端末の名前を返す。TimeoutMs のあいだに答えなければ（止めるときも）$null。
-       書き込みの時間切れは、答えがないのと同じに扱い、問い直す（起動の途中の端末は、USB に出てきても、まだ受け取らないことがある）。
-       ほかの失敗（USB が切れたなど）は、例外のまま返す #>
+    <# Asks the device on an open port to identify itself, and returns its name, or $null if it does not answer within TimeoutMs (or if it is time to stop).
+       A timeout while writing counts as no answer, and the question is repeated (a device that is still booting can appear on USB before it accepts data).
+       Other failures, such as a lost USB connection, are thrown #>
     param($Serial, [int]$TimeoutMs = $script:HelloTimeoutMs, [int]$StepMs = 100)
     $received = ''
-    $clock = [Diagnostics.Stopwatch]::StartNew()   # 書き込みが時間切れまで待つことがあるので、回数ではなく経過で測る
+    $clock = [Diagnostics.Stopwatch]::StartNew()   # Writing can block until it times out, so measure the elapsed time instead of counting
     $nextAsk = 0
     while ($clock.ElapsedMilliseconds -lt $TimeoutMs) {
         if ($clock.ElapsedMilliseconds -ge $nextAsk) {
@@ -218,9 +219,9 @@ function Close-DevicePort {
 }
 
 function Send-Line {
-    <# 1 行を送る。CoreS3 の USB シリアルの受け口は 256 バイトほどしか溜められないので、
-       状態（数百バイト）を一度に送ると、画面を描いているあいだに溢れて、行が壊れる。
-       32 バイトずつに分け、20 ミリ秒ずつ間を空けて送る #>
+    <# Sends one line. The USB serial input of the CoreS3 holds only about 256 bytes, so a state (hundreds of bytes) sent at once would
+       overflow while the device draws the screen, and the line would break.
+       Sends 32 bytes at a time, 20 milliseconds apart #>
     param($Serial, [string]$Line)
     $bytes = $Serial.Encoding.GetBytes($Line + $Serial.NewLine)
     for ($i = 0; $i -lt $bytes.Length; $i += 32) {
@@ -230,9 +231,9 @@ function Send-Line {
 }
 
 function Connect-BridgeDevice {
-    <# Candidates のうち試してよいポートを順に開き、名乗った端末のポートを返す。無ければ $null。
-       Rejected（ポート -> 試し直してよくなる時刻）を更新する。名乗らなければ RetrySilentSeconds、
-       開けないか、名乗りを待つあいだに失敗すれば RetryOpenFailedSeconds。ログは、断ったのが初めてのときだけ書く。Open はテストで差し替える #>
+    <# Opens the ports in Candidates that may be tried, one after another, and returns the port of a device that identified itself, or $null.
+       Updates Rejected (port -> when it may be tried again): RetrySilentSeconds if it did not identify itself, RetryOpenFailedSeconds if it could
+       not be opened or failed while waiting. Logs only the first time that a port is turned down. The tests replace Open #>
     param([string[]]$Candidates, [hashtable]$Rejected, [string[]]$Present, [double]$Now,
           [scriptblock]$Open = { param($Name) Open-DevicePort $Name })
     foreach ($name in (Select-PortToTry $Candidates $Rejected $Present $Now)) {
@@ -243,7 +244,7 @@ function Connect-BridgeDevice {
             $s = & $Open $name
         }
         catch {
-            if (-not $known) { Write-BridgeLog ('開けない: ' + $name + ' ' + $_.Exception.Message) }
+            if (-not $known) { Write-BridgeLog ('Cannot open: ' + $name + ' ' + $_.Exception.Message) }
             $Rejected[$name] = $Now + $script:RetryOpenFailedSeconds
             continue
         }
@@ -252,47 +253,47 @@ function Connect-BridgeDevice {
         try { $device = Wait-DeviceHello $s } catch { $failure = $_.Exception.GetBaseException().Message }
         if ($device) {
             $Rejected.Remove($name)
-            Write-BridgeLog ('接続: ' + $name + '（' + $device + '）')
+            Write-BridgeLog ('Connected: ' + $name + ' (' + $device + ')')
             return $s
         }
         Close-DevicePort $s
-        if (Test-BridgeStop) { return $null }   # 待っているあいだに止めると決めた。断ったことにはしない
+        if (Test-BridgeStop) { return $null }   # Told to stop while waiting. This does not count as turning the port down
         if ($failure) {
-            # USB が切れたなど。端末が名乗らないのとは違うので、早めに試し直す
-            if (-not $known) { Write-BridgeLog ('名乗りを待つあいだに失敗: ' + $name + ' ' + $failure) }
+            # The USB connection was lost, or similar. The device did not refuse to identify itself, so try again sooner
+            if (-not $known) { Write-BridgeLog ('Failed while waiting for the device to identify itself: ' + $name + ' ' + $failure) }
             $Rejected[$name] = $Now + $script:RetryOpenFailedSeconds
             continue
         }
-        if (-not $known) { Write-BridgeLog ('名乗らないので送らない: ' + $name) }
+        if (-not $known) { Write-BridgeLog ('Not sending, because the device did not identify itself: ' + $name) }
         $Rejected[$name] = $Now + $script:RetrySilentSeconds
     }
     return $null
 }
 
 function New-BridgeContext {
-    <# 送った状態を覚えておくもの。繋ぎ直したら作り直す（ハートビートと今の状態を、すぐ送る） #>
+    <# Remembers the state that was sent. Made again after reconnecting, so that a heartbeat and the current state are sent at once #>
     return @{ LastSent = ''; LastSentAt = -1e9; LastHeartbeat = -1e9; StateOk = $false; LastProblem = '' }
 }
 
 function Invoke-BridgeTick {
-    <# 1 回分: 端末から届いたものを読み捨て、state.json を読み、要るならハートビートと状態を送る。
-       送ってよい状態があるあいだだけ、ハートビートを先に、状態をそのあとに送る。無いあいだは何も送らず、
-       端末は 6 秒で接続待ちになる。ポートの操作の失敗は例外のまま返す（呼ぶ側が閉じて探し直す） #>
+    <# One round: discards what arrived from the device, reads state.json, and sends a heartbeat and the state if they are due.
+       Only while there is a state that may be sent: first the heartbeat, then the state. Without one, nothing is sent, and after
+       6 seconds the device shows that it is waiting for a connection. Failures of the port are thrown (the caller closes it and looks again) #>
     param($Serial, [hashtable]$Context, [string]$StatePath, [double]$Now)
     $null = $Serial.ReadExisting()
     $state = Read-DeviceState $StatePath
     switch ($state.Status) {
         'ok' { $Context.StateOk = $true; $Context.LastProblem = '' }
-        'busy' { }   # この回は飛ばす。前の判断のまま
+        'busy' { }   # Skip this round, and keep the previous result
         'missing' { $Context.StateOk = $false; $Context.LastSent = ''; $Context.LastProblem = '' }
         default {
-            # 形が違う・大きすぎる。中身はセッションの名前やフォルダを含むので、ログには書かない
+            # An unexpected form, or too large. The contents include the names and folders of the sessions, so they are not logged
             $Context.StateOk = $false
             $Context.LastSent = ''
             $problem = $state.Status + ' ' + $state.Bytes
             if ($problem -ne $Context.LastProblem) {
-                if ($state.Status -eq 'toolarge') { Write-BridgeLog ('state.json が大きすぎるので送らない（' + $state.Bytes + ' バイト）') }
-                else { Write-BridgeLog ('state.json の形が違うので送らない（' + $state.Bytes + ' バイト）') }
+                if ($state.Status -eq 'toolarge') { Write-BridgeLog ('Not sending, because state.json is too large (' + $state.Bytes + ' bytes)') }
+                else { Write-BridgeLog ('Not sending, because state.json has an unexpected form (' + $state.Bytes + ' bytes)') }
                 $Context.LastProblem = $problem
             }
         }
@@ -309,16 +310,16 @@ function Invoke-BridgeTick {
     }
 }
 
-# テストからドットソースで読むときは、ここまで（関数だけを読む）
+# When the tests dot-source this file, stop here (functions only)
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-# 二重起動を防ぐ。andon を起動し直したときやアップデートのときは、前のブリッジが終わるまで少し待つ
+# Prevent a second bridge. When andon restarts or is updated, wait a little for the previous bridge to exit
 $mutex = New-Object System.Threading.Mutex($false, $script:MutexName)
 try { $owned = $mutex.WaitOne(10000) }
-catch [System.Threading.AbandonedMutexException] { $owned = $true }   # 前のブリッジが強制終了された
+catch [System.Threading.AbandonedMutexException] { $owned = $true }   # The previous bridge was killed
 if (-not $owned) {
-    Write-BridgeLog 'ほかのブリッジが動いているので終了する'
-    Write-Host 'andon のブリッジは、すでに動いています。'
+    Write-BridgeLog 'Exiting, because another bridge is running'
+    Write-Host 'Another andon bridge is already running.'
     $mutex.Dispose()
     exit 2
 }
@@ -326,32 +327,32 @@ if (-not $owned) {
 if ($ParentPid -gt 0) {
     try { $script:Parent = [Diagnostics.Process]::GetProcessById($ParentPid) }
     catch {
-        Write-BridgeLog ('andon（PID ' + $ParentPid + '）が見つからないので終了する')
+        Write-BridgeLog ('Exiting, because andon (PID ' + $ParentPid + ') was not found')
         $mutex.ReleaseMutex()
         $mutex.Dispose()
         exit 3
     }
 }
-# 止める合図。andon は、この名前のイベントを開いて Set する。前の合図が残っていれば消す。
-# 立てたら立ったままの形にする（一度見たら消える形だと、どこかで見て捨てたときに、止まらなくなる）。
-# 前のブリッジが合図を見てミューテックスを放したあとに、ここで消すので、前のブリッジの止め方は変わらない
+# The signal to stop: andon opens the event with this name and sets it. Clear a signal that is left from before.
+# The event stays set (one that resets when it is seen could be lost if it is seen and discarded somewhere, and the bridge would not stop).
+# It is cleared here after the previous bridge has seen it and released the mutex, so this does not change how the previous bridge stops
 $script:StopEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $script:StopEventName)
 [void]$script:StopEvent.Reset()
 
-Write-BridgeLog '起動'
-# 間隔は PC の時計ではなく経過で測る（夏時間の切り替えや時計の手直しで、時刻が戻っても止まらないように）
+Write-BridgeLog 'Started'
+# Measure intervals by elapsed time, not by the clock of the PC (which can go back for daylight saving time or a correction)
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $serial = $null
 $context = New-BridgeContext
-$rejected = @{}        # 名乗らなかった・開けなかったポート -> 試し直してよくなる時刻（$clock の秒）
-$candidates = @()      # WMI で見つけた Espressif のポート
-$lastPresent = $null   # 前に WMI で探したときの COM ポートの一覧
+$rejected = @{}        # Port that did not identify itself or could not be opened -> when it may be tried again (in seconds of $clock)
+$candidates = @()      # The Espressif ports found with WMI
+$lastPresent = $null   # The list of COM ports when WMI was last used
 $lastScan = -1e9
 
 try {
     while (-not (Test-BridgeStop)) {
         try {
-            # 繋がっていなければ、探して開き、名乗った端末にだけ繋ぐ
+            # If not connected, look for a port, open it, and connect only to a device that identifies itself
             if ($null -eq $serial -or -not $serial.IsOpen) {
                 Close-DevicePort $serial
                 $serial = $null
@@ -365,18 +366,18 @@ try {
                     $lastScan = $clock.Elapsed.TotalSeconds
                 }
                 $serial = Connect-BridgeDevice $candidates $rejected $present $clock.Elapsed.TotalSeconds
-                # 端末を起動し直すと、ポートは 1.5 秒ほど一覧から消える。断ったポートを試し直せるよう、それを見逃さない間隔で見る
+                # When a device restarts, its port is gone from the list for about 1.5 seconds. Look often enough not to miss that, so that a port that was turned down gets another try
                 if (-not $serial) { [void](Wait-Bridge 1000); continue }
                 $context = New-BridgeContext
             }
             Invoke-BridgeTick $serial $context $script:StatePath $clock.Elapsed.TotalSeconds
         }
         catch {
-            # ここに来るのはポートの操作の失敗（USB を抜いたなど）。閉じて、探し直す
-            Write-BridgeLog ('送信で失敗: ' + $_.Exception.Message)
+            # Only failures of the port (such as an unplugged cable) get here. Close it and look again
+            Write-BridgeLog ('Failed to send: ' + $_.Exception.Message)
             Close-DevicePort $serial
             $serial = $null
-            $lastPresent = $null   # 抜いたなら一覧が変わる。すぐ探し直す
+            $lastPresent = $null   # If it was unplugged, the list of ports changes. Look again at once
             [void](Wait-Bridge 2000)
         }
         [void](Wait-Bridge $PollMs)
@@ -384,7 +385,7 @@ try {
 }
 finally {
     Close-DevicePort $serial
-    if ($script:StopReason) { Write-BridgeLog ('終了（' + $script:StopReason + '）') } else { Write-BridgeLog '終了' }
+    if ($script:StopReason) { Write-BridgeLog ('Exited (' + $script:StopReason + ')') } else { Write-BridgeLog 'Exited' }
     try { $script:StopEvent.Dispose() } catch { }
     $mutex.ReleaseMutex()
     $mutex.Dispose()
