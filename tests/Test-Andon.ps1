@@ -5652,7 +5652,7 @@ Write-Host '== リミット: 表示と、次に聞く時刻'
 Assert-Equal (@(0, 70, 70.5, 90, 90.5, 100 | ForEach-Object { Get-LimitLevel $_ }) -join ',') '0,0,1,1,2,2' '残りが 30% を切ったら黄、10% を切ったら赤'
 $lmNow = [datetime]'2026-01-05T10:00:00'
 function New-TestWindow { param([string]$Label, [string]$Title, [double]$Used, $ResetsAt) return [pscustomobject]@{ Label = $Label; Title = $Title; Used = $Used; ResetsAt = $ResetsAt } }
-function Format-LimitSegments { param($State, $Now = $lmNow) return (@(Get-LimitSegments -State $State -Now $Now | ForEach-Object { $_ } | ForEach-Object { "$($_.Text)/$($_.Level)$(if ($_.Rest) { "[$($_.Rest)]" })" }) -join ' ') }
+function Format-LimitSegments { param($State, $Now = $lmNow) return (@(Get-LimitSegments -State $State -Now $Now | ForEach-Object { $_ } | ForEach-Object { "$(if ($null -eq $_.Used) { $_.Text } else { "$($_.Label) $([Math]::Round($_.Used))%" })/$($_.Level)$(if ($_.Rest) { "[$($_.Rest)]" })" }) -join ' ') }
 $lm = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
 Assert-Equal (Format-LimitSegments $lm) '取得中…/0' 'まだ聞いていなければ、取得中'
 Set-LimitResult -State $lm -Failed -Now $lmNow
@@ -5660,25 +5660,25 @@ Assert-Equal "$(Format-LimitSegments $lm)|$(($lm.Next - $lmNow).TotalSeconds)" '
 Assert-Equal (@(1..5 | ForEach-Object { Set-LimitResult -State $lm -Failed -Now $lmNow; ($lm.Next - $lmNow).TotalSeconds }) -join ',') '600,1200,1800,1800,1800' '続けて取れなければ、間をあける（30 分まで）'
 $lmWindows = @((New-TestWindow '5h' '5 時間' 9.4 $lmNow.AddMinutes(150)), (New-TestWindow '7d' '週' 95 $lmNow.AddDays(2)))
 Set-LimitResult -State $lm -Windows $lmWindows -Now $lmNow
-Assert-Equal "$(Format-LimitSegments $lm)|$($lm.Failures)|$(($lm.Next - $lmNow).TotalSeconds)" '5h 9%/0[あと 2h 30m] 7d 95%/2[あと 2d 0h]|0|300' '取れたら、使用率、色の段階、リセットまでの残り時間を出し、5 分後に聞く'
-Assert-Equal (Format-LimitSegments $lm $lmNow.AddMinutes(151)) '5h 9%/0 7d 95%/2[あと 1d 21h]' '時間がたつと残り時間が減り、リセットの時刻を過ぎた枠には出さない'
+Assert-Equal "$(Format-LimitSegments $lm)|$($lm.Failures)|$(($lm.Next - $lmNow).TotalSeconds)" '5h 9%/0[2h30m] 7d 95%/2[2d0h]|0|300' '取れたら、使用率、色の段階、リセットまでの残り時間を出し、5 分後に聞く'
+Assert-Equal (Format-LimitSegments $lm $lmNow.AddMinutes(151)) '5h 9%/0 7d 95%/2[1d21h]' '時間がたつと残り時間が減り、リセットの時刻を過ぎた枠には出さない'
 Assert-Equal (@('5.22:10:00', '1.00:00:00', '23:59:59', '01:00:00', '00:59:59', '00:00:20' | ForEach-Object { "$(Format-LimitRest ([TimeSpan]$_)) $(Format-LimitRest ([TimeSpan]$_) -Short)" }) -join ',') '5日22時間 5d 22h,1日0時間 1d 0h,23時間59分 23h 59m,1時間0分 1h 0m,59分 59m,1分 1m' '残り時間の書き方'
 # 古い値（claude が、サーバーに断られて、前に取っておいた値で答えたとき）
 $lmOld = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
 $lmOldWindows = @((New-TestWindow '5h' '5 時間' 1 $lmNow.AddHours(4)), (New-TestWindow 'Model A' '週（Model A）' 13 $lmNow.AddDays(2)))
 Set-LimitResult -State $lmOld -Windows $lmOldWindows -Stale -Now $lmNow
-Assert-Equal (Format-LimitSegments $lmOld) '5h 1%/0[あと 4h 0m] Model A 13%/0[（前の値）]' '初めから古い値なら、いつの値か分からないと添える'
+Assert-Equal (Format-LimitSegments $lmOld) '5h 1%/0[4h0m] Model A 13%/0 （前の値）/0' '初めから古い値なら、いつの値か分からないと添える'
 Assert-True ((Get-LimitTipText -State $lmOld -Now $lmNow).EndsWith("）`nいまの値は取れず、Claude Code が前に取った値を出しています。10:05 にもう一度試します")) '古い値のときは、そのことと、次に試す時刻を出す（取得した時刻は出さない）'
 Set-LimitResult -State $lmOld -Windows ($lmOldWindows + (New-TestWindow 'x' 'x' 3 $null)) -Now $lmNow
-Assert-Equal (Format-LimitSegments $lmOld) '5h 1%/0[あと 4h 0m] Model A 13%/0 x 3%/0' '新しい値が取れたら、添えない'
+Assert-Equal (Format-LimitSegments $lmOld) '5h 1%/0[4h0m] Model A 13%/0 x 3%/0' '新しい値が取れたら、添えない'
 Set-LimitResult -State $lmOld -Windows $lmOldWindows -Stale -Now $lmNow.AddMinutes(5)
-Assert-Equal "$(Format-LimitSegments $lmOld $lmNow.AddMinutes(5))|$(($lmOld.Next - $lmNow).TotalMinutes)" '5h 1%/0[あと 3h 55m] Model A 13%/0 x 3%/0[（10:00 時点）]|10' '覚えている値と同じ古い値なら、取れた時刻を添えて、5 分後に聞き直す'
+Assert-Equal "$(Format-LimitSegments $lmOld $lmNow.AddMinutes(5))|$(($lmOld.Next - $lmNow).TotalMinutes)" '5h 1%/0[3h55m] Model A 13%/0 x 3%/0 （10:00 時点）/0|10' '覚えている値と同じ古い値なら、取れた時刻を添えて、5 分後に聞き直す'
 Assert-True ((Get-LimitTipText -State $lmOld -Now $lmNow.AddMinutes(5)).Contains("`n10:00 に取得`nいまの値は取れず、")) '取れた時刻が分かるなら、それも出す'
 $lmNewer = @((New-TestWindow '5h' '5 時間' 6 $lmNow.AddHours(4)), (New-TestWindow 'Model A' '週（Model A）' 13 $lmNow.AddDays(2)))
 Set-LimitResult -State $lmOld -Windows $lmNewer -Stale -Now $lmNow.AddMinutes(10)
-Assert-Equal (Format-LimitSegments $lmOld $lmNow.AddMinutes(10)) '5h 6%/0[あと 3h 50m] Model A 13%/0[（前の値）]' '覚えている値と違えば、ほかの claude が取った、もっと新しい値なので入れ替える'
+Assert-Equal (Format-LimitSegments $lmOld $lmNow.AddMinutes(10)) '5h 6%/0[3h50m] Model A 13%/0 （前の値）/0' '覚えている値と違えば、ほかの claude が取った、もっと新しい値なので入れ替える'
 Set-LimitResult -State $lmOld -Failed -Now $lmNow.AddMinutes(15)
-Assert-Equal (Format-LimitSegments $lmOld $lmNow.AddMinutes(15)) '5h 6%/0[あと 3h 45m] Model A 13%/0[（前の値）]' 'そのあと取れなくなっても、いつの値か分からないまま出す'
+Assert-Equal (Format-LimitSegments $lmOld $lmNow.AddMinutes(15)) '5h 6%/0[3h45m] Model A 13%/0 （前の値）/0' 'そのあと取れなくなっても、いつの値か分からないまま出す'
 $lmSameReset = @((New-TestWindow '5h' '5 時間' 6 $lmNow.AddHours(9)))
 Assert-Equal "$(Test-LimitWindowsKnown -Windows $lmSameReset -Known $lmNewer)|$(Test-LimitWindowsKnown -Windows @((New-TestWindow '5h' '5 時間' 6 $null)) -Known $lmNewer)" 'False|False' '使用率が同じでも、リセットの時刻が違えば、違う値とみなす'
 $lmModel = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
@@ -5686,7 +5686,7 @@ Set-LimitResult -State $lmModel -Windows @((New-TestWindow 'Model A' '週（Mode
 Assert-Equal (Format-LimitSegments $lmModel) 'Model A 13%/0 7d 1%/0' 'モデル別の枠と、リセットの時刻が分からない枠には、残り時間を出さない'
 Assert-Equal (Get-LimitTipText -State $lm -Now $lmNow) "Claude のリミット（使用率）`n5 時間: 9%（12:30 にリセット、あと 2時間30分）`n週: 95%（1/7 10:00 にリセット、あと 2日0時間）`n10:00 に取得" 'マウスを乗せると、リセットの時刻と、いつの値かを出す'
 Set-LimitResult -State $lm -Failed -Now $lmNow.AddMinutes(5)
-Assert-Equal (Format-LimitSegments $lm $lmNow.AddMinutes(5)) '5h 9%/0[あと 2h 25m] 7d 95%/2[あと 1d 23h] （10:00 時点）/0' '取れなくなったら、最後の値に、いつの値かを添える'
+Assert-Equal (Format-LimitSegments $lm $lmNow.AddMinutes(5)) '5h 9%/0[2h25m] 7d 95%/2[1d23h] （10:00 時点）/0' '取れなくなったら、最後の値に、いつの値かを添える'
 Assert-True ((Get-LimitTipText -State $lm -Now $lmNow.AddMinutes(5)).EndsWith("`n10:00 に取得`n取得できませんでした。10:10 にもう一度試します")) '取れなくなったことと、次に試す時刻を出す'
 Set-LimitResult -State $lm -Windows @() -Now $lmNow
 Assert-Equal "$(Format-LimitSegments $lm)|$((Get-LimitTipText -State $lm -Now $lmNow).Contains('枠がありません'))" 'リミットなし/0|True' '枠がなければ、そう出す'
@@ -5729,7 +5729,7 @@ try {
     $script:LimitSessionIds = @('a', 'b', 'c', 'd')
     $lmCases = @(
         @{ Agent = 'claude'; Exe = 'claude.cmd'; Expected = '5h 42%/0'; Text = 'Claude: 起動から値を取るまで通る' }
-        @{ Agent = 'claude'; Exe = 'old.cmd'; Expected = '5h 4%/0 7d 5%/0 Model A 6%/0[（前の値）]'; Text = 'Claude: 古い値で答えたら、古い値として出す' }
+        @{ Agent = 'claude'; Exe = 'old.cmd'; Expected = '5h 4%/0 7d 5%/0 Model A 6%/0 （前の値）/0'; Text = 'Claude: 古い値で答えたら、古い値として出す' }
         @{ Agent = 'codex'; Exe = 'codex.cmd'; Expected = '5h 7%/0'; Text = 'Codex: 答えを受け取るまで標準入力を閉じず、値を取るまで通る' }
         @{ Agent = 'claude'; Exe = 'quit.cmd'; Expected = '取得できません/0'; Text = '答える前に終わったら、取れなかったことにする' }
     )
@@ -5769,18 +5769,44 @@ finally {
     Remove-Item -LiteralPath $lmDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host '== リミット: 下端の行の並べ方'
-function New-TestLimitRow { param([string]$Items) return [pscustomobject]@{ Items = @($Items -split ' ' | ForEach-Object { $v = $_ -split ','; [pscustomobject]@{ Room = [int]$v[0]; RestRoom = [int]$v[1]; Rest = $v[2]; Timed = $v[3] -ne 'note' -and [int]$v[1] -gt 0 } }) } }
-# 左端 50、すき間 6。1 段に要る幅は 50+40+70+6+40+70+6+60=342、2 段は 50+70+6+70=196（後ろのモデル別の枠は、入らなくてもよい）
-$lmRowA = New-TestLimitRow '40,70,a 40,70,b 60,0,'
-$lmRowB = New-TestLimitRow '40,70,a 40,70,b'
-$lmChoice = { param($Rows, [int]$Width) $r = Select-LimitLayout -Rows $Rows -Left 50 -Gap 6 -Width $Width; "$($r.Lines)$($r.ShowRest)" }
-Assert-Equal (@(342, 341, 196, 195 | ForEach-Object { & $lmChoice @($lmRowA, $lmRowB) $_ }) -join ',') '1True,2True,2True,1False' '1 段に入れば右に、入らなければ 2 段にして下に残り時間を置く。2 段でも入らなければ省く'
-Assert-Equal "$(& $lmChoice @($lmRowB, $lmRowA) 341),$(& $lmChoice @($lmRowB) 341)" '2True,1True' '段の数は、一番長い行に合わせて、全部の行で揃える'
-Assert-Equal "$(& $lmChoice @((New-TestLimitRow '40,70, 40,70,')) 250),$(& $lmChoice @((New-TestLimitRow '40,70, 40,70,b')) 250)" '1False,2True' '残り時間が 1 つもなければ 1 段。1 つでもあれば、ない枠の場所も空けておく（リセットの前後で段の数が動かない）'
-
-$lmRowNote = New-TestLimitRow '40,70,a 40,70,b 60,90,n,note'
-Assert-Equal (@(432, 431, 196, 195 | ForEach-Object { & $lmChoice @($lmRowNote) $_ }) -join ',') '1True,2True,2True,1False' 'いつの値かの文は、1 段に入らなければ 2 段にする。2 段で入らなくても、5h と 7d の残り時間は省かない'
+Write-Host '== リミット: 下端の行の並べ方（D-270）'
+# 枠は「名前の幅,残り時間があるか」か「note:文の幅」。すき間 6、使用率 30、残り時間 40、バーは 32〜90
+function New-TestLimitRow { param([int]$Name, [string]$Items) return [pscustomobject]@{ NameWidth = $Name; Items = @($Items -split ' ' | ForEach-Object { if ($_ -like 'note:*') { [pscustomobject]@{ Label = 0; Timed = $false; Note = [int]$_.Substring(5) } } else { $v = $_ -split ','; [pscustomobject]@{ Label = [int]$v[0]; Timed = $v[1] -eq 't'; Note = 0 } } }) } }
+function Get-TestLimitLayout { param([object[]]$Rows, [int]$Width, [switch]$Vertical) return Select-LimitLayout -Rows $Rows -Width $Width -Gap 6 -Percent 30 -Time 40 -StackLabel 30 -MinBar 32 -MaxBar 90 -Vertical:$Vertical }
+$lmRowA = New-TestLimitRow 40 '20,t 20,t 30,n'
+$lmRowB = New-TestLimitRow 36 '20,t 20,t'
+$lmBoth = @($lmRowA, $lmRowB)
+# バーのほかに要る幅。Claude の行は 40+6+90+12+90+12+60=310、Codex の行は 36+6+90+12+90=234。
+# 1 行なら 6+310+24+234+6=580 とバー 5 本、1 行ずつなら一番長い行の 6+310+6=322 とバー 3 本
+Assert-Equal (@(1030, 1029, 740, 739, 418, 417 | ForEach-Object { $r = Get-TestLimitLayout $lmBoth $_; "$($r.Kind)/$($r.Lines)/$($r.Rows[0].Cells[0].Bar)" }) -join ' ') 'line/1/90 line/1/89 line/1/32 rows/2/90 rows/2/32 stack/5/259' '入る幅なら 1 行、入らなければ 1 行ずつ、それも入らなければ枠ごとに 1 行。バーは幅に合わせて伸ばす'
+Assert-Equal (Get-TestLimitLayout $lmBoth 2000 -Vertical).Kind 'stack' '縦表示では、広くても枠ごとに 1 行'
+Assert-Equal (Get-TestLimitLayout @($lmRowB) 418).Kind 'line' 'Claude か Codex のどちらかだけなら、その行が入るかで決める'
+# 描く場所が、幅からはみ出さず、重ならない
+foreach ($w in 200, 300, 417, 418, 600, 739, 740, 900, 1500) {
+    $r = Get-TestLimitLayout $lmBoth $w
+    $bad = @(foreach ($row in $r.Rows) {
+            $x = $row.NameX + $row.NameWidth
+            foreach ($cell in $row.Cells) {
+                if ($r.Kind -eq 'stack') { $x = $row.NameX + $row.NameWidth }
+                $right = $cell.PercentX + 30
+                if ($cell.TimeX -ge 0) { if ($cell.TimeX -lt $right) { "時間 $($cell.TimeX)" }; $right = $cell.TimeX + 40 }
+                if ($cell.X -lt $x -or $cell.BarX -lt $cell.X + $cell.Label -or $cell.PercentX -lt $cell.BarX + $cell.Bar -or $right -gt $w - 6) { "枠 $($cell.X)-$right" }
+                $x = $right
+            }
+        })
+    Assert-Equal ($bad -join ' ') '' "幅 $w（$($r.Kind)）で、枠が重ならず、右へはみ出さない"
+}
+$r = Get-TestLimitLayout @($lmRowA, (New-TestLimitRow 36 '34,n 20,t')) 600
+Assert-Equal "$($r.Kind)|$($r.Rows[0].Cells[1].X -eq $r.Rows[1].Cells[1].X)|$($r.Rows[0].Cells[0].BarX -eq $r.Rows[1].Cells[0].BarX)" 'rows|True|True' '枠の名前の長さや残り時間の有無が違っても、縦に揃える'
+$r = Get-TestLimitLayout $lmBoth 600
+Assert-Equal "$($r.Rows[0].Cells[1].X -eq $r.Rows[1].Cells[1].X)|$($r.Rows[0].Cells[1].PercentX -eq $r.Rows[1].Cells[1].PercentX)|$($r.Rows[0].Cells[2].TimeX)" 'True|True|-1' '1 行ずつのときは、Claude と Codex の枠を縦に揃え、モデル別の枠には残り時間の場所を取らない'
+$r = Get-TestLimitLayout $lmBoth 900
+Assert-Equal "$($r.Rows[0].Width -eq $r.Rows[1].X)|$($r.Rows[1].X -lt $r.Rows[1].NameX)|$($r.Rows[1].X + $r.Rows[1].Width)" 'True|True|900' '1 行のときは、横の範囲を Claude と Codex で分ける'
+Assert-Equal (@(100, 200 | ForEach-Object { (Get-TestLimitLayout $lmBoth $_).Rows[0].Cells[0].TimeX }) -join ',') '-1,154' '枠ごとに 1 行でも入らない幅では、残り時間を省く'
+$lmRowNote = New-TestLimitRow 40 '20,t 20,t 30,n note:100'
+Assert-Equal (@(530, 529 | ForEach-Object { $r = Get-TestLimitLayout @($lmRowNote) $_; "$($r.Kind)/$($r.Lines)" }) -join ' ') 'line/1 stack/4' 'いつの値かの文も、入る幅で決め、途中で切らない'
+$r = Get-TestLimitLayout @((New-TestLimitRow 40 'note:50'), (New-TestLimitRow 36 'note:50')) 300
+Assert-Equal "$($r.Kind)|$($r.Rows[0].Cells[0].Note)|$($r.Rows[1].Cells[0].X -gt $r.Rows[0].Cells[0].X + 50)" 'line|50|True' '取得中でも、入る幅なら 1 行に並べる'
 
 Write-Host '== アップデートするかを尋ねる画面'
 $dialogNames = 'ConvertTo-ThemeColor', 'Set-ThemeColors', 'Set-ThemeButton', 'Set-DialogTheme', 'New-UpdateDialog'
@@ -5836,139 +5862,93 @@ Assert-Equal "$($counts.Approval),$($counts.Done)" '0,0' '確認済みの許可�
 Write-Host '== リミット: 下端の行を描く、つなぎ込み'
 $limitPanel = New-Object System.Windows.Forms.Panel
 try {
-    foreach ($fn in 'ConvertTo-ThemeColor', 'Get-LimitKeyAt', 'Update-LimitLayout', 'Show-LimitRows') { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
+    foreach ($fn in 'ConvertTo-ThemeColor', 'Get-LimitKeyAt', 'Update-LimitLayout', 'Show-LimitRows', 'Get-AccentColor') { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
     $scale = 1
+    $script:Vertical = $false
+    $miRemaining = @{ Checked = $false }
     $script:LimitPadding = 3
     $script:LimitLine = 20
     $script:LimitTextFlags = [System.Windows.Forms.TextFormatFlags]'SingleLine, NoPrefix, VerticalCenter'
-    $limitPanel.Size = New-Object System.Drawing.Size(400, 46)
     $a = New-LimitState -Agent 'claude' -Label 'Claude' -Exe 'x'
     $b = New-LimitState -Agent 'codex' -Label 'Codex' -Exe 'x'
-    Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' 95 $null), (New-TestWindow '7d' '週' 75 $null)) -Now $lmNow
-    Set-LimitResult -State $b -Windows @((New-TestWindow '5h' '5 時間' 10 $null)) -Now $lmNow
     $script:LimitStates = @($a, $b)
+    # リミットの行を絵にして、枠のバーの、左から $Part の所の色を返す
+    function Get-TestBarColor {
+        param([int]$Row, [int]$Cell, [double]$Part)
+        $bmp = New-Object System.Drawing.Bitmap($limitPanel.Width, $limitPanel.Height)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $g.Clear([System.Drawing.Color]::White)
+            Show-LimitRows -Graphics $g
+            $c = $script:LimitLayout.Rows[$Row].Cells[$Cell]
+            return $bmp.GetPixel($c.BarX + [int]($c.Bar * $Part), 3 + 20 * $c.Line + 10).ToArgb()
+        }
+        finally { $g.Dispose(); $bmp.Dispose() }
+    }
+    Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' 95 $null), (New-TestWindow '7d' '週' 75 $null)) -Now $lmNow
+    Set-LimitResult -State $b -Windows @((New-TestWindow '5h' '5 時間' 40 $null)) -Now $lmNow
     foreach ($theme in 'Light', 'Dark') {
         $script:Palette = Get-ThemePalette -Theme $theme
-        $bmp = New-Object System.Drawing.Bitmap(400, 46)
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        try {
-            Update-LimitLayout -Width 400
-            Show-LimitRows -Graphics $g
-            # 1 行目は、左から 95%、75% の順。2 行目は 10%
-            $order = @{}
-            foreach ($y in 4, 24) { $order[$y] = @(foreach ($x in 0..399) { $bmp.GetPixel($x, $y).ToArgb() }) }
-            $red = (ConvertTo-ThemeColor $script:Palette.Rows[0].Back).ToArgb()
-            $yellow = (ConvertTo-ThemeColor $script:Palette.Rows[1].Back).ToArgb()
-            $redAt = [array]::IndexOf($order[4], $red)
-            Assert-Equal "$($redAt -gt 0 -and [array]::IndexOf($order[4], $yellow) -gt $redAt)|$($order[24] -contains $red -or $order[24] -contains $yellow)" 'True|False' "${theme}: 残りの少ない枠の地を、赤（待ちの行の色）と黄（完了の行の色）にする"
-        }
-        finally { $g.Dispose(); $bmp.Dispose() }
-    }
-    # 2 つめの枠（75%）が入りきらない幅では、その枠の色も数字も出さない
-    $limitPanel.Width = 130
-    $bmp = New-Object System.Drawing.Bitmap(130, 46)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    try {
-        Update-LimitLayout -Width 130
-        Show-LimitRows -Graphics $g
-        $line = @(foreach ($x in 0..129) { $bmp.GetPixel($x, 4).ToArgb() })
-        Assert-Equal "$($line -contains $red)|$($line -contains $yellow)" 'True|False' '入りきらない枠は、途中で切らずに出さない'
-    }
-    finally { $g.Dispose(); $bmp.Dispose() }
-    # 残り時間を、広ければ使用率の右に、狭ければ下に描き、もっと狭ければ省く。2 行目（枠が 1 つ）の、描いた字の右端と下端で見る。
-    # 1 行目は枠が 2 つなので、260 では 1 段に入らず、200 では 2 段にも入らない
-    $drawn = @{}
-    $lmSoon = (Get-Date).AddHours(3)
-    foreach ($c in @(@{ Name = 'なし'; Width = 400; At = $null }, @{ Name = '広い'; Width = 400; At = $lmSoon }, @{ Name = '狭い'; Width = 260; At = $lmSoon }, @{ Name = 'もっと狭い'; Width = 180; At = $lmSoon })) {
-        Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' 1 $c.At), (New-TestWindow '7d' '週' 1 $c.At)) -Now $lmNow
-        Set-LimitResult -State $b -Windows @((New-TestWindow '5h' '5 時間' 10 $c.At)) -Now $lmNow
-        $limitPanel.Width = $c.Width
-        Update-LimitLayout -Width $c.Width
-        $h = $limitPanel.Height
-        $first = 3 + 20 * $script:LimitLayout.Lines   # 2 行目の始まり
-        $bmp = New-Object System.Drawing.Bitmap($c.Width, $h)
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        try {
-            $g.Clear([System.Drawing.Color]::White)
-            Show-LimitRows -Graphics $g
-            $white = [System.Drawing.Color]::White.ToArgb()
-            $ink = @(foreach ($x in 0..($c.Width - 1)) { foreach ($y in $first..($h - 1)) { if ($bmp.GetPixel($x, $y).ToArgb() -ne $white) { [pscustomobject]@{ X = $x; Y = $y } } } })
-            $drawn[$c.Name] = [pscustomobject]@{
-                Height = $h; Lines = $script:LimitLayout.Lines
-                Right = ($ink | Measure-Object X -Maximum).Maximum - $script:LimitLayout.Left; Bottom = ($ink | Measure-Object Y -Maximum).Maximum - $first
-            }
-        }
-        finally { $g.Dispose(); $bmp.Dispose() }
-        if ($c.Name -eq '狭い') {
-            $keys = @(2, 3, 42, 43, 82, 83 | ForEach-Object { [string](Get-LimitKeyAt (New-Object System.Drawing.Point(10, $_))) }) -join ','
-            Assert-Equal $keys ',#limit:claude,#limit:claude,#limit:codex,#limit:codex,' '2 段のときも、マウスの場所から、どの行の上かを決める'
+        foreach ($c in @(@{ Width = 1000; Kind = 'line'; Height = 26 }, @{ Width = 420; Kind = 'rows'; Height = 46 }, @{ Width = 200; Kind = 'stack'; Height = 66 })) {
+            $limitPanel.Width = $c.Width
+            Update-LimitLayout -Width $c.Width
+            Assert-Equal "$($script:LimitLayout.Kind)|$($limitPanel.Height)" "$($c.Kind)|$($c.Height)" "${theme}: 幅 $($c.Width) の並べ方と、行の高さ"
+            $track = $(if ($theme -eq 'Dark') { [Drawing.Color]::DimGray } else { [Drawing.Color]::LightGray }).ToArgb()
+            $got = @((Get-TestBarColor 0 0 0.5), (Get-TestBarColor 0 1 0.5), (Get-TestBarColor 1 0 0.2), (Get-TestBarColor 1 0 0.7)) -join ','
+            $want = @((Get-AccentColor 'approval').ToArgb(), (Get-AccentColor 'done').ToArgb(), (Get-AccentColor 'codex').ToArgb(), $track) -join ','
+            Assert-Equal $got $want "${theme}: 幅 $($c.Width) で、残りの少ない枠のバーを赤と黄に、ほかは Codex の色にし、残りは溝の色にする"
         }
     }
-    Assert-Equal (@('なし', '広い', '狭い', 'もっと狭い' | ForEach-Object { "$($drawn[$_].Lines)/$($drawn[$_].Height)" }) -join ' ') '1/46 1/46 2/86 1/46' '幅が足りなければ 2 段にして、行の高さも増やす。2 段でも入らなければ 1 段に戻す'
-    Assert-Equal "$($drawn['広い'].Right -gt $drawn['なし'].Right + 20)|$($drawn['広い'].Bottom -lt 20)" 'True|True' '広ければ、残り時間を使用率の右に描く'
-    Assert-Equal "$($drawn['狭い'].Bottom -gt 20)|$($drawn['狭い'].Right -lt $drawn['広い'].Right)" 'True|True' '狭ければ、残り時間を使用率の下に描く'
-    Assert-Equal "$($drawn['もっと狭い'].Right -eq $drawn['なし'].Right)|$($drawn['もっと狭い'].Bottom -lt 20)" 'True|True' 'もっと狭ければ、残り時間を省いて、使用率だけにする'
-    # 古い値は、灰色で描く（使用率の字の、平均の明るさで比べる。一番濃い点は、縁の色のにじみで決まるので使わない）
-    $ink = @{}
-    foreach ($old in $false, $true) {
-        $script:Palette = Get-ThemePalette -Theme 'Light'
-        $limitPanel.ForeColor = [System.Drawing.Color]::Black
-        Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' 1 $null)) -Stale:$old -Now $lmNow
-        $limitPanel.Width = 400
-        Update-LimitLayout -Width 400
-        $bmp = New-Object System.Drawing.Bitmap(400, 46)
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        try {
-            $g.Clear([System.Drawing.Color]::White)
-            Show-LimitRows -Graphics $g
-            $left = $script:LimitLayout.Left
-            $ink[$old] = (@(foreach ($x in $left..($left + $script:LimitLayout.Rows[0].Items[0].Width)) { foreach ($y in 4..21) { $v = $bmp.GetPixel($x, $y).GetBrightness(); if ($v -lt 0.95) { $v } } }) | Measure-Object -Average).Average
-        }
-        finally { $g.Dispose(); $bmp.Dispose() }
-    }
-    Assert-True ($ink[$true] -gt $ink[$false] + 0.1) '古い値は、灰色で描く'
-    # 残り時間や使用率の桁が変わっても、並べ方を選ぶ幅は変わらない
-    $rooms = @(foreach ($c in @(@{ Used = 1; At = (Get-Date).AddMinutes(5.5) }, @{ Used = 88; At = (Get-Date).AddMinutes(1439.5) })) {
+    # 残量で表示は、横並びでも効く
+    $limitPanel.Width = 1000
+    Update-LimitLayout -Width 1000
+    $usedPixel = Get-TestBarColor 1 0 0.5
+    $miRemaining.Checked = $true
+    Assert-True ((Get-TestBarColor 1 0 0.5) -ne $usedPixel) '横並びでも、残量で表示にすると、40% の枠のバーが 60% まで伸びる'
+    $miRemaining.Checked = $false
+    # 取れなくなったら灰色にし、いつの値かを最後に添える
+    $b.Failures = 1
+    Update-LimitLayout -Width 1000
+    $cells = $script:LimitLayout.Rows[1].Cells
+    Assert-Equal "$((Get-TestBarColor 1 0 0.2) -eq (Get-AccentColor 'idle').ToArgb())|$($cells.Count)|$($cells[1].Note -gt 0)|$($script:LimitLayout.Rows[1].Segments[1].Text -match '^（.+ 時点）\z')" 'True|2|True|True' '取れなくなった値のバーは灰色にし、いつの値かを添える'
+    $b.Failures = 0
+    # 残り時間や使用率の桁が変わっても、並べ方は変わらない
+    $kinds = @(foreach ($c in @(@{ Used = 1; At = (Get-Date).AddMinutes(5.5) }, @{ Used = 100; At = (Get-Date).AddMinutes(1439.5) })) {
             Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' $c.Used $c.At)) -Now $lmNow
-            Update-LimitLayout -Width 400
-            $item = $script:LimitLayout.Rows[0].Items[0]
-            "$($item.Room - $item.Width -ge 0),$($item.RestRoom - $item.RestWidth -ge 0),$($item.Room)+$($item.RestRoom)"
+            (@(150..700 | Where-Object { $_ % 5 -eq 0 } | ForEach-Object { Update-LimitLayout -Width $_; "$($script:LimitLayout.Kind)$($script:LimitLayout.Rows[0].Cells[0].Bar)" }) -join ',')
         })
-    Assert-True ($rooms[0].StartsWith('True,True,') -and $rooms[0] -eq $rooms[1]) '桁が変わるたびに、1 段と 2 段が入れ替わらない'
+    Assert-Equal $kinds[0] $kinds[1] '桁が変わっても、どの幅でも並べ方とバーの長さが変わらない'
+    Assert-True ($kinds[0] -match 'stack' -and $kinds[0] -match 'rows' -and $kinds[0] -match 'line') '（上の確かめは、3 つの並べ方を全部通っている）'
     $lmBefore = $script:LimitLayout
     Update-LimitLayout -Width 0
     Assert-True ([object]::ReferenceEquals($script:LimitLayout, $lmBefore)) '最小化して幅が 0 になっても、並べ方を変えない'
-    $limitPanel.Width = 400
-    $keys = @(2, 3, 22, 23, 42, 43 | ForEach-Object { [string](Get-LimitKeyAt (New-Object System.Drawing.Point(10, $_))) }) -join ','
-    Assert-Equal $keys ',#limit:claude,#limit:claude,#limit:codex,#limit:codex,' 'マウスの場所から、どの行の上かを決める'
-    Assert-Equal ([string](Get-LimitKeyAt (New-Object System.Drawing.Point(-1, 10)))) '' '行の外では、何も出さない'
-    foreach ($fn in 'Get-AccentColor', 'Show-CompactLimits') { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
+    # マウスの場所から、どちらの行の上かを決める
+    $limitPanel.Width = 1000
+    Update-LimitLayout -Width 1000
+    $split = $script:LimitLayout.Rows[1].X
+    $keys = @(@(10, 2), @(10, 3), @(($split - 1), 12), @($split, 12), @(999, 22), @(999, 23), @(-1, 10) | ForEach-Object { [string](Get-LimitKeyAt (New-Object System.Drawing.Point($_[0], $_[1]))) }) -join ','
+    Assert-Equal "$($script:LimitLayout.Kind)|$keys" 'line|,#limit:claude,#limit:claude,#limit:codex,#limit:codex,,' '1 行のときは、横の場所で Claude か Codex かを決める'
+    $limitPanel.Width = 300
+    Update-LimitLayout -Width 300
+    $keys = @(2, 3, 22, 23, 42, 43 | ForEach-Object { [string](Get-LimitKeyAt (New-Object System.Drawing.Point(290, $_))) }) -join ','
+    Assert-Equal "$($script:LimitLayout.Kind)|$keys" 'rows|,#limit:claude,#limit:claude,#limit:codex,#limit:codex,' '1 行ずつのときは、縦の場所で決める'
+
     $script:Vertical = $true
     $limitPanel.Width = 273
     Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' 6 $null), (New-TestWindow '7d' '週' 20 $null), (New-TestWindow 'Fable' 'Fable' 14 $null)) -Now $lmNow
-    $script:LimitStates = @($a, $b)
     Update-LimitLayout -Width 273
     Assert-Equal $limitPanel.Height 86 '縦表示はモデル別も含めて枠ごとに 1 行、上下に 3px'
     Assert-Equal (Get-LimitKeyAt ([Drawing.Point]::new(10, 62))) '#limit:claude' 'モデル別の最終行も Claude'
     Assert-Equal (Get-LimitKeyAt ([Drawing.Point]::new(10, 63))) '#limit:codex' '次の行から Codex'
     Assert-True ((Get-LimitTipText $a $lmNow -Remaining).Contains('5 時間: 94%')) '残量表示では詳細も残量にする'
-    $bmp = [Drawing.Bitmap]::new(273, 86)
-    $g = [Drawing.Graphics]::FromImage($bmp)
-    try {
-        $miRemaining = @{ Checked = $false }
-        Show-LimitRows $g
-        $mid = [int](($script:LimitLayout.Left + $script:LimitLayout.LabelWidth + 273 - $script:LimitLayout.Gap - $script:LimitLayout.PercentWidth - $script:LimitLayout.TimeWidth) / 2)
-        $usedPixel = $bmp.GetPixel($mid, 13).ToArgb()
-        $miRemaining.Checked = $true
-        Show-LimitRows $g
-        Assert-True ($usedPixel -ne $bmp.GetPixel($mid, 13).ToArgb()) '6% と残量 94% でバー中央の色が変わる'
-    }
-    finally { $g.Dispose(); $bmp.Dispose() }
-    # 取れなくなったら、いつの値かを、省略されない幅の行に出す（モデル別の枠の残り時間の幅では「（10:0…」になる）
+    $usedPixel = Get-TestBarColor 0 0 0.5
+    $miRemaining.Checked = $true
+    Assert-True ($usedPixel -ne (Get-TestBarColor 0 0 0.5)) '6% と残量 94% でバー中央の色が変わる'
+    # 取れなくなったら、いつの値かを、枠の下の行に出す
     $a.Failures = 1
     Update-LimitLayout -Width 273
-    $staleItems = $script:LimitLayout.Rows[0].Items
-    Assert-Equal "$($staleItems.Count)|$($staleItems[2].Segment.Label)|$($staleItems[2].Rest)|$($staleItems[3].Segment.Text -match '^（.+ 時点）\z')|$($limitPanel.Height)" '4|Fable||True|106' '縦表示では、いつの値かを、モデル別の枠の下の行に出す'
+    $staleRow = $script:LimitLayout.Rows[0]
+    Assert-Equal "$($staleRow.Cells.Count)|$($staleRow.Segments[2].Label)|$($staleRow.Segments[3].Text -match '^（.+ 時点）\z')|$($staleRow.Cells[3].Line)|$($limitPanel.Height)" '4|Fable|True|3|106' '縦表示では、いつの値かを、モデル別の枠の下の行に出す'
     Assert-Equal (Get-LimitKeyAt ([Drawing.Point]::new(10, 82))) '#limit:claude' 'いつの値かの行も Claude'
     $a.Failures = 0
 
@@ -6027,7 +6007,7 @@ try {
 }
 finally {
     $script:Vertical = $false
-    foreach ($fn in 'Get-AccentColor', 'Show-CompactLimits', 'Show-StatusBadge', 'Show-VerticalItem') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
+    foreach ($fn in 'Get-AccentColor', 'Show-StatusBadge', 'Show-VerticalItem', 'Get-TestBarColor') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
     $limitPanel.Dispose()
     foreach ($fn in 'ConvertTo-ThemeColor', 'Get-LimitKeyAt', 'Update-LimitLayout', 'Show-LimitRows') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
     $script:LimitStates = @()
@@ -6038,6 +6018,7 @@ Assert-Equal $lmCall.Count 1 'リミットを進めるのは、timer の 1 か�
 $lmTick = $andonText.IndexOf('$changed = Update-LimitState')
 $lmPoll = $andonText.IndexOf('            if ($script:PollTask) {')
 Assert-True ($lmTick -gt 0 -and $lmPoll -gt $lmTick) 'リミットは、途中で戻る claude agents --json の処理より前に進める'
+Assert-True ($andonText.Contains('-Remaining:$miRemaining.Checked') -and $andonText.Contains('$miRemaining.Enabled = $script:LimitsShown')) '残量で表示は、横並びでも選べて、マウスを乗せた窓にも効く'
 Assert-True ((Get-AndonFunctionText 'Update-ListView').Contains('Update-LimitLayout -Width $form.ClientSize.Width')) '一覧を作り直すたびに、残り時間も描き直す'
 Assert-True ($andonText -match '(?s)\$form\.Add_Layout\(\{.{0,400}?Update-LimitLayout -Width \$width.{0,200}?if \(-not \$lvV\.Visible') '幅が変わったら、子を並べる前に、並べ方と高さを決める'
 Assert-True ($andonText.Contains('-Wanted $form.Visible -Start {')) '聞くのは、ウィンドウを出しているあいだだけ'
