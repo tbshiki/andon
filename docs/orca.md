@@ -11,7 +11,7 @@
 
 Sessions in Orca panes appear in the list like any other session. Codex sessions need the [setup for Codex](codex.md#set-up).
 
-- **Notifications:** at first, andon shows Orca sessions without Windows notifications, because Orca has its own. To change this, choose 「セッションと通知」→「Orca のセッション」 ("Sessions and notifications" → "Orca sessions") in the tray menu. See [usage.md](usage.md#choosing-which-sessions-to-show).
+- **Notifications:** at first, andon shows Orca sessions without Windows notifications, because Orca has its own. To change this, choose **Sessions and notifications → Orca sessions** (セッションと通知 → Orca のセッション) in the tray menu. See [usage.md](usage.md#choosing-which-sessions-to-show).
 - **Clicking a session** brings the Orca window to the front and switches to the session's tab. If two or more agents of the same kind (Claude Code or Codex) run in the same worktree, andon cannot tell which tab it is, and only brings the window to the front.
 
 ## Orca remotes
@@ -19,7 +19,7 @@ Sessions in Orca panes appear in the list like any other session. Codex sessions
 andon can also show the Claude Code and Codex sessions that run on another machine through a paired Orca server. This is off at first.
 
 1. Start Orca on this PC.
-2. Right-click andon's icon in the notification area, open 「セッションと通知」→「Orca のリモートを出す」 ("Sessions and notifications" → "Show Orca remotes"), and choose a paired server. Choose 「はい」 ("Yes") in the confirmation dialog.
+2. Right-click andon's icon in the notification area, open **Sessions and notifications → Show Orca remotes** (セッションと通知 → Orca のリモートを出す), and choose a paired server. Choose **Yes** (はい) in the confirmation dialog.
 
 To stop, uncheck the server in the same menu.
 
@@ -30,7 +30,7 @@ andon then runs Orca's CLI (`orca worktree ps --environment <server ID> --limit 
 - **Only while Orca's window is open:** if you exit Orca or hide it in the notification area, andon stops reading, and the remote sessions disappear from the list. andon never starts Orca.
 - **Names:** the session is shown as `project : workspace` and the folder as `server: path`. If a workspace has two or more sessions, andon adds `(1)`, `(2)`, and so on, in the order of Orca's pane IDs. This can differ from the order of the tabs, and can change when sessions start or end.
 - **Clicking** a row or a notification brings Orca on this PC to the front and switches to the session's tab.
-- **Notifications** follow 「Orca のセッション」 ("Orca sessions"), as for sessions on this PC. While it is set to 「表示しない」 ("Hide"), andon does not read the servers and you cannot open 「Orca のリモートを出す」. Your chosen servers are kept.
+- **Notifications** follow **Orca sessions** (Orca のセッション), as for sessions on this PC. While it is set to **Hide** (表示しない), andon does not read the servers and you cannot open **Show Orca remotes**. Your chosen servers are kept.
 - **Privacy:** the CLI's output also contains text from prompts and replies. andon uses only the status, the kind of agent, the pane ID, the project and workspace names, the path, and the time the status changed. It discards the rest and does not save it.
 
 ## How it works
@@ -61,5 +61,5 @@ andon then runs Orca's CLI (`orca worktree ps --environment <server ID> --limit 
 - If Orca runs an agent as a chat instead of in a terminal, andon only brings the window to the front.
 - Sessions that Orca opened on another machine over SSH are not shown.
 - A paired server with more than 500 workspaces cannot be read, and its sessions do not appear.
-- Remote waits other than permission requests appear only as 「待ち」 (waiting).
+- Remote waits other than permission requests appear only as "waiting" (待ち).
 - andon relies on the CLI's `--json` output. If an Orca update changes it, andon may only bring the window to the front, or remote sessions may disappear. Other sessions are not affected.

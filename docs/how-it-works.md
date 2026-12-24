@@ -16,7 +16,7 @@ How andon finds out what it shows, and where that has limits. For a list of ever
 
 **Noticing changes.** One call takes about 0.3 seconds of CPU time, so andon does not call it all the time. Claude Code rewrites `~/.claude/sessions/<pid>.json` whenever a status changes. andon looks at the names and modification times of these files every second (`-ScanMs`) and calls `claude agents --json` only when something changed, or after 30 seconds (`-FallbackSec`). It never touches the `*.key` files in the same folder. If `CLAUDE_CONFIG_DIR` is set, andon looks there.
 
-**Shell running.** When a reply is finished but a background shell is still running, `claude agents --json` returns `busy`, while Claude Code writes `shell` as the `status` in the session's file. This is not documented; it was confirmed with Claude Code 2.1.332. andon therefore reads that file, but only for sessions reported as `busy`, and uses nothing but `status`. If it is exactly `shell`, andon shows 「シェル実行中」 (shell running). If the file cannot be read or has another value, the session is running, as `claude agents --json` says.
+**Shell running.** When a reply is finished but a background shell is still running, `claude agents --json` returns `busy`, while Claude Code writes `shell` as the `status` in the session's file. This is not documented; it was confirmed with Claude Code 2.1.332. andon therefore reads that file, but only for sessions reported as `busy`, and uses nothing but `status`. If it is exactly `shell`, andon shows the session as "shell running". If the file cannot be read or has another value, the session is running, as `claude agents --json` says.
 
 **Dev servers.** Only while a session has a shell running, andon reads the list of processes (ID, parent ID, name, start time) and the IDs of the processes that listen on TCP ports.
 
@@ -50,7 +50,7 @@ andon starts `Code.exe` directly, because the `code` command goes through `cmd.e
 
 ## Claude's compaction
 
-During a compaction, `claude agents --json` returns `busy`, as for any other work. If you checked 「Claude の圧縮を「完了」にしない」 ("Don't show Claude's compaction as finished"), andon tells them apart with hooks.
+During a compaction, `claude agents --json` returns `busy`, as for any other work. If you checked **Don't show Claude's compaction as finished** (Claude の圧縮を「完了」にしない), andon tells them apart with hooks.
 
 - `andon-claude-hook.ps1` runs at `PreCompact` and `PostCompact`. It writes only the session ID, the times before and after the compaction, and the trigger (`manual` or `auto`) to `%LOCALAPPDATA%\andon\claude\<session ID>.json`. It does not write the conversation, the location of its transcript, or the working directory. It prints nothing and always exits with code 0, so it never stops a compaction.
 - When an idle session, or one with only a shell running, starts running, andon remembers the previous status. If the compaction started around that moment (from 5 seconds before andon last saw the session not running, to 2 seconds after it saw it running), andon keeps showing the previous status.
@@ -60,7 +60,7 @@ During a compaction, `claude agents --json` returns `busy`, as for any other wor
 
 ## Usage limits
 
-If you checked 「Claude と Codex のリミットを出す」 ("Show Claude and Codex limits"), andon starts `claude` and `codex`, asks through standard input, and uses only the limits' names, the percentages, and the reset times. It closes standard input when it has the answer, and stops the process after 20 seconds without one.
+If you checked **Show Claude and Codex limits** (Claude と Codex のリミットを出す), andon starts `claude` and `codex`, asks through standard input, and uses only the limits' names, the percentages, and the reset times. It closes standard input when it has the answer, and stops the process after 20 seconds without one.
 
 - **Claude Code:** `claude -p --input-format stream-json --output-format stream-json`, with one line that asks for `get_usage` (tested with 2.1.354). The conversation is not saved (`--no-session-persistence`), and your settings, such as hooks and plugins, and MCP servers are not loaded (`--setting-sources ""`, `--strict-mcp-config`). For the 1 to 2 seconds that it runs, this `claude` is in `claude agents --json` as an idle session. andon chooses its session ID (`--session-id`) and leaves it out of the list.
 - **Codex:** `codex app-server`, with `initialize` and `account/rateLimits/read` (tested with 0.177.4). andon does not connect to the shared daemon for this.
@@ -87,12 +87,12 @@ If you checked 「Claude と Codex のリミットを出す」 ("Show Claude and
 - Sessions that were idle when andon started are shown as idle, because andon does not know when they finished.
 - andon can miss that a reply finished if it took less time than the check interval (`-ScanMs`) plus one call of `claude agents --json`.
 - `~/.claude/sessions` is internal to Claude Code and may change. andon would then still follow the status every `-FallbackSec` seconds. If `shell` disappeared or changed its meaning, sessions with a background shell would be shown as running.
-- Dev servers are recognized only by whether they listen on a port. Another tool that listens, such as a test runner, also counts as one, and a dev server that does not listen stays 「シェル実行中」 (shell running). An MCP server started through a shell such as `bash.exe` counts as a background shell. If andon is wrong, right-click the row and choose 「待機として出す」 ("Show as idle").
+- Dev servers are recognized only by whether they listen on a port. Another tool that listens, such as a test runner, also counts as one, and a dev server that does not listen stays "shell running". An MCP server started through a shell such as `bash.exe` counts as a background shell. If andon is wrong, right-click the row and choose **Show as idle** (待機として出す).
 - If andon cannot tell whether a session belongs to Orca or to a terminal, it shows the session and notifies you, whatever you chose for either. This happens when it could not read the processes, when the session's process is gone, or when it does not know the kind of a Codex process.
 
 **Usage limits**
 
-- `get_usage` is not in the official documentation of Claude Code, and the help of the Codex CLI calls `app-server` experimental. An update could break either. andon would then show 「取得できません」 (not available) or the old values in gray, and nothing else would change.
+- `get_usage` is not in the official documentation of Claude Code, and the help of the Codex CLI calls `app-server` experimental. An update could break either. andon would then show that the limits are not available, or the old values in gray, and nothing else would change.
 - The server can refuse to answer about Claude's limits if it is asked too often, which seems to include requests from other apps and extensions. `claude` then returns earlier values, which andon shows in gray.
 - The limits are those of the accounts that `claude` and `codex` are signed in to. If your network settings, such as a proxy, are in `env` in Claude Code's `settings.json`, they are not loaded, and andon may not get the limits.
 
