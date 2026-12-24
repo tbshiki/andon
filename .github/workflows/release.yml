@@ -66,11 +66,9 @@ jobs:
           $zip = New-AndonPackage -SourceDir . -OutDir $env:RUNNER_TEMP -Version $env:VERSION
           Get-FileHash -Algorithm SHA256 -LiteralPath $zip | Format-List Algorithm, Hash, Path
           $notes = @'
-          > andon's window, menus, and notifications are in Japanese only in this version. The Japanese text on the screen is given in parentheses.
-
           ## Update
 
-          If andon (0.1.1 or later) is running, it tells you about the new version. Click the notification, or choose **Update (v{version})** (アップデート) from the tray menu, then choose **Update** (アップデートする) to update to the new version. You don't need to download anything from this page.
+          If andon (0.1.1 or later) is running, it tells you about the new version. Click the notification, or choose **Update to v{version}** from the tray menu, then choose **Update** to update to the new version. You don't need to download anything from this page.
 
           ## Install or update (first install, or updating from 0.1.0)
 
