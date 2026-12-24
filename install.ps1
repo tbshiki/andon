@@ -42,11 +42,13 @@ param(
 # The messages, in Japanese and English (andon-text.ps1). The installer follows the display language of Windows.
 # Without the file, uninstalling still works and shows the keys of the messages
 $script:InstallTextLoaded = $false
+$script:InstallTextError = ''
 try {
     . (Join-Path $PSScriptRoot 'andon-text.ps1')
     $script:InstallTextLoaded = $true
 }
 catch {
+    $script:InstallTextError = $_.Exception.Message
     if (-not (Get-Command Get-AndonText -CommandType Function -ErrorAction SilentlyContinue)) {
         function Get-AndonText { param([string]$Key, [object[]]$Values = @()) return (@($Key) + @($Values)) -join ' ' }
     }
@@ -151,7 +153,7 @@ function Remove-AndonCodexData {
         }
         catch { $lines += Get-AndonText 'install.folderLeft' $DataDir }
     }
-    return , $lines
+    return $lines   # not ", $lines": the caller puts this in @( ), and would get one line that is an array
 }
 
 function Get-AndonLayout {
@@ -523,6 +525,15 @@ try {
         Exit-Install 0
     }
 
+    # andon would show the keys instead of its texts. Usually only part of the zip was extracted. The reasons below need the texts too, so this comes first
+    if (-not $script:InstallTextLoaded) {
+        Write-Host 'andon-text.ps1 was not found next to install.ps1. Extract all the files in the zip, then try again.' -ForegroundColor Red
+        Write-Host 'andon-text.ps1 が見つかりません。zip を「すべて展開」してから、もう一度実行してください。' -ForegroundColor Red
+        # The file is there, but it could not be read (for example, the execution policy blocks it)
+        if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'andon-text.ps1')) { Write-Host $script:InstallTextError -ForegroundColor Red }
+        Exit-Install 1
+    }
+
     # In 32-bit PowerShell on 64-bit Windows, System32 is redirected to SysWOW64, and conhost.exe, which starts andon, cannot be found
     # (for example, when opened from a 32-bit program). install.cmd uses the 64-bit PowerShell
     if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
@@ -533,12 +544,6 @@ try {
     $source = $PSScriptRoot
     if (-not $source -or -not (Test-Path -LiteralPath (Join-Path $source 'andon.ps1') -PathType Leaf)) {
         Write-Host (Get-AndonText 'install.runAsFile') -ForegroundColor Red
-        Exit-Install 1
-    }
-    # andon would show the keys instead of its texts. Only part of the zip was extracted
-    if (-not $script:InstallTextLoaded) {
-        Write-Host 'andon-text.ps1 was not found next to install.ps1. Extract all the files in the zip, then try again.' -ForegroundColor Red
-        Write-Host 'andon-text.ps1 が見つかりません。zip を「すべて展開」してから、もう一度実行してください。' -ForegroundColor Red
         Exit-Install 1
     }
     $version = Get-AndonVersion -Path (Join-Path $source 'andon.ps1')

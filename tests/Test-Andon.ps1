@@ -2766,6 +2766,7 @@ try {
     $lonely = Join-Path $installTmp 'lonely'
     New-Item -ItemType Directory -Path (Join-Path $lonely 'localappdata') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $root 'install.ps1') -Destination $lonely
+    Copy-Item -LiteralPath (Join-Path $root 'andon-text.ps1') -Destination $lonely
     $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $lonelyArgs = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f (Join-Path $lonely 'install.ps1')
     $lonelyEnv = @{ LOCALAPPDATA = (Join-Path $lonely 'localappdata') }
@@ -2776,6 +2777,20 @@ try {
         if ($before) { Assert-Equal $t.Process.ExitCode 1 '失敗したら終了コード 1' }
     }
     finally { $t.Process.Dispose() }
+    # Without andon-text.ps1 too, the reason must be a sentence, not a key such as install.runAsFile. With a broken one, the error is shown as well
+    $lonelyText = Join-Path $lonely 'andon-text.ps1'
+    foreach ($broken in $false, $true) {
+        Remove-Item -LiteralPath $lonelyText -Force -ErrorAction SilentlyContinue
+        if ($broken) { [IO.File]::WriteAllText($lonelyText, "throw 'cannot be read here'") }
+        $t = Start-TestProcess -FilePath $ps51 -Arguments $lonelyArgs -Environment $lonelyEnv
+        try {
+            $ended = $t.Process.WaitForExit(30000)
+            $said = if ($ended -and (Stop-TestProcess $t)) { Get-TestOutput $t } else { '' }
+            Assert-Equal "$($said.Contains('andon-text.ps1 was not found next to install.ps1'))|$($said -cmatch 'install\.[a-z]+[A-Z]')|$($said.Contains('cannot be read here'))" "True|False|$broken" "Installing without the texts gives the reason (unreadable file: $broken)"
+        }
+        finally { $t.Process.Dispose() }
+    }
+    Copy-Item -LiteralPath (Join-Path $root 'andon-text.ps1') -Destination $lonely -Force
     # Read-Host of PowerShell waits for a line even if the input is a pipe
     $t = Start-TestProcess -FilePath $ps51 -Arguments ($lonelyArgs + ' -PauseOnError') -Environment $lonelyEnv
     try {
@@ -3558,6 +3573,29 @@ try {
 }
 finally { Remove-Item -LiteralPath $hooksTmp -Recurse -Force -ErrorAction SilentlyContinue }
 
+Write-Host '== @( ) around a function that returns its list with "return ,"'
+# Such a list stays one item in @( ), so a loop over it gets the list instead of the items
+$listFunctions = @{}
+$wrapped = New-Object System.Collections.Generic.List[string]
+$scriptAsts = [ordered]@{}
+foreach ($scriptName in 'andon.ps1', 'install.ps1', 'andon-codex-hook.ps1', 'andon-claude-hook.ps1', 'andon-device-bridge.ps1') {
+    $scriptAsts[$scriptName] = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $scriptName), [ref]$null, [ref]$null)
+    foreach ($fn in $scriptAsts[$scriptName].FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        if (@($fn.FindAll({ param($n) $n -is [System.Management.Automation.Language.ReturnStatementAst] -and $n.Pipeline -and $n.Pipeline.Extent.Text.StartsWith(',') }, $true)).Count) { $listFunctions[$fn.Name] = $true }
+    }
+}
+foreach ($scriptName in $scriptAsts.Keys) {
+    foreach ($array in $scriptAsts[$scriptName].FindAll({ param($n) $n -is [System.Management.Automation.Language.ArrayExpressionAst] }, $true)) {
+        foreach ($statement in $array.SubExpression.Statements) {
+            if ($statement -isnot [System.Management.Automation.Language.PipelineAst] -or $statement.PipelineElements.Count -ne 1) { continue }
+            $command = $statement.PipelineElements[0]
+            if ($command -is [System.Management.Automation.Language.CommandAst] -and $listFunctions.ContainsKey([string]$command.GetCommandName())) { $wrapped.Add("${scriptName}:$($command.Extent.StartLineNumber) $($command.GetCommandName())") }
+        }
+    }
+}
+Assert-True ($listFunctions.Count -ge 5) 'The functions that return their list with a comma are found'
+Assert-Equal ($wrapped -join ' | ') '' 'None of them is called inside @( )'
+
 Write-Host '== install.ps1: アンインストールで Codex の hook と記録を消す'
 Assert-True ((Get-AndonPayload) -contains 'andon-codex-hook.ps1') '配るファイルに、Codex の hook のスクリプトを入れる'
 $unTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-uninstall-codex-' + [guid]::NewGuid().ToString('N'))
@@ -3575,6 +3613,13 @@ try {
     Assert-Equal "$(Test-Path -LiteralPath $dataDir)|$(@($lines).Count)" 'False|2' 'アンインストールで記録のフォルダを消し、消したものを知らせる'
     $lines = Remove-AndonCodexData -HookScript (Join-Path $root 'andon-codex-hook.ps1') -DataDir $dataDir -HooksPath $hp
     Assert-Equal @($lines).Count 0 '消すものがなければ、何も知らせない'
+    # The installer goes through the lines in this form. Uninstalling failed when there was nothing to remove, because the one "line" was an empty array (0.3.0 to 0.6.1)
+    $loop = { param($Hooks, $Data) $n = 0; foreach ($line in @(Remove-AndonCodexData -HookScript (Join-Path $root 'andon-codex-hook.ps1') -DataDir $Data -HooksPath $Hooks)) { if ($line -isnot [string]) { return "not a line: $($line.GetType().Name)" }; $n++ }; return $n }
+    Assert-Equal (& $loop (Join-Path $unTmp 'no-hooks.json') (Join-Path $unTmp 'no-data')) 0 'Uninstalling goes on when there is nothing to remove'
+    [IO.File]::WriteAllText($hp, $userHooks)
+    Set-AndonCodexHooks -Enabled $true -Path $hp -Command $hookCmd
+    New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+    Assert-Equal (& $loop $hp $dataDir) 2 'Each thing that was removed is a line of its own'
     [IO.File]::WriteAllText($hp, $around)
     $lines = Remove-AndonCodexData -HookScript (Join-Path $root 'andon-codex-hook.ps1') -DataDir $dataDir -HooksPath $hp
     Assert-True (@($lines | Where-Object { $_.StartsWith('注意:') -and $_.Contains('Stop、PostToolUse') -and $_.Contains('/hooks') }).Count -eq 1) 'アンインストールで、後ろの hook が詰まるときは、信頼し直すよう知らせる'
@@ -6154,12 +6199,36 @@ Assert-Equal "$(Get-StatusColumnWidth 'ja')|$((Get-DefaultClientSize -Vertical $
 $columnFont = New-Object System.Drawing.Font('Yu Gothic UI', 12, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)   # 9 pt at 96 dpi
 try {
     if ($columnFont.Name -ceq 'Yu Gothic UI') {
-        $widest = (@('Needs permission (seen)', 'Ignored (needs permission)', 'Permission requested (seen)', 'Shell running') | ForEach-Object { [System.Windows.Forms.TextRenderer]::MeasureText($_, $columnFont).Width } | Measure-Object -Maximum).Maximum
-        Assert-True ($widest + 6 -le (Get-StatusColumnWidth 'en')) "The common English statuses fit in the column ($widest px)"
+        $measure = { param($Text, $Font) [System.Windows.Forms.TextRenderer]::MeasureText($Text, $Font).Width }
+        $columnStates = foreach ($c in $englishCases) {
+            if ($c[1] -ceq 'odd') { continue }
+            foreach ($how in 'new', 'seen', 'ignored') {
+                $e = & $englishEntry $c[0]
+                if ($how -ceq 'seen') { Set-EntrySeen $e }
+                if ($how -ceq 'ignored') { $e.Ignored = $true }
+                Get-StatusLabel $e 'en'
+            }
+        }
+        Assert-True (@($columnStates) -ccontains 'Ignored (permission requested)') 'The longest status is among the ones to measure'
+        $widest = (@($columnStates) | ForEach-Object { & $measure $_ $columnFont } | Measure-Object -Maximum).Maximum
+        Assert-True ($widest + 6 -le (Get-StatusColumnWidth 'en')) "Every English status fits in the column ($widest px)"
+        Assert-True ((& $measure (Get-AndonText 'window.noClaude' -Language 'en') $columnFont) -le (& $measure (Get-AndonText 'window.refreshed' '00:00:00' 'en') $columnFont)) 'Without Claude Code, the text at the top is not longer than the time that is usually there'
+        $counterFont = New-Object System.Drawing.Font('Yu Gothic UI', (11 * 96 / 72), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+        try {
+            $cut = foreach ($language in 'ja', 'en') {
+                $left = & $measure (Get-AndonText 'window.countPermission' 12 $language) $counterFont
+                $right = & $measure (Get-AndonText 'window.countDone' 12 $language) $counterFont
+                foreach ($width in 235, 250, 260, 300) { $split = Get-CounterSplit -Width $width -Left $left -Right ($right + 1); if ($split -lt $left -or $width - $split - 1 -lt $right) { "$language $width" } }
+            }
+            Assert-Equal (@($cut) -join ',') '' 'The numbers above the vertical list fit in a narrow window too'
+        }
+        finally { $counterFont.Dispose() }
     }
     else { Write-Host '[SKIP] Yu Gothic UI is not installed' }
 }
 finally { $columnFont.Dispose() }
+Assert-Equal "$(Get-CounterSplit -Width 300 -Left 77 -Right 52)|$(Get-CounterSplit -Width 250 -Left 148 -Right 85)|$(Get-CounterSplit -Width 200 -Left 148 -Right 85)" '165|148|115' 'The left number gets 55%, more if it needs more, and only what the right one can spare'
+Assert-True ($andonText -match '\$summaryPanel\.Add_Resize\(\{ Update-CounterLayout \}\)' -and (Get-AndonFunctionText 'Update-ListView') -match '(?s)window\.countDone.{0,80}?Update-CounterLayout') 'The space is divided again when the width or the numbers change'
 $enNow = [datetime]'2026-01-02T03:04:05'
 $script:AndonLanguage = 'en'
 try {
@@ -6214,7 +6283,7 @@ try {
         $langSeen += & $langLine
     }
     $langJa = '常に手前|すべて既読|状態|表示|更新 01:02:03|80'
-    $langEn = "$(Get-AndonText 'window.alwaysOnTop' -Language 'en')|$(Get-AndonText 'window.markAllRead' -Language 'en')|Status|View|Checked 01:02:03|160"
+    $langEn = "$(Get-AndonText 'window.alwaysOnTop' -Language 'en')|$(Get-AndonText 'window.markAllRead' -Language 'en')|Status|View|Checked 01:02:03|180"
     Assert-Equal ($langSeen -join ' ') (@($langJa, $langJa, $langEn, $langEn, $langJa) -join ' ') 'Choosing a language changes the texts at once, and back'
     Assert-Equal "$($langChanged.List)|$($langChanged.Update)" '2|update.menu 9.8.7 True' 'The list and the update button are written again only when the language changes'
 }
@@ -6250,6 +6319,13 @@ try {
         (@(& $shellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $encoded 2>$null) -join '|').Trim()
     }
     Assert-Equal (& $probe ". '$noText\andon.ps1'`n""`$(`$script:TextLoaded),`$(Get-AndonText 'window.refreshed' '01:02'),`$(Get-AndonText 'menu.exit')""") 'False,window.refreshed 01:02,menu.exit' 'andon can still be loaded, and shows the keys'
+    Assert-Equal (& $probe ". '$noText\andon.ps1'`n""`$(Format-LimitTime -At ([datetime]'2026-01-05T11:00:00') -Now ([datetime]'2026-01-02')),`$(Get-AndonText 'list.separator')|""") 'Jan 5 11:00,, |' 'Dates and lists are still readable without the table'
+    # The questions before turning something on say what will happen. Without the texts they cannot, so the answer is no. The update still asks, because it brings the file back
+    $confirmText = Get-AndonFunctionText 'Confirm-AndonAction'
+    $confirmBody = "`$shown = @()`nfunction Show-AndonMessage { param(`$Text) `$script:shown += `$Text }`nfunction New-AndonDialog { throw 'asked' }`n$confirmText`n"
+    Assert-Equal (& $probe ". '$noText\andon.ps1'`n$confirmBody""`$(Confirm-AndonAction -Text 'x'),`$(`$shown.Count),`$(try { Confirm-AndonAction -Text 'x' -WithoutText } catch { `$_.Exception.Message })""") 'False,1,asked' 'Nothing is turned on without its explanation'
+    Assert-Equal (& $probe ". '$root\andon.ps1'`n$confirmBody""`$(try { Confirm-AndonAction -Text 'x' } catch { `$_.Exception.Message }),`$(`$shown.Count)""") 'asked,0' 'With the texts, the question is asked'
+    Assert-Equal ([regex]::Matches($andonText, '-WithoutText\b').Count) 1 'Only the update asks without the texts'
     Assert-Equal (& $probe ". '$noText\install.ps1'`n""`$(`$script:InstallTextLoaded),`$(Get-AndonText 'install.note')""") 'False,install.note' 'The installer can still be loaded, so that andon can be uninstalled'
     Assert-Equal (& $probe ". '$noText\andon-claude-hook.ps1'`n. '$noText\andon-codex-hook.ps1'`n""`$(Get-AndonClaudeHookText 'hook.eventNotArray' 'x'),`$(Get-AndonCodexHookText 'hook.rootNotObject' 'y')""") 'hook.eventNotArray x,hook.rootNotObject y' 'The hooks work without the table of texts'
     # The installer explains Constrained Language Mode, so the table must load there. PowerShell 7 allows more types in this mode, so 5.1 is the stricter check

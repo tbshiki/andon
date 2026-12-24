@@ -136,7 +136,8 @@ $script:AndonRepository = 'tbshiki/andon'
 # Keeping the states (the part that does not depend on the GUI; it can be dot-sourced and tested alone)
 # ---------------------------------------------------------------------------
 
-# The text to show, in Japanese and English (andon-text.ps1). Without the file, andon still runs and shows the keys
+# The text to show, in Japanese and English (andon-text.ps1). Without the file, andon still runs and shows the keys.
+# The keys that are used as formats have values here too, because a key as a date format would show nonsense
 $script:TextLoaded = $false
 try {
     . (Join-Path $PSScriptRoot 'andon-text.ps1')
@@ -145,7 +146,12 @@ try {
 catch {
     $script:AndonLanguage = 'en'
     $script:AndonLanguageChoices = @('System', 'Japanese', 'English')
-    function Get-AndonText { param([string]$Key, [object[]]$Values = @(), [string]$Language) return (@($Key) + @($Values)) -join ' ' }
+    $script:FallbackFormats = @{ 'time.dateFormat' = 'MMM d HH:mm'; 'time.fullFormat' = 'yyyy-MM-dd HH:mm:ss'; 'list.separator' = ', ' }
+    function Get-AndonText {
+        param([string]$Key, [object[]]$Values = @(), [string]$Language)
+        if ($script:FallbackFormats.ContainsKey($Key)) { return $script:FallbackFormats[$Key] }
+        return (@($Key) + @($Values)) -join ' '
+    }
     function Get-WindowsUILanguage { return '' }
     function Resolve-AndonLanguage { return 'en' }
 }
@@ -2194,8 +2200,16 @@ function Test-VerticalLayout {
 function Get-StatusColumnWidth {
     <# The width of the Status column in the table layout, at 96 dpi. English labels are longer #>
     param([string]$Language = $script:AndonLanguage)
-    if ($Language -ceq 'en') { return 160 }
+    if ($Language -ceq 'en') { return 180 }
     return 80
+}
+
+function Get-CounterSplit {
+    <# The width of the left counter (permissions) above the vertical list: 55% of the width, or more if its text needs more and the right one (finished) can spare it.
+       $Left and $Right are the widths of the texts #>
+    param([int]$Width, [int]$Left, [int]$Right)
+    $share = [int]($Width * 0.55)
+    return [Math]::Max($share, [Math]::Min($Left, $Width - $Right))
 }
 
 function Get-DefaultClientSize {
@@ -5567,7 +5581,12 @@ $summaryPanel.Controls.Add($divider)
 $divider.BringToFront()
 $doneLabel.Dock = 'Fill'
 $doneLabel.BringToFront()
-$summaryPanel.Add_Resize({ $approvalLabel.Width = [int]($summaryPanel.ClientSize.Width * 0.55) })
+function Update-CounterLayout {
+    <# Divides the width between the two counters. Called when the width or the numbers change #>
+    $widths = foreach ($counter in $approvalLabel, $doneLabel) { [System.Windows.Forms.TextRenderer]::MeasureText($counter.Text, $counter.Font).Width }
+    $approvalLabel.Width = Get-CounterSplit -Width $summaryPanel.ClientSize.Width -Left $widths[0] -Right ($widths[1] + $divider.Width)
+}
+$summaryPanel.Add_Resize({ Update-CounterLayout })
 $form.Controls.Add($summaryPanel)
 $form.Controls.Add($panel)
 $form.Controls.Add($limitPanel)
@@ -6414,6 +6433,7 @@ function Update-ListView {
     $summary = Get-ActionSummary $entries
     $approvalLabel.Text = Get-AndonText 'window.countPermission' $summary.Approval
     $doneLabel.Text = Get-AndonText 'window.countDone' $summary.Done
+    try { Update-CounterLayout } catch { }   # Show the list even if this fails
     $neutral = if ($script:Palette.Name -eq 'Dark') { [Drawing.Color]::White } else { [Drawing.Color]::Black }
     $approvalLabel.ForeColor = if ($summary.Approval) { Get-AccentColor 'approval' } else { $neutral }
     $doneLabel.ForeColor = if ($summary.Done) { Get-AccentColor 'done' } else { $neutral }
@@ -6662,8 +6682,14 @@ function New-AndonDialog {
 }
 
 function Confirm-AndonAction {
-    <# Shows a question, and returns $true if $Yes was chosen. Esc and X are $false #>
-    param([string]$Text, [string]$Title = 'andon', [string]$Yes = (Get-AndonText 'dialog.yes'), [string]$No = (Get-AndonText 'dialog.no'), [switch]$DefaultNo)
+    <# Shows a question, and returns $true if $Yes was chosen. Esc and X are $false.
+       Without andon-text.ps1, the question could not say what would happen, so it is not asked and the answer is $false.
+       $WithoutText asks even then (for the update, which brings the file back) #>
+    param([string]$Text, [string]$Title = 'andon', [string]$Yes = (Get-AndonText 'dialog.yes'), [string]$No = (Get-AndonText 'dialog.no'), [switch]$DefaultNo, [switch]$WithoutText)
+    if (-not $script:TextLoaded -and -not $WithoutText) {
+        Show-AndonMessage -Text 'andon-text.ps1 was not found, so andon cannot explain this option. Install andon again to use it.'
+        return $false
+    }
     $dlg = New-AndonDialog -Title $Title -Text $Text -Yes $Yes -No $No -DefaultNo:$DefaultNo
     try { return ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::Yes) }
     finally { $dlg.Dispose() }
@@ -6681,7 +6707,7 @@ function Confirm-AndonUpdate {
     <# Asks whether to update to the new version. $true for "Update". Enter means "Update", and Esc means "Not now" #>
     param($Info)
     return Confirm-AndonAction -Title (Get-AndonText 'update.title') -Text (Get-UpdatePrompt -Version $Info.Version -CurrentVersion $script:AndonVersion) `
-        -Yes (Get-AndonText 'update.yes') -No (Get-AndonText 'update.no')
+        -Yes (Get-AndonText 'update.yes') -No (Get-AndonText 'update.no') -WithoutText
 }
 
 $script:Confirming = $false

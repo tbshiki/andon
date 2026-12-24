@@ -93,7 +93,7 @@ Check **Show on a USB device** in andon's tray menu. The list appears on the Cor
 ### Troubleshooting
 
 - **The CoreS3 keeps waiting for a connection:** look at `%LOCALAPPDATA%\andon\device\bridge.log`. A line that starts with `Connected:`, such as `Connected: COM6 (cores3)`, means that the bridge found it.
-- **The log says that the device did not identify itself :** press the RST button on the CoreS3 briefly. Unplugging the cable is not enough when it runs on its battery.
+- **The log says that the device did not identify itself:** press the RST button on the CoreS3 briefly. Unplugging the cable is not enough when it runs on its battery.
 - **The screen is black, or nothing changes:** errors are not shown on the screen. Uncheck **Show on a USB device**, then run this to see the error on the PC:
 
   ```powershell
