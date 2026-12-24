@@ -66,25 +66,27 @@ jobs:
           $zip = New-AndonPackage -SourceDir . -OutDir $env:RUNNER_TEMP -Version $env:VERSION
           Get-FileHash -Algorithm SHA256 -LiteralPath $zip | Format-List Algorithm, Hash, Path
           $notes = @'
-          ## アップデート
+          > andon's window, menus, and notifications are in Japanese only in this version. Text that andon shows on screen is quoted as it appears, followed by an English translation.
 
-          andon（0.1.1 から）が動いていれば、andon が新しいバージョンを知らせます。通知をクリックするか、トレイのメニューの「アップデート（v{version}）」を選び、「アップデートする」を選ぶと、新しいバージョンにアップデートされます。ここから落とす必要はありません。
+          ## Update
 
-          ## インストール・アップデート（初めてインストールするとき、0.1.0 からアップデートするとき）
+          If andon (0.1.1 or later) is running, it tells you about the new version. Click the notification, or choose 「アップデート（v{version}）」 ("Update (v{version})") from the tray menu, then choose 「アップデートする」 ("Update") to update to the new version. You don't need to download anything from this page.
 
-          1. 下の Assets から `andon-{version}.zip` を落とします。
-          2. zip を右クリックして「すべて展開」を選び、展開します。
-          3. 展開したフォルダの `install.cmd` をダブルクリックします。「開いているファイル - セキュリティの警告」が出たら、「実行」を押します。
+          ## Install or update (first install, or updating from 0.1.0)
 
-          PowerShell からインストール・アップデートするときは、次を実行します。
+          1. Download `andon-{version}.zip` from Assets below.
+          2. Right-click the zip, choose "Extract All", and extract it.
+          3. Double-click `install.cmd` in the extracted folder. If an "Open File - Security Warning" dialog appears, click "Run".
+
+          To install or update from PowerShell, run:
 
           ```powershell
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<展開したフォルダ>\install.ps1"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<extracted folder>\install.ps1"
           ```
 
-          アンインストールと、動かないときのことは [README](https://github.com/tbshiki/andon/blob/v{version}/README.md#インストール) にあります。
+          For uninstalling and troubleshooting, see [Installing andon](https://github.com/tbshiki/andon/blob/v{version}/docs/install.md#uninstall).
 
-          ## 落とした zip を確かめる
+          ## Verify the downloaded zip
 
           ```powershell
           gh release verify-asset v{version} .\andon-{version}.zip -R tbshiki/andon
