@@ -5730,7 +5730,10 @@ function Show-VerticalItem {
             $back = [Drawing.Color]::FromArgb(($back.R + 12), ($back.G + 12), ($back.B + 12))
             $secondary = [Drawing.Color]::FromArgb(181,187,196)
         }
-        else { $back = [Drawing.Color]::FromArgb(($back.R - 14), ($back.G - 14), ($back.B - 14)) }
+        else {
+            # ライトの待機の地色は Windows の色。ハイコントラストの黒では引けないので、0 で止める（例外になると、行が消える）
+            $back = [Drawing.Color]::FromArgb([Math]::Max(0, $back.R - 14), [Math]::Max(0, $back.G - 14), [Math]::Max(0, $back.B - 14))
+        }
     }
     $brush = New-Object System.Drawing.SolidBrush($back)
     $pen = New-Object System.Drawing.Pen((ConvertTo-ThemeColor $p.RowLine))
@@ -6125,6 +6128,14 @@ function Update-LimitLayout {
         })
     $left = $gap + $nameWidth + $gap
     if ($script:Vertical) {
+        # いつの値か（「（10:00 時点）」）は、残り時間の幅には入らないので、別の行にする
+        foreach ($row in $rows) {
+            $last = $row.Items[-1]
+            if ($last.Rest -and -not $last.Timed) {
+                $row.Items += [pscustomobject]@{ Segment = [pscustomobject]@{ Text = $last.Rest; Used = $null }; Level = 0; Rest = '' }
+                $last.Rest = ''
+            }
+        }
         $count = 0
         foreach ($row in $rows) { $count += $row.Items.Count }
         $script:LimitLayout = [pscustomobject]@{

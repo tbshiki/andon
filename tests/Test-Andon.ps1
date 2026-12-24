@@ -5919,10 +5919,42 @@ try {
         Assert-True ($usedPixel -ne $bmp.GetPixel($mid, 13).ToArgb()) '6% と残量 94% でバー中央の色が変わる'
     }
     finally { $g.Dispose(); $bmp.Dispose() }
+    # 取れなくなったら、いつの値かを、省略されない幅の行に出す（モデル別の枠の残り時間の幅では「（10:0…」になる）
+    $a.Failures = 1
+    Update-LimitLayout -Width 273
+    $staleItems = $script:LimitLayout.Rows[0].Items
+    Assert-Equal "$($staleItems.Count)|$($staleItems[2].Segment.Label)|$($staleItems[2].Rest)|$($staleItems[3].Segment.Text -match '^（.+ 時点）\z')|$($limitPanel.Height)" '4|Fable||True|106' '縦表示では、いつの値かを、モデル別の枠の下の行に出す'
+    Assert-Equal (Get-LimitKeyAt ([Drawing.Point]::new(10, 82))) '#limit:claude' 'いつの値かの行も Claude'
+    $a.Failures = 0
+
+    # 縦の一覧の行を、待機の地色が白のときと黒（ハイコントラスト）のときに描く。描く途中の例外は、画面では握りつぶされて行が消える
+    foreach ($fn in 'Show-StatusBadge', 'Show-VerticalItem') { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
+    $script:Palette = Get-ThemePalette -Theme 'Light'
+    $script:VerticalLine = 17; $script:VerticalPadding = 3; $script:VerticalGap = 8; $script:VerticalHot = 0
+    $boldFont = New-Object System.Drawing.Font($limitPanel.Font, [System.Drawing.FontStyle]::Bold)
+    $script:State = @{ '1' = [pscustomobject]@{ Key = '1'; Status = 'idle'; Unread = $false } }
+    $cells = @('待機', '3分', 'proj', 'proj', 'Claude' | ForEach-Object { [pscustomobject]@{ Text = $_ } })
+    $row = [pscustomobject]@{ Tag = '1'; Text = '待機'; Font = $limitPanel.Font; Selected = $false; SubItems = $cells }
+    foreach ($ground in 'White', 'Black') {
+        $lvV = [pscustomobject]@{ BackColor = [Drawing.Color]::$ground; ForeColor = [Drawing.Color]::Gray; Focused = $false; Font = $limitPanel.Font; ClientSize = [Drawing.Size]::new(273, 57) }
+        $bmp = [Drawing.Bitmap]::new(273, 57)
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $drawn = ''
+        try {
+            $g.Clear([Drawing.Color]::Magenta)
+            Show-VerticalItem -DrawArgs ([pscustomobject]@{ Item = $row; Graphics = $g; ItemIndex = 0; Bounds = [Drawing.Rectangle]::new(0, 0, 273, 57) })
+            $p = $bmp.GetPixel(1, 1)
+            $drawn = "$($p.R),$($p.G),$($p.B)"
+        }
+        catch { $drawn = $_.Exception.Message }
+        finally { $g.Dispose(); $bmp.Dispose() }
+        Assert-Equal $drawn $(if ($ground -eq 'White') { '241,241,241' } else { '0,0,0' }) "マウスを乗せた待機の行を描ける（地色が $ground）"
+    }
+    $boldFont.Dispose()
 }
 finally {
     $script:Vertical = $false
-    foreach ($fn in 'Get-AccentColor', 'Show-CompactLimits') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
+    foreach ($fn in 'Get-AccentColor', 'Show-CompactLimits', 'Show-StatusBadge', 'Show-VerticalItem') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
     $limitPanel.Dispose()
     foreach ($fn in 'ConvertTo-ThemeColor', 'Get-LimitKeyAt', 'Update-LimitLayout', 'Show-LimitRows') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
     $script:LimitStates = @()
