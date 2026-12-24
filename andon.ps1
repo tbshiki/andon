@@ -5687,17 +5687,15 @@ function Show-VerticalItem {
     $symbol = @('!', '✓', '▷', 'Ⅱ', '×')[$rank]
     if ($rank -eq 2 -and $entry.Status -eq 'shell') { $symbol = '>_' }
     if ($rank -eq 0 -and $entry.WaitingFor -eq 'input needed') { $symbol = '?' }
-    # 許可待ちは確認前後とも横表示と同じ赤系の背景とホバー色を使う。
-    $permissionStyle = $null
-    if ($rank -eq 0 -and $entry.Status -eq 'waiting' -and $entry.WaitingFor -in 'approval', 'permission prompt') {
-        $permissionStyle = Get-RowStyle -Palette $p -Entry $entry
+    # 待ちとエラーは、確認前後とも横表示と同じ赤系の背景とホバー色を使う（D-268）。
+    $askStyle = $null
+    if ($rank -eq 0) {
+        $askStyle = Get-RowStyle -Palette $p -Entry $entry
         if (Test-EntrySeen $entry) { $kind = 'seenApproval' }
     }
-    elseif (Test-EntrySeen $entry) { $kind = 'idle' }
     # 縦表示では淡い背景で状態を区別し、待機と無視は一覧の地色を残す。
     $dark = $p.Name -eq 'Dark'
     $back = switch ($kind) {
-        'approval' { if ($dark) { [Drawing.Color]::FromArgb(60,35,36) } else { [Drawing.Color]::MistyRose } }
         'done'     { if ($dark) { [Drawing.Color]::FromArgb(52,45,25) } else { [Drawing.Color]::FromArgb(255,246,207) } }
         'busy' {
             if ($entry.Status -eq 'shell') {
@@ -5708,7 +5706,7 @@ function Show-VerticalItem {
         }
         default { $lvV.BackColor }
     }
-    if ($permissionStyle) { $back = ConvertTo-ThemeColor $permissionStyle.Back }
+    if ($askStyle) { $back = ConvertTo-ThemeColor $askStyle.Back }
     $fore = $lvV.ForeColor
     $iconColor = Get-AccentColor $kind
     # 状態、セッション名、フォルダの順にコントラストを下げる。
@@ -5722,8 +5720,8 @@ function Show-VerticalItem {
     }
     elseif ($DrawArgs.ItemIndex -eq $script:VerticalHot) {
         # マウスを乗せても状態の色を保つ。
-        if ($permissionStyle) {
-            $back = ConvertTo-ThemeColor $permissionStyle.Hover
+        if ($askStyle) {
+            $back = ConvertTo-ThemeColor $askStyle.Hover
             if ($dark) { $secondary = [Drawing.Color]::FromArgb(210,205,205) }
         }
         elseif ($dark) {

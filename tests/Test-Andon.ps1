@@ -5950,6 +5950,34 @@ try {
         finally { $g.Dispose(); $bmp.Dispose() }
         Assert-Equal $drawn $(if ($ground -eq 'White') { '241,241,241' } else { '0,0,0' }) "マウスを乗せた待機の行を描ける（地色が $ground）"
     }
+    # 待ちとエラーの行は、横の一覧と同じ赤にする。確認したら薄い赤で、待機の色にはしない（D-268）
+    foreach ($theme in 'Light', 'Dark') {
+        $script:Palette = Get-ThemePalette -Theme $theme
+        $lvV = [pscustomobject]@{ BackColor = [Drawing.Color]::White; ForeColor = [Drawing.Color]::Gray; Focused = $false; Font = $limitPanel.Font; ClientSize = [Drawing.Size]::new(273, 57) }
+        foreach ($case in @(@('許可待ち', 'interactive', 'waiting', 'permission prompt'), @('質問待ち', 'interactive', 'waiting', 'input needed'), @('待ち', 'interactive', 'waiting', ''), @('エラー', 'codex', 'error', ''))) {
+            $colors = @()
+            foreach ($seen in $false, $true) {
+                $asking = [pscustomobject]@{ Key = '1'; Kind = $case[1]; Status = $case[2]; WaitingFor = $case[3]; Unread = $true; Since = $t0; Seen = $null; Ignored = $false }
+                if ($seen) { Set-EntrySeen $asking }
+                $script:State = @{ '1' = $asking }
+                foreach ($hot in -1, 0) {
+                    $script:VerticalHot = $hot
+                    $bmp = [Drawing.Bitmap]::new(273, 57)
+                    $g = [Drawing.Graphics]::FromImage($bmp)
+                    try {
+                        Show-VerticalItem -DrawArgs ([pscustomobject]@{ Item = $row; Graphics = $g; ItemIndex = 0; Bounds = [Drawing.Rectangle]::new(0, 0, 273, 57) })
+                        $p = $bmp.GetPixel(1, 1)
+                        $colors += "$($p.R),$($p.G),$($p.B)"
+                    }
+                    finally { $g.Dispose(); $bmp.Dispose() }
+                }
+            }
+            $ask = $script:Palette.Rows[0]
+            $askSeen = $script:Palette.Rows['seen']
+            $expected = (($ask.Back -join ','), ($ask.Hover -join ','), ($askSeen.Back -join ','), ($askSeen.Hover -join ',')) -join '|'
+            Assert-Equal ($colors -join '|') $expected "縦の一覧の $($case[0]) は、確認前もあとも、横の一覧と同じ赤（$theme）"
+        }
+    }
     $boldFont.Dispose()
 }
 finally {
