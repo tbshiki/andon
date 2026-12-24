@@ -151,7 +151,7 @@ function Remove-AndonCodexData {
         }
         catch { $lines += Get-AndonText 'install.folderLeft' $DataDir }
     }
-    return , $lines
+    return $lines   # not ", $lines": the caller puts this in @( ), and would get one line that is an array
 }
 
 function Get-AndonLayout {

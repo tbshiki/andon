@@ -3573,6 +3573,29 @@ try {
     $hj = ConvertFrom-Json (Read-AndonCodexHooksFile -Path $hp)
     Assert-Equal "$(Test-AndonCodexHooks (Read-AndonCodexHooksFile -Path $hp))|$(Get-HooksField $hj 'PreToolUse')" 'False|python3 check.py' 'アンインストールで andon の hook だけを消し、ほかの hook は残す'
     Assert-Equal "$(Test-Path -LiteralPath $dataDir)|$(@($lines).Count)" 'False|2' 'アンインストールで記録のフォルダを消し、消したものを知らせる'
+Write-Host '== @( ) around a function that returns its list with "return ,"'
+# Such a list stays one item in @( ), so a loop over it gets the list instead of the items
+$listFunctions = @{}
+$wrapped = New-Object System.Collections.Generic.List[string]
+$scriptAsts = [ordered]@{}
+foreach ($scriptName in 'andon.ps1', 'install.ps1', 'andon-codex-hook.ps1', 'andon-claude-hook.ps1', 'andon-device-bridge.ps1') {
+    $scriptAsts[$scriptName] = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $scriptName), [ref]$null, [ref]$null)
+    foreach ($fn in $scriptAsts[$scriptName].FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        if (@($fn.FindAll({ param($n) $n -is [System.Management.Automation.Language.ReturnStatementAst] -and $n.Pipeline -and $n.Pipeline.Extent.Text.StartsWith(',') }, $true)).Count) { $listFunctions[$fn.Name] = $true }
+    }
+}
+foreach ($scriptName in $scriptAsts.Keys) {
+    foreach ($array in $scriptAsts[$scriptName].FindAll({ param($n) $n -is [System.Management.Automation.Language.ArrayExpressionAst] }, $true)) {
+        foreach ($statement in $array.SubExpression.Statements) {
+            if ($statement -isnot [System.Management.Automation.Language.PipelineAst] -or $statement.PipelineElements.Count -ne 1) { continue }
+            $command = $statement.PipelineElements[0]
+            if ($command -is [System.Management.Automation.Language.CommandAst] -and $listFunctions.ContainsKey([string]$command.GetCommandName())) { $wrapped.Add("${scriptName}:$($command.Extent.StartLineNumber) $($command.GetCommandName())") }
+        }
+    }
+}
+Assert-True ($listFunctions.Count -ge 5) 'The functions that return their list with a comma are found'
+Assert-Equal ($wrapped -join ' | ') '' 'None of them is called inside @( )'
+
     $lines = Remove-AndonCodexData -HookScript (Join-Path $root 'andon-codex-hook.ps1') -DataDir $dataDir -HooksPath $hp
     Assert-Equal @($lines).Count 0 '消すものがなければ、何も知らせない'
     [IO.File]::WriteAllText($hp, $around)
@@ -3590,6 +3613,13 @@ finally { Remove-Item -LiteralPath $unTmp -Recurse -Force -ErrorAction SilentlyC
 Write-Host '== Codex の hook（andon-codex-hook.ps1）: 記録を書く'
 # From here on, do not touch the mutex of the running andon and hooks (Remove-AndonCodexData above loads the hook script again and resets the name)
 $script:AndonCodexLockName = 'Local\andon-codex-test-' + [guid]::NewGuid().ToString('N')
+    # The installer goes through the lines in this form. Uninstalling failed when there was nothing to remove, because the one "line" was an empty array (0.3.0 to 0.6.1)
+    $loop = { param($Hooks, $Data) $n = 0; foreach ($line in @(Remove-AndonCodexData -HookScript (Join-Path $root 'andon-codex-hook.ps1') -DataDir $Data -HooksPath $Hooks)) { if ($line -isnot [string]) { return "not a line: $($line.GetType().Name)" }; $n++ }; return $n }
+    Assert-Equal (& $loop (Join-Path $unTmp 'no-hooks.json') (Join-Path $unTmp 'no-data')) 0 'Uninstalling goes on when there is nothing to remove'
+    [IO.File]::WriteAllText($hp, $userHooks)
+    Set-AndonCodexHooks -Enabled $true -Path $hp -Command $hookCmd
+    New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+    Assert-Equal (& $loop $hp $dataDir) 2 'Each thing that was removed is a line of its own'
 $stateTmp = Join-Path ([IO.Path]::GetTempPath()) ('andon-codex-' + [guid]::NewGuid().ToString('N'))
 try {
     $lookups = @{ Count = 0 }

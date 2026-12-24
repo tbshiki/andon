@@ -73,6 +73,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Progr
 
 If it fails, the console shows why. When you started it from "Installed apps", the console stays open until you press Enter.
 
+In andon 0.3.0 to 0.6.1, uninstalling could stop with `Failed:` and a message about `StartsWith`. This happened on PCs where the Codex sessions, the compaction option, and the USB device had never been turned on. By then only `%LOCALAPPDATA%\Programs\andon` is left, so delete that folder by hand. To avoid it, update to 0.7.0 or later before you uninstall.
+
 Both exit the running andon and remove:
 
 - the `andon` shortcuts in the Start menu and Startup
