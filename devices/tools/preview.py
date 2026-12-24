@@ -4,7 +4,11 @@
 使い方: python devices/tools/preview.py [出力先のフォルダ]（既定は devices/out/）
 Pillow が要る（pip install pillow）。実機の写真ではない。
 """
+import argparse
+import json
+import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # devices/
@@ -57,28 +61,42 @@ def sample_state(now):
         ("d6", 3, "3", "待機", "Codex", "6 行目", "C:\\Users\\you\\src\\sixth", 7200),
     ]
     return {
-        "now": now, "alert": "waiting", "pending": 1,
+        "now": now, "alert": "waiting", "pending": 2,
         "rows": [{"key": k, "rank": r, "style": s, "label": lab, "agent": a, "name": n, "folder": f, "since": now - ago}
                  for (k, r, s, lab, a, n, f, ago) in rows],
     }
 
 
-def render(kind, w, h, muted=False):
+def render(kind, w, h, muted=False, state=None):
     gfx = FakeGfx(w, h)
     scr = Screen(gfx, JaFont(str(FONTS / "ja16.bin")), JaFont(str(FONTS / "ja24.bin")), w, h)
     if kind == "waiting":
         scr.waiting(("up 20s rx 664", "draw 85ms cv 1 %dx%d" % (w, h)))
     else:
         st = State()
-        now = 1800000000
-        st.apply(sample_state(now), 0)
+        now = int(time.time()) if state is not None else 1800000000
+        st.apply(state if state is not None else sample_state(now), 0)
         scr.list(st, muted, now, blink_on=False)
     return gfx
 
 
 def main():
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "out"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", nargs="?", type=Path, default=ROOT / "out")
+    parser.add_argument("--current", action="store_true", help="現在の一覧を横向きの PNG に保存")
+    args = parser.parse_args()
+    out = args.out
     out.mkdir(parents=True, exist_ok=True)
+    if args.current:
+        try:
+            source = Path(os.environ["LOCALAPPDATA"]) / "andon" / "device" / "state.json"
+            state = json.loads(source.read_text(encoding="utf-8-sig"))
+        except (KeyError, OSError, ValueError):
+            parser.error("一覧を読めません。andon の「外部デバイスに表示する」を確認してください。")
+        path = out / "current.png"
+        render("list", 320, 240, state=state).img.save(path)
+        print(path)
+        return
     for name, kind, w, h, muted in (
         ("list-landscape", "list", 320, 240, False),
         ("list-landscape-muted", "list", 320, 240, True),

@@ -5756,10 +5756,12 @@ function Show-VerticalItem {
         if ($agent) {
             $agentWidth = [System.Windows.Forms.TextRenderer]::MeasureText($g, $agent, $lvV.Font, $unbounded, $flags).Width
         }
-        $size = $script:VerticalLine
+        $size = $script:VerticalLine + [int](2 * $scale)
         $margin = $script:VerticalPadding + [int](2 * $scale)
-        $inset = $size + $margin + $script:VerticalPadding
-        $badge = [Drawing.Rectangle]::new($rect.Left + $margin, $rect.Top + $margin, $size, $size)
+        # 文字の左余白は Get-VerticalItemLayout でも加える。文字の描画時に空く分を補うため、アイコンだけ右に 1px 寄せる。
+        $inset = $size + 2 * $margin - $script:VerticalPadding
+        $badgeTop = $rect.Top + [int][Math]::Floor(($rect.Height - $size) / 2)
+        $badge = [Drawing.Rectangle]::new($rect.Left + $margin + 1, $badgeTop, $size, $size)
         Show-StatusBadge $g $badge $iconColor $symbol
         $layout = Get-VerticalItemLayout -Left ($rect.Left + $inset) -Top $rect.Top -Width ($rect.Width - $inset) -LineHeight $script:VerticalLine `
             -Padding $script:VerticalPadding -ElapsedWidth $elapsedWidth -Gap $script:VerticalGap -AgentWidth $agentWidth

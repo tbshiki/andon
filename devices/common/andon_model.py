@@ -36,15 +36,15 @@ def row_colors(style):
     if style == "0":  # 待ち（許可待ち・質問待ち）
         return (110, 38, 38), (255, 255, 255), True
     if style == "1":  # 完了
-        return (105, 85, 20), (255, 255, 255), True
+        return (52, 45, 25), (255, 255, 255), True
     if style == "2":  # 実行中
-        return (30, 64, 38), (235, 235, 235), False
+        return (23, 46, 31), (235, 235, 235), True
     if style == "shell":  # シェル実行中
-        return (64, 93, 71), (235, 235, 235), False
+        return (34, 45, 42), (235, 235, 235), True
     if style == "seen":  # 確認した待ち・エラー（まだ答えていない）
         return (68, 32, 32), (235, 235, 235), False
     # 無視した待ち・エラー（"ignored"）は、待機と同じ色
-    return (25, 25, 25), (140, 140, 140), False  # 待機
+    return (25, 25, 25), (235, 235, 235), False  # 待機
 
 
 def header_style(alert, pending):
