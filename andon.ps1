@@ -47,8 +47,8 @@
       種類で決める。通知は変えない（題で分かる）。
     - Claude Code が自動で付けた「claude-a1」のような名前（英数字のない、日本語だけなどのフォルダで動かしたときに付く）は、一覧と通知で、
       作業フォルダの名前に置き換えて出す。
-    - トレイのメニューの「縦表示」で、1 件を 3 段（上の段に状態と経過、中の段にセッション名と印、下の段にフォルダ）で出す一覧に切り替える。
-      縦に細長いウィンドウ向け。フォルダが入りきらなければ、途中を「…」で省略して最後のフォルダ名を残す。選んだものも同じ場所に覚える。
+    - 初めは縦表示で、1 件を 3 段（上の段に状態と経過、中の段にセッション名と印、下の段にフォルダ）で出す。フォルダが入りきらなければ、
+      途中を「…」で省略して最後のフォルダ名を残す。トレイのメニューの「横並び」で、列に分けた横の一覧に切り替える。選んだものも同じ場所に覚える。
       切り替えても、ウィンドウの位置と大きさは変えない。
     - 一覧の行（横の一覧でも、縦表示でも）にマウスを乗せて止めると、その行の中身（状態と経過、印とセッション名、フォルダ）を、
       省略せずに小さな窓で出す。マウスを行から外すか、クリックすると消す。乗せたままでも、10 秒で消す。窓は、出しても前面のウィンドウを変えず、マウスを受けない。
@@ -2153,6 +2153,19 @@ function Write-AndonSettingText {
     if (-not $Key) { throw '設定のキーがありません' }
     if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
     New-ItemProperty -LiteralPath $Key -Name $Name -PropertyType String -Value $Value -Force | Out-Null
+}
+
+function Test-VerticalLayout {
+    <# 縦表示で始めるか。$Saved は Read-AndonSettings の結果。前に選んだものがあればそれに従い、なければ縦表示（D-269） #>
+    param($Saved)
+    return $null -eq $Saved -or $Saved.Vertical -ne $false
+}
+
+function Get-DefaultClientSize {
+    <# 大きさを覚えていないときの、ウィンドウの中身の大きさ（96 dpi での値）。縦表示は細長く、横並びは列が入る幅にする（D-269） #>
+    param([bool]$Vertical)
+    if ($Vertical) { return [pscustomobject]@{ Width = 300; Height = 420 } }
+    return [pscustomobject]@{ Width = 640; Height = 230 }
 }
 
 function Get-WindowPlacement {
@@ -5101,10 +5114,12 @@ $form.StartPosition = 'Manual'
 $g = $form.CreateGraphics()
 $scale = $g.DpiX / 96
 $g.Dispose()
-$form.ClientSize = New-Object System.Drawing.Size([int](640 * $scale), [int](230 * $scale))
 # 覚えた位置と大きさがあれば戻す。なければ主画面の右下。画面の外になっていれば、一番近い画面に収める
 $script:SettingsKey = Get-AndonSettingsKey
 $script:Settings = Read-AndonSettings -Key $script:SettingsKey
+$script:Vertical = Test-VerticalLayout $script:Settings
+$defaultSize = Get-DefaultClientSize -Vertical $script:Vertical
+$form.ClientSize = New-Object System.Drawing.Size([int]($defaultSize.Width * $scale), [int]($defaultSize.Height * $scale))
 $script:UseDaemon = $script:Settings.UseDaemon -and $script:CodexHookLoaded
 $script:NextDaemonTry = [datetime]::MinValue
 $script:DaemonConnection = $null
@@ -5213,9 +5228,9 @@ foreach ($choice in @(@{ Text = 'ライト'; Name = 'Light' }, @{ Text = 'ダー
     [void]$miTheme.DropDownItems.Add($mi)
     $miThemeItems += $mi
 }
-$miVertical = New-Object System.Windows.Forms.ToolStripMenuItem('縦表示')
+$miHorizontal = New-Object System.Windows.Forms.ToolStripMenuItem('横並び')
 [void]$miView.DropDownItems.Add($miTheme)
-[void]$miView.DropDownItems.Add($miVertical)
+[void]$miView.DropDownItems.Add($miHorizontal)
 $miFolderOnly = $miView.DropDownItems.Add('フォルダ名のみ表示')
 $miFolderOnly.CheckOnClick = $true
 $miFolderOnly.Checked = $true
@@ -5271,7 +5286,6 @@ $lv.Activation = 'OneClick'
 
 # 縦表示の一覧（D-78、D-79）。見出しのない 1 列の一覧で、行の高さを 3 段分に広げ、行を自分で描く（Show-VerticalItem）。
 # 横の一覧とは別に作り、表示する方を入れ替える（広げた行の高さは、一覧を作り直さないと戻せないため）
-$script:Vertical = $script:Settings.Vertical -eq $true
 $lvV = New-Object System.Windows.Forms.ListView
 $lvV.Dock = 'Fill'
 $lvV.View = 'Details'
@@ -6508,8 +6522,9 @@ function Show-UpdateAvailable {
     }
 }
 
-function Confirm-AndonUpdate {
-    <# 新しい版にアップデートするかを尋ねる。「アップデートする」なら $true。Enter で「アップデートする」、Esc で「しない」 #>
+function New-UpdateDialog {
+    <# アップデートするかを尋ねる画面を作る（出すのは Confirm-AndonUpdate）。余白は、中身の入れ物（TableLayoutPanel）に付ける。
+       画面（Form）の Padding は、Dock していない中身の左と上には効かず、文が端に付く #>
     param($Info)
     $dlg = New-Object System.Windows.Forms.Form
     try {
@@ -6523,17 +6538,18 @@ function Confirm-AndonUpdate {
         $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
         $dlg.AutoSize = $true
         $dlg.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-        $dlg.Padding = New-Object System.Windows.Forms.Padding([int](12 * $scale))
         if ($script:AppIcon) { $dlg.Icon = $script:AppIcon }
 
         $layout = New-Object System.Windows.Forms.TableLayoutPanel
         $layout.AutoSize = $true
+        $layout.Margin = New-Object System.Windows.Forms.Padding(0)
+        $layout.Padding = New-Object System.Windows.Forms.Padding([int](20 * $scale), [int](18 * $scale), [int](20 * $scale), [int](14 * $scale))
         $layout.ColumnCount = 1
         $text = New-Object System.Windows.Forms.Label
         $text.AutoSize = $true
         $text.MaximumSize = New-Object System.Drawing.Size([int](420 * $scale), 0)
         $text.Text = Get-UpdatePrompt -Version $Info.Version -CurrentVersion $script:AndonVersion
-        $text.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, [int](12 * $scale))
+        $text.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, [int](18 * $scale))
         $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
         $buttons.AutoSize = $true
         $buttons.FlowDirection = [System.Windows.Forms.FlowDirection]::RightToLeft
@@ -6542,10 +6558,12 @@ function Confirm-AndonUpdate {
         $no = New-Object System.Windows.Forms.Button
         $no.Text = 'しない'
         $no.AutoSize = $true
+        $no.Margin = New-Object System.Windows.Forms.Padding([int](8 * $scale), 0, 0, 0)
         $no.DialogResult = [System.Windows.Forms.DialogResult]::No
         $yes = New-Object System.Windows.Forms.Button
         $yes.Text = 'アップデートする'
         $yes.AutoSize = $true
+        $yes.Margin = New-Object System.Windows.Forms.Padding(0)
         $yes.DialogResult = [System.Windows.Forms.DialogResult]::Yes
         $buttons.Controls.AddRange(@($no, $yes))   # 右から並ぶので、「アップデートする」が左、「しない」が右
         $layout.Controls.Add($text)
@@ -6555,8 +6573,16 @@ function Confirm-AndonUpdate {
         $dlg.CancelButton = $no
         Set-DialogTheme -Dialog $dlg -Buttons @($yes, $no)
         $dlg.Add_Shown({ param($source) $source.Activate() })   # 通知から開いたときも、前面に出して操作できるように
-        return ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::Yes)
+        return $dlg
     }
+    catch { $dlg.Dispose(); throw }
+}
+
+function Confirm-AndonUpdate {
+    <# 新しい版にアップデートするかを尋ねる。「アップデートする」なら $true。Enter で「アップデートする」、Esc で「しない」 #>
+    param($Info)
+    $dlg = New-UpdateDialog -Info $Info
+    try { return ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::Yes) }
     finally { $dlg.Dispose() }
 }
 
@@ -6780,7 +6806,7 @@ $trayMenu.Add_Opening({
         $miLimits.Checked = $script:LimitsShown
         $miLimits.Enabled = $script:LimitsShown -or [bool]$script:ClaudeExe -or [bool](Find-CodexCommand)
         foreach ($mi in $miThemeItems) { $mi.Checked = ([string]$mi.Tag -eq $script:ThemeChoice) }
-        $miVertical.Checked = $script:Vertical
+        $miHorizontal.Checked = -not $script:Vertical
         $miFolderOnly.Enabled = $script:Vertical
         $miRemaining.Enabled = $script:Vertical -and $script:LimitsShown
         $miServerIdle.Checked = $script:ServerIdle
@@ -6861,10 +6887,10 @@ $miDevice.Add_Click({
         if ($script:DeviceExport) { Update-ListView } else { Remove-AndonDeviceState }
         try { Sync-DeviceBridge } catch { }
     })
-# 縦表示を切り替えたら、覚えて一覧を入れ替える
 $miFolderOnly.Add_Click({ Update-ListView })
 $miRemaining.Add_Click({ Update-LimitLayout -Width $form.ClientSize.Width })
-$miVertical.Add_Click({
+# 縦表示と横並びを切り替えたら、覚えて一覧を入れ替える
+$miHorizontal.Add_Click({
         $script:Vertical = -not $script:Vertical
         try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ Vertical = [int]$script:Vertical }) }
         catch { }   # 覚えられなくても、今の andon の表示は変える

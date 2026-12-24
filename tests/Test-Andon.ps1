@@ -1517,13 +1517,13 @@ try {
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ TopMost = 2 })
     Assert-Equal (Read-AndonSettings -Key $settingsKey).TopMost $null '「常に手前」が 0 か 1 でなければ使わない'
 
-    # 縦表示（D-74）。0 か 1 の DWORD だけを使い、ほかは横表示（既定）にする
+    # 縦表示（D-74）。0 か 1 の DWORD だけを使い、ほかは既定の縦表示にする（D-269）
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ Vertical = 1 })
     Assert-Equal (Read-AndonSettings -Key $settingsKey).Vertical $true 'Vertical が 1 なら縦表示'
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ Vertical = 0 })
-    Assert-Equal (Read-AndonSettings -Key $settingsKey).Vertical $false 'Vertical が 0 なら横表示'
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).Vertical $false 'Vertical が 0 なら横並び'
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ Vertical = 2 })
-    Assert-Equal (Read-AndonSettings -Key $settingsKey).Vertical $null 'Vertical が 0 か 1 でなければ使わない（横表示）'
+    Assert-Equal (Read-AndonSettings -Key $settingsKey).Vertical $null 'Vertical が 0 か 1 でなければ使わない（既定の縦表示）'
     Write-AndonSettings -Key $settingsKey -Values ([ordered]@{ Vertical = -1 })
     Assert-Equal (Read-AndonSettings -Key $settingsKey).Vertical $null 'Vertical がマイナスでも使わない'
     New-ItemProperty -LiteralPath $settingsKey -Name 'Vertical' -PropertyType String -Value '1' -Force | Out-Null
@@ -1969,9 +1969,20 @@ Assert-True ($subItemHandler.Success -and $subItemHandler.Value -notmatch 'DrawD
 $verticalAst = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-VerticalItem' }, $true)
 Assert-True ($verticalAst -and $verticalAst.Extent.Text.Contains('PathEllipsis')) '下の段は、フォルダの途中を省略して最後のフォルダ名を残す（PathEllipsis。D-75）'
 $themeAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miTheme)')
-$verticalAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miVertical)')
+$verticalAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miHorizontal)')
 $exitAdd = $andonText.IndexOf('$trayMenu.Items.Add(''終了'')')
-Assert-True ($themeAdd -ge 0 -and $verticalAdd -gt $themeAdd -and $exitAdd -gt $verticalAdd) '「表示」ではテーマの下に縦表示を置く'
+Assert-True ($themeAdd -ge 0 -and $verticalAdd -gt $themeAdd -and $exitAdd -gt $verticalAdd) '「表示」ではテーマの下に横並びを置く'
+# 初めは縦表示。前に選んだものがあれば、それに従う（D-269）
+$layoutCases = @($null, [pscustomobject]@{ Vertical = $null }, [pscustomobject]@{ Vertical = $true }, [pscustomobject]@{ Vertical = $false })
+Assert-Equal (@($layoutCases | ForEach-Object { Test-VerticalLayout $_ }) -join ',') 'True,True,True,False' '覚えていなければ縦表示、横並びを選んでいたら横並び'
+$layoutSizes = @($true, $false | ForEach-Object { $size = Get-DefaultClientSize -Vertical $_; "$($size.Width)x$($size.Height)" }) -join ','
+Assert-Equal $layoutSizes '300x420,640x230' '初めてのウィンドウは、縦表示なら細長く、横並びなら横長にする'
+Assert-Equal ([regex]::Matches($andonText, '\$script:Vertical = Test-VerticalLayout \$script:Settings').Count) 1 '起動したときの並べ方は、Test-VerticalLayout で決める'
+$layoutAt = @('$script:Settings = Read-AndonSettings', '$script:Vertical = Test-VerticalLayout', '$defaultSize = Get-DefaultClientSize -Vertical $script:Vertical', '$form.ClientSize = ', '$placement = Get-WindowPlacement') | ForEach-Object { $andonText.IndexOf($_) }
+Assert-True ($layoutAt[0] -ge 0 -and (@($layoutAt | Sort-Object) -join ',') -eq ($layoutAt -join ',')) '設定を読み、並べ方を決めてから、初めの大きさと置く場所を決める'
+Assert-True ($andonText.Contains("`$miHorizontal = New-Object System.Windows.Forms.ToolStripMenuItem('横並び')")) '切り替えの項目は「横並び」'
+Assert-True ($andonText.Contains('$miHorizontal.Checked = -not $script:Vertical')) '横並びのときに、チェックを付ける'
+Assert-True ($andonText -match '\$miHorizontal\.Add_Click\(\{\s+\$script:Vertical = -not \$script:Vertical\s+try \{ Write-AndonSettings [^\r\n]*Vertical = \[int\]\$script:Vertical') '選ぶと切り替えて、覚える'
 
 Assert-True ($andonText.Contains("`$miShow = `$trayMenu.Items.Add('andon を表示')")) 'トレイのメニューの、ウィンドウを出す項目は「andon を表示」（D-164）'
 
@@ -5770,6 +5781,40 @@ Assert-Equal "$(& $lmChoice @((New-TestLimitRow '40,70, 40,70,')) 250),$(& $lmCh
 
 $lmRowNote = New-TestLimitRow '40,70,a 40,70,b 60,90,n,note'
 Assert-Equal (@(432, 431, 196, 195 | ForEach-Object { & $lmChoice @($lmRowNote) $_ }) -join ',') '1True,2True,2True,1False' 'いつの値かの文は、1 段に入らなければ 2 段にする。2 段で入らなくても、5h と 7d の残り時間は省かない'
+
+Write-Host '== アップデートするかを尋ねる画面'
+$dialogNames = 'ConvertTo-ThemeColor', 'Set-ThemeColors', 'Set-ThemeButton', 'Set-DialogTheme', 'New-UpdateDialog'
+$form = New-Object System.Windows.Forms.Form
+try {
+    foreach ($fn in $dialogNames) { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
+    $form.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9)
+    $script:Palette = Get-ThemePalette -Theme 'Light'
+    foreach ($scale in 1, 1.5) {
+        # 画面には出さず、並べた結果だけを見る
+        $dlg = New-UpdateDialog -Info ([pscustomobject]@{ Version = '9.8.7' })
+        try {
+            [void]$dlg.Handle
+            $dlg.PerformLayout()
+            $dlgLayout = $dlg.Controls[0]
+            $dlgText = $dlgLayout.Controls[0]
+            $dlgButtons = $dlgLayout.Controls[1]
+            $dlgLeft = $dlgLayout.Left + $dlgText.Left
+            $dlgTop = $dlgLayout.Top + $dlgText.Top
+            $dlgRight = $dlg.ClientSize.Width - ($dlgLayout.Left + $dlgText.Right)
+            $dlgButtonRight = $dlg.ClientSize.Width - ($dlgLayout.Left + $dlgButtons.Left + ($dlgButtons.Controls | ForEach-Object { $_.Right } | Measure-Object -Maximum).Maximum)
+            $dlgBottom = $dlg.ClientSize.Height - ($dlgLayout.Top + $dlgButtons.Top + ($dlgButtons.Controls | ForEach-Object { $_.Bottom } | Measure-Object -Maximum).Maximum)
+            Assert-Equal "$dlgLeft,$dlgTop" "$([int](20 * $scale)),$([int](18 * $scale))" "アップデートの画面の文は、左と上に余白を空ける（倍率 $scale）"
+            Assert-True ($dlgRight -ge $dlgLeft -and $dlgButtonRight -eq $dlgLeft -and $dlgBottom -ge [int](14 * $scale)) "右と下にも余白を空け、ボタンの右端は文の左端と同じだけ空ける（倍率 $scale。右 $dlgRight、ボタンの右 $dlgButtonRight、下 $dlgBottom）"
+            Assert-Equal "$($dlg.AcceptButton.Text)|$($dlg.CancelButton.Text)" 'アップデートする|しない' 'Enter でアップデートする、Esc でしない'
+        }
+        finally { $dlg.Dispose() }
+    }
+}
+finally {
+    $form.Dispose()
+    Remove-Variable form, scale -ErrorAction SilentlyContinue
+    foreach ($fn in $dialogNames) { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
+}
 
 Write-Host '== 縦表示の集計'
 $approvalEntry = @{ Status = 'waiting'; WaitingFor = 'approval' }
