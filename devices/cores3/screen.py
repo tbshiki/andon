@@ -188,9 +188,12 @@ class Screen:
         mid = self.h // 2
         self._center(self.f24, "andon", mid - 42, (235, 235, 235))
         self._center(self.f24, tr("disconnected", lang), mid - 7, (235, 235, 235))
-        self._center(self.f16, tr("connect", lang), mid + 32, (160, 160, 160))
         if lang is None:
-            self._center(self.f16, tr("connect", "en"), mid + 52, (160, 160, 160))
+            self._center(self.f16, tr("disconnected", "en"), mid + 20, (235, 235, 235))
+            self._center(self.f16, tr("connect", lang), mid + 42, (160, 160, 160))
+            self._center(self.f16, tr("connect", "en"), mid + 60, (160, 160, 160))
+        else:
+            self._center(self.f16, tr("connect", lang), mid + 32, (160, 160, 160))
         y = self.h - 18 * len(diag_lines) - 2
         for line in diag_lines:
             self._center(self.f16, line, y, (235, 200, 80))
