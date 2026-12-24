@@ -155,7 +155,7 @@ $script:StopEvent.Set() | Out-Null
 $sw.Restart()
 Assert-Equal (Wait-Bridge 5000) $true '止める合図を受けたら、待つのをやめる'
 Assert-True ($sw.ElapsedMilliseconds -lt 1000) '止める合図からすぐ戻る'
-Assert-Equal $script:StopReason '止める合図を受けた' '止めた理由を残す'
+Assert-Equal $script:StopReason 'told to stop' '止めた理由を残す'
 Assert-Equal (Test-BridgeStop) $true '一度止めると決めたら、そのまま'
 $script:StopEvent.Dispose()
 Reset-Stop
@@ -170,7 +170,7 @@ $cts.Dispose()
 Reset-Stop
 $script:Parent = [pscustomobject]@{ HasExited = $true }
 Assert-Equal (Wait-Bridge 5000) $true 'andon が終了していたら、待たない'
-Assert-Equal $script:StopReason 'andon が終了した' 'andon の終了を理由に残す'
+Assert-Equal $script:StopReason 'andon has exited' 'andon の終了を理由に残す'
 Reset-Stop
 $script:Parent = [pscustomobject]@{ HasExited = $false }
 Assert-Equal (Test-BridgeStop) $false 'andon が動いていれば、止めない'
@@ -197,26 +197,26 @@ $broken = { param($Name) $opened.Add($Name); throw 'access denied' }
 $rejected = @{}
 $got = Connect-BridgeDevice @('COM6') $rejected @('COM6') 100 -Open $answers
 Assert-True ($null -ne $got) '名乗った端末のポートを返す'
-Assert-True ((Get-Log) -match '接続: COM6（cores3）') '繋いだことと端末の名前をログに書く'
+Assert-True ((Get-Log) -match 'Connected: COM6 \(cores3\)') '繋いだことと端末の名前をログに書く'
 $got = Connect-BridgeDevice @('COM7') $rejected @('COM7') 100 -Open $silent
 Assert-Equal $got $null '名乗らなければ返さない'
 Assert-Equal $rejected['COM7'] 400.0 '名乗らなかったポートは、5 分は試さない'
-Assert-Equal ([regex]::Matches((Get-Log), '名乗らないので送らない: COM7').Count) 1 '名乗らなかったことをログに書く'
+Assert-Equal ([regex]::Matches((Get-Log), 'did not identify itself: COM7').Count) 1 '名乗らなかったことをログに書く'
 $opened.Clear()
 $null = Connect-BridgeDevice @('COM7') $rejected @('COM7') 200 -Open $silent
 Assert-Equal $opened.Count 0 '5 分のあいだは開かない'
 $null = Connect-BridgeDevice @('COM7') $rejected @('COM7') 400 -Open $silent
-Assert-Equal ([regex]::Matches((Get-Log), '名乗らないので送らない: COM7').Count) 1 '5 分後に試し直して、また名乗らなくても、ログは増やさない'
+Assert-Equal ([regex]::Matches((Get-Log), 'did not identify itself: COM7').Count) 1 '5 分後に試し直して、また名乗らなくても、ログは増やさない'
 $null = Connect-BridgeDevice @('COM8') $rejected @('COM8') 100 -Open $broken
 Assert-Equal $rejected['COM8'] 115.0 '開けなかったポートは、15 秒で試し直す'
-Assert-True ((Get-Log) -match '開けない: COM8') '開けなかったことをログに書く'
+Assert-True ((Get-Log) -match 'Cannot open: COM8') '開けなかったことをログに書く'
 $cutOff = { param($Name) New-FailingSerial 99 (New-Object System.IO.IOException 'device removed') }
 Assert-Equal (Connect-BridgeDevice @('COM10') $rejected @('COM10') 100 -Open $cutOff) $null '名乗りを待つあいだに USB が切れたら、返さない'
 Assert-Equal $rejected['COM10'] 115.0 '名乗りを待つあいだの失敗は、名乗らないのとは分けて、15 秒で試し直す'
-Assert-True ((Get-Log) -match '名乗りを待つあいだに失敗: COM10 device removed') '失敗の理由をログに書く'
-Assert-True ((Get-Log) -notmatch '名乗らないので送らない: COM10') '失敗を、名乗らなかったことにしない'
+Assert-True ((Get-Log) -match 'Failed while waiting for the device to identify itself: COM10 device removed') '失敗の理由をログに書く'
+Assert-True ((Get-Log) -notmatch 'did not identify itself: COM10') '失敗を、名乗らなかったことにしない'
 $opened.Clear()
-$script:StopReason = '止める合図を受けた'
+$script:StopReason = 'told to stop'
 Assert-Equal (Connect-BridgeDevice @('COM9') @{} @('COM9') 0 -Open $answers) $null '止めると決めたあとは、繋がない'
 Assert-Equal $opened.Count 0 '止めると決めたあとは、ポートを開かない'
 Reset-Stop
@@ -255,10 +255,10 @@ $fake.Sent.Clear()
 Write-State '{"now":1,"rows":[{"name":"secret-session"'
 Invoke-BridgeTick $fake $ctx $script:StatePath 40
 Assert-Equal $fake.Sent.Count 0 '形が違えば、ハートビートも送らない（端末は接続待ちになる）'
-Assert-True ((Get-Log) -match 'state.json の形が違うので送らない') '形が違うことをログに書く'
+Assert-True ((Get-Log) -match 'Not sending, because state.json has an unexpected form') '形が違うことをログに書く'
 Assert-True ((Get-Log) -notmatch 'secret-session') 'ログに state.json の中身を書かない'
 Invoke-BridgeTick $fake $ctx $script:StatePath 45
-Assert-Equal ([regex]::Matches((Get-Log), 'state.json の形が違う').Count) 1 '同じ誤りは、ログに 1 回だけ書く'
+Assert-Equal ([regex]::Matches((Get-Log), 'state.json has an unexpected form').Count) 1 '同じ誤りは、ログに 1 回だけ書く'
 Remove-Item -LiteralPath $script:StatePath
 Invoke-BridgeTick $fake $ctx $script:StatePath 50
 Assert-Equal "$($fake.Sent.Count)|$($ctx.StateOk)" '0|False' 'state.json が無ければ、何も送らない'

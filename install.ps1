@@ -39,6 +39,19 @@ param(
     [switch]$PauseOnError
 )
 
+# The messages, in Japanese and English (andon-text.ps1). The installer follows the display language of Windows.
+# Without the file, uninstalling still works and shows the keys of the messages
+$script:InstallTextLoaded = $false
+try {
+    . (Join-Path $PSScriptRoot 'andon-text.ps1')
+    $script:InstallTextLoaded = $true
+}
+catch {
+    if (-not (Get-Command Get-AndonText -CommandType Function -ErrorAction SilentlyContinue)) {
+        function Get-AndonText { param([string]$Key, [object[]]$Values = @()) return (@($Key) + @($Values)) -join ' ' }
+    }
+}
+
 # ---------------------------------------------------------------------------
 # 実際の場所に依存しない部分（ドットソースして単体で確かめられる）
 # ---------------------------------------------------------------------------
@@ -52,19 +65,20 @@ function Get-AndonPayload {
        - andon-codex-hook.ps1: Codex の hooks から呼ばれ、Codex のセッションの状態を書く。名前を変えない
          （利用者の ~/.codex/hooks.json に、インストール先のこのファイルのパスが書かれ、Codex はそれを信頼している）
        - andon-device-bridge.ps1: 外部デバイスへの表示のブリッジ。andon が、トレイのメニューで選ばれているあいだ動かす
+       - andon-text.ps1: the text that andon and the installer show, in Japanese and English
        - andon-claude-hook.ps1: Claude Code の hooks から呼ばれ、会話の圧縮の前と後の時刻を書く。名前を変えない
          （利用者の Claude Code の settings.json に、インストール先のこのファイルのパスが書かれる） #>
-    return @('andon.ps1', 'install.ps1', 'install.cmd', 'README.txt', 'andon.ico', 'andon.png', 'LICENSE', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1', 'andon-claude-hook.ps1')
+    return @('andon.ps1', 'install.ps1', 'install.cmd', 'README.txt', 'andon.ico', 'andon.png', 'LICENSE', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1', 'andon-claude-hook.ps1', 'andon-text.ps1')
 }
 
 function New-AndonPackage {
     <# 配るファイルを zip（andon-<版>.zip）にまとめ、zip のパスを返す。Release の workflow が使う。
        入れるときと違い、配るファイルが 1 つでも欠けていれば例外にする（欠けた zip を配らない） #>
     param([string]$SourceDir, [string]$OutDir, [string]$Version)
-    if ($Version -notmatch '^\d+\.\d+\.\d+\z') { throw "版の形が MAJOR.MINOR.PATCH ではありません: $Version" }
+    if ($Version -notmatch '^\d+\.\d+\.\d+\z') { throw (Get-AndonText 'install.badVersion' $Version) }
     $files = foreach ($name in Get-AndonPayload) {
         $path = Join-Path $SourceDir $name
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "配るファイルがありません: $name" }
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw (Get-AndonText 'install.payloadMissing' $name) }
         $path
     }
     if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
@@ -93,11 +107,11 @@ function Remove-AndonClaudeData {
         # 名前がどこにもなければ、JSON として読めなくても、することはない
         if ($current.IndexOf('andon-claude-hook.ps1', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
             Set-AndonClaudeHooks -Enabled $false -Path $SettingsPath
-            if ((Read-AndonClaudeSettingsFile -Path $SettingsPath) -cne $current) { $lines += "andon の hook を消しました: $SettingsPath" }
+            if ((Read-AndonClaudeSettingsFile -Path $SettingsPath) -cne $current) { $lines += Get-AndonText 'install.hookRemoved' $SettingsPath }
         }
     }
     catch {
-        $lines += "注意: Claude Code の設定から andon の hook を消せませんでした。$shown から、andon-claude-hook.ps1 を動かす hook を手で消してください: $($_.Exception.Message)"
+        $lines += Get-AndonText 'install.claudeHookFailed' $shown, $_.Exception.Message
     }
     return $lines
 }
@@ -120,22 +134,22 @@ function Remove-AndonCodexData {
                 # andon の hook の後ろにあるほかの hook は前に詰まり、Codex で信頼し直しになる（D-116）。確かめられないので知らせる
                 $shifted = @(Get-AndonCodexHooksShifted $current)
                 Set-AndonCodexHooks -Enabled $false -Path $HooksPath -Command ''
-                $lines += "andon の hook を消しました: $HooksPath"
+                $lines += Get-AndonText 'install.hookRemoved' $HooksPath
                 if ($shifted.Count -gt 0) {
-                    $lines += "注意: andon の hook の後ろにあった hook（$($shifted -join '、')）は、Codex で信頼し直しが要ります。ターミナルで codex を起動し、/hooks を開いて、信頼し直してください。"
+                    $lines += Get-AndonText 'install.codexTrust' ($shifted -join (Get-AndonText 'list.separator'))
                 }
             }
         }
         catch {
-            $lines += "注意: Codex の hooks から andon の hook を消せませんでした。$shown から、andon-codex-hook.ps1 を動かす hook を手で消してください: $($_.Exception.Message)"
+            $lines += Get-AndonText 'install.codexHookFailed' $shown, $_.Exception.Message
         }
     }
     if ($DataDir -and (Test-Path -LiteralPath $DataDir)) {
         try {
             Remove-Item -LiteralPath $DataDir -Recurse -Force
-            $lines += "消しました: $DataDir"
+            $lines += Get-AndonText 'install.removed' $DataDir
         }
-        catch { $lines += "注意: フォルダを消しきれませんでした: $DataDir" }
+        catch { $lines += Get-AndonText 'install.folderLeft' $DataDir }
     }
     return , $lines
 }
@@ -269,7 +283,7 @@ function Copy-AndonFiles {
     $src = [IO.Path]::GetFullPath($SourceDir).TrimEnd('\')
     $dst = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
     if (-not (Test-Path -LiteralPath (Join-Path $src 'andon.ps1') -PathType Leaf)) {
-        throw "andon.ps1 が見つかりません: $src"
+        throw (Get-AndonText 'install.sourceMissing' $src)
     }
     if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
     $placed = @()
@@ -303,7 +317,7 @@ function New-AndonShortcut {
         $iconPath = Join-Path $Launch.WorkingDirectory 'andon.ico'
         if (Test-Path -LiteralPath $iconPath -PathType Leaf) { $lnk.IconLocation = $iconPath + ',0' }
         else { $lnk.IconLocation = $Launch.PowerShell + ',0' }
-        $lnk.Description = 'Claude Code・Codex のセッションの待ち・完了を一覧する'
+        $lnk.Description = Get-AndonText 'install.shortcut'
         $lnk.Save()
     }
     finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
@@ -425,14 +439,14 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 function Exit-Install {
     <# 終了コードを返して終わる。-PauseOnError を付けたときは、失敗したら、理由を読めるよう Enter キーを押すまで閉じない #>
     param([int]$Code)
-    if ($Code -ne 0 -and $PauseOnError) { [void](Read-Host 'Enter キーで閉じます') }
+    if ($Code -ne 0 -and $PauseOnError) { [void](Read-Host (Get-AndonText 'install.pressEnter')) }
     exit $Code
 }
 
 # 署名のないスクリプトが Constrained Language Mode で動く PC（App Control など）では、andon は Add-Type と
 # Windows Forms を使えないので動かない。入れても動かないので、ここで止める
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
-    Write-Host 'この PC では PowerShell が制限された言語モード（Constrained Language Mode）で動くため、andon は動きません。' -ForegroundColor Red
+    Write-Host (Get-AndonText 'install.languageMode') -ForegroundColor Red
     Exit-Install 1
 }
 
@@ -453,7 +467,7 @@ function Stop-AndonProcess {
 function Stop-RunningAndon {
     <# 動いている andon を終わらせる。終わらせられなければ $false #>
     if (-not (Test-AndonRunning)) { return $true }
-    Write-Host '動いている andon を終了します。'
+    Write-Host (Get-AndonText 'install.stopping')
     if ((Send-AndonExit) -and (Wait-AndonExit -TimeoutSec 10)) { return $true }
     # 合図を受けられない古い版は、プロセスを止める。トレイのアイコンは、マウスを重ねるまで残る
     if ((Stop-AndonProcess) -gt 0) { [void](Wait-AndonExit -TimeoutSec 10) }
@@ -474,22 +488,23 @@ function Start-Andon {
 
 try {
     $layout = Get-AndonLayout
-    $notStopped = 'andon を終了できませんでした。トレイのアイコンを右クリックして「終了」を選んでから、もう一度実行してください。'
+    $notStopped = Get-AndonText 'install.notStopped'
+    $note = Get-AndonText 'install.note'   # the beginning of the messages to show in yellow
 
     if ($Uninstall) {
         if (-not (Stop-RunningAndon)) { Write-Host $notStopped -ForegroundColor Red; Exit-Install 1 }
         # 外部デバイスへの表示のブリッジは、andon が終わると自分で終わる。終わる前に下でログのフォルダを消すと、作り直されるので待つ
         [void](Wait-AndonExit -MutexName 'Local\andon-bridge' -TimeoutSec 5)
         foreach ($lnk in @($layout.StartMenu, $layout.Startup)) {
-            if (Remove-AndonShortcut -Path $lnk) { Write-Host "消しました: $lnk" }
+            if (Remove-AndonShortcut -Path $lnk) { Write-Host (Get-AndonText 'install.removed' $lnk) }
         }
-        foreach ($key in @(Remove-AndonRegistry)) { Write-Host "消しました: $key" }
+        foreach ($key in @(Remove-AndonRegistry)) { Write-Host (Get-AndonText 'install.removed' $key) }
         # Claude Code の settings.json と Codex の hooks.json から andon の hook を消し、hook が書いた記録を消す。インストール先を消す前に行う
         foreach ($line in @(Remove-AndonClaudeData -HookScript (Join-Path $PSScriptRoot 'andon-claude-hook.ps1'))) {
-            if ($line.StartsWith('注意:')) { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
+            if ($line.StartsWith($note)) { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
         }
         foreach ($line in @(Remove-AndonCodexData -HookScript (Join-Path $PSScriptRoot 'andon-codex-hook.ps1') -DataDir (Join-Path $env:LOCALAPPDATA 'andon'))) {
-            if ($line.StartsWith('注意:')) { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
+            if ($line.StartsWith($note)) { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
         }
         if (Test-Path -LiteralPath $layout.InstallDir) {
             # 消すフォルダを作業フォルダにしていると、フォルダを消せない
@@ -497,27 +512,33 @@ try {
             [Environment]::CurrentDirectory = $env:USERPROFILE
             try {
                 Remove-Item -LiteralPath $layout.InstallDir -Recurse -Force
-                Write-Host "消しました: $($layout.InstallDir)"
+                Write-Host (Get-AndonText 'install.removed' $layout.InstallDir)
             }
             catch {
                 # 起動したシェルなど、ほかのプロセスがそのフォルダを作業フォルダにしていると、中身を消してもフォルダが残る
-                Write-Host "注意: フォルダを消しきれませんでした。そのフォルダを開いているシェルやエクスプローラーを閉じてから消してください: $($layout.InstallDir)" -ForegroundColor Yellow
+                Write-Host (Get-AndonText 'install.folderInUse' $layout.InstallDir) -ForegroundColor Yellow
             }
         }
-        Write-Host 'andon を消しました。'
+        Write-Host (Get-AndonText 'install.uninstalled')
         Exit-Install 0
     }
 
     # 64 ビットの Windows で 32 ビットの PowerShell から実行すると、System32 が SysWOW64 に読み替えられ、andon を起動する
     # conhost.exe が見えない（32 ビットのプログラムから開いたときなど）。install.cmd は、64 ビットの PowerShell で実行する
     if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
-        Write-Host ('この PowerShell（{0}）は 32 ビットなので、andon をインストールできません。install.cmd をダブルクリックするか、64 ビットの PowerShell（{1}）で実行してください。' -f $PSHOME, (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')) -ForegroundColor Red
+        Write-Host (Get-AndonText 'install.need64Bit' $PSHOME, (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')) -ForegroundColor Red
         Exit-Install 1
     }
 
     $source = $PSScriptRoot
     if (-not $source -or -not (Test-Path -LiteralPath (Join-Path $source 'andon.ps1') -PathType Leaf)) {
-        Write-Host 'andon.ps1 が見つかりません。install.ps1 は、andon.ps1 と同じフォルダに置いたまま、ファイルとして実行してください。' -ForegroundColor Red
+        Write-Host (Get-AndonText 'install.runAsFile') -ForegroundColor Red
+        Exit-Install 1
+    }
+    # andon would show the keys instead of its texts. Only part of the zip was extracted
+    if (-not $script:InstallTextLoaded) {
+        Write-Host 'andon-text.ps1 was not found next to install.ps1. Extract all the files in the zip, then try again.' -ForegroundColor Red
+        Write-Host 'andon-text.ps1 が見つかりません。zip を「すべて展開」してから、もう一度実行してください。' -ForegroundColor Red
         Exit-Install 1
     }
     $version = Get-AndonVersion -Path (Join-Path $source 'andon.ps1')
@@ -531,24 +552,24 @@ try {
     }
     catch { }   # 調べられなければ、起動できるものとして進める
     if (-not (Test-ExecutionPolicyAllowed -MachinePolicy $machinePolicy -UserPolicy $userPolicy)) {
-        Write-Host "グループ ポリシーで実行ポリシーが決められているため（MachinePolicy: $machinePolicy、UserPolicy: $userPolicy）、署名のない andon は起動できません。" -ForegroundColor Red
+        Write-Host (Get-AndonText 'install.policy' $machinePolicy, $userPolicy) -ForegroundColor Red
         Exit-Install 1
     }
 
     # 起動に使うものは、ショートカットを作る前に確かめる
     $launch = Get-AndonLaunch -InstallDir $layout.InstallDir
     foreach ($required in @($launch.FilePath, $launch.PowerShell)) {
-        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { Write-Host "見つかりません: $required" -ForegroundColor Red; Exit-Install 1 }
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { Write-Host (Get-AndonText 'install.notFound' $required) -ForegroundColor Red; Exit-Install 1 }
     }
     # なくても入れられる。andon は、起動したときに見つからなければ、Claude Code の監視を省く（後から入れたら、andon を起動し直す）
     if (-not (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue)) {
-        Write-Host 'claude が PATH に見つからないため Claude Code の監視を省きます。Codex 単独でも利用できます。' -ForegroundColor Yellow
+        Write-Host (Get-AndonText 'install.noClaude') -ForegroundColor Yellow
     }
     # VS Code はなくても動く。クリックで VS Code を開けないだけ（VS Code の外のターミナルのウィンドウは前面に出せる）
     $codeCmd = @((Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\bin\code.cmd'), (Join-Path $env:ProgramFiles 'Microsoft VS Code\bin\code.cmd')) |
         Where-Object { Test-Path -LiteralPath $_ }
     if (-not (Get-Command code.cmd -CommandType Application -ErrorAction SilentlyContinue) -and -not $codeCmd) {
-        Write-Host '注意: VS Code の code.cmd が見つかりません。andon は動きますが、クリックしても VS Code では開けません（cmd や PowerShell のウィンドウは前面に出せます）。' -ForegroundColor Yellow
+        Write-Host (Get-AndonText 'install.noVSCode') -ForegroundColor Yellow
     }
 
     # andon.ps1 の後ろに付けた引数（-ScanMs など）は、ショートカットごとに、前のショートカットから引き継ぐ。
@@ -576,7 +597,7 @@ try {
         Set-AndonUninstallEntry -Key $layout.UninstallKey -Values $entry
     }
     catch {
-        Write-Host ('注意: 「インストールされているアプリ」に登録できませんでした: ' + $_.Exception.Message) -ForegroundColor Yellow
+        Write-Host (Get-AndonText 'install.registerFailed' $_.Exception.Message) -ForegroundColor Yellow
     }
 
     # 手で置いた別のショートカット（clone を起動するものなど）が残っていると、どちらが起動するか決まらない
@@ -584,7 +605,7 @@ try {
     foreach ($other in @(Get-ChildItem -LiteralPath $startupDir -Filter '*.lnk' -File -ErrorAction SilentlyContinue)) {
         if ($other.FullName -ieq $layout.Startup) { continue }
         if (Test-AndonShortcut -Path $other.FullName) {
-            Write-Host "注意: スタートアップに、andon を起動する別のショートカットがあります。要らなければ消してください: $($other.FullName)" -ForegroundColor Yellow
+            Write-Host (Get-AndonText 'install.otherShortcut' $other.FullName) -ForegroundColor Yellow
         }
     }
 
@@ -592,18 +613,18 @@ try {
 
     $name = 'andon'
     if ($version) { $name = "andon $version" }
-    Write-Host ('{0} をインストールして、起動しました: {1}' -f $name, $layout.InstallDir)
-    Write-Host 'トレイから「終了」したあとは、スタートメニューの「andon」で起動できます。'
+    Write-Host (Get-AndonText 'install.done' $name, $layout.InstallDir)
+    Write-Host (Get-AndonText 'install.startAgain')
     if (Test-AndonShortcut -Path $layout.Startup) {
-        if (Test-StartupDisabled) { Write-Host 'スタートアップは、タスク マネージャーで無効にしてあるので、ログオンしたときには起動しません。トレイのアイコンを右クリックして「ログオン時に起動」を選ぶと、有効に戻ります。' }
-        else { Write-Host 'ログオンしたときにも起動します（スタートアップ）。' }
+        if (Test-StartupDisabled) { Write-Host (Get-AndonText 'install.logonDisabled') }
+        else { Write-Host (Get-AndonText 'install.logonOn') }
     }
-    else { Write-Host 'ログオンしたときにも起動するには、トレイのアイコンを右クリックして「ログオン時に起動」を選びます。' }
-    Write-Host '消すときは、Windows の「設定」→「アプリ」→「インストールされているアプリ」で andon を選びます。'
-    Write-Host ('PowerShell から消すときは: powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" -Uninstall' -f (Join-Path $layout.InstallDir 'install.ps1'))
+    else { Write-Host (Get-AndonText 'install.logonOff') }
+    Write-Host (Get-AndonText 'install.howToRemove')
+    Write-Host (Get-AndonText 'install.removeCommand' (Join-Path $layout.InstallDir 'install.ps1'))
     Exit-Install 0
 }
 catch {
-    Write-Host ('失敗しました: ' + $_.Exception.Message) -ForegroundColor Red
+    Write-Host (Get-AndonText 'install.failed' $_.Exception.Message) -ForegroundColor Red
     Exit-Install 1
 }

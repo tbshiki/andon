@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "common"))
 sys.path.insert(0, str(ROOT / "cores3"))
 
 from andon_model import (  # noqa: E402
-    LineBuffer, State, char_width, fit_folder, fit_tail, format_elapsed, header_right, header_style, hello_line,
+    LineBuffer, State, TEXTS, char_width, fit_folder, fit_tail, format_elapsed, header_right, header_style, hello_line,
     parse_line, rgb888, text_width,
 )
 from ja_font import JaFont  # noqa: E402
@@ -27,6 +27,31 @@ def test_format_elapsed():
     assert format_elapsed(1000, 1000 + 3725) == "1時間2分"
     assert format_elapsed(0, 5000) == ""
     assert format_elapsed(2000, 1000) == "0秒"  # 時計がずれて未来でも、負にしない
+
+
+def test_english():
+    assert [format_elapsed(1000, 1000 + s, "en") for s in (30, 125, 3725)] == ["30s", "2m", "1h 2m"]
+    assert header_style("waiting", 2, "en")[2] == "2 waiting" and header_style("busy", 0, "en")[2] == "Running"
+    assert header_right(2, True, lang="en") == "+2 more  Muted" and header_right(3, True, short=True, lang="en") == "+3 Muted"
+    for key, (ja, en) in TEXTS.items():
+        assert ja.count("%d") == en.count("%d"), key
+        assert all(ord(c) < 0x7F for c in en), key  # the fonts have every ASCII character
+
+
+def test_language():
+    """lang, status and text are new in andon 0.7.0. The state of an older andon still works."""
+    st = State()
+    assert st.lang is None
+    old = {"rank": 0, "style": "0", "label": "質問待ち"}
+    st.apply({"rows": [old, dict(old, label="許可要求"), dict(old, label="エラー")]}, 0)
+    assert st.lang == "ja" and [r["status"] for r in st.rows] == ["question", "request", ""]
+    assert st.rows[0]["label"] == "質問待ち"
+    new = {"rank": 0, "style": "0", "label": "質問待ち", "status": "question", "text": "Needs answer"}
+    st.apply({"lang": "en", "rows": [new, dict(new, text=None), dict(new, text=5, status=5)]}, 0)
+    assert st.lang == "en" and [r["label"] for r in st.rows] == ["Needs answer", "質問待ち", "質問待ち"]
+    assert [r["status"] for r in st.rows] == ["question"] * 3
+    st.apply({"lang": ["en"], "rows": []}, 0)
+    assert st.lang == "ja"
 
 
 def test_rgb888():
@@ -196,6 +221,11 @@ def test_vertical_layout():
     assert summary(st) == (2, 1)
     st.apply({"pending": 5, "rows": rows[:4]}, 0)
     assert summary(st) is None
+    # With "status", the text of the row does not matter
+    rows = [{"rank": r, "status": code, "text": "x"} for r, code in (
+        (0, "request"), (0, "permission"), (0, "question"), (0, "error"), (1, "done"), (3, "permission"))]
+    st.apply({"lang": "en", "pending": 5, "rows": rows}, 0)
+    assert summary(st) == (2, 1)
 
 
 def test_screen():
@@ -206,11 +236,12 @@ def test_screen():
         return
     sys.path.insert(0, str(ROOT / "tools"))
     import preview as pv
-    for kind, w, h in (("list", 320, 240), ("list", 240, 320), ("waiting", 320, 240)):
-        gfx = pv.render(kind, w, h, muted=True)
-        assert gfx.calls > 50, (kind, w, h)
-        assert gfx.img.size == (w, h)
-        assert gfx.outside == 0, (kind, w, h, gfx.outside)  # 画面の外に描かない
+    for kind, w, h in (("list", 320, 240), ("list", 240, 320), ("waiting", 320, 240), ("waiting", 240, 320)):
+        for lang in ("ja", "en", None):
+            gfx = pv.render(kind, w, h, muted=True, lang=lang)
+            assert gfx.calls > 50, (kind, w, h, lang)
+            assert gfx.img.size == (w, h)
+            assert gfx.outside == 0, (kind, w, h, lang, gfx.outside)  # 画面の外に描かない
     # 型の違う値でも、描くところで例外にしない
     from andon_model import State as St
     from screen import Screen

@@ -50,6 +50,24 @@ class FakeGfx:
         self.d.rectangle([0, 0, self.img.width - 1, self.img.height - 1], fill=rgb(c))
 
 
+def sample_state_en(now):
+    """The state that an English andon sends. "label" stays Japanese (devices/protocol.md)."""
+    rows = [
+        ("d1", 0, "0", "permission", "許可待ち", "Needs permission", "Claude", "Fix the login form", "C:\\Users\\you\\src\\example-app", 125),
+        ("d2", 3, "seen", "question", "質問待ち（確認済み）", "Needs answer (seen)", "Codex", "Add tests", "C:\\Users\\you\\src\\sample-tool", 765),
+        ("d3", 1, "1", "done", "完了", "Finished", "Claude", "A long session name that does not fit in one line",
+         "C:\\Users\\you\\Documents\\projects\\nested\\deep\\folder-name", 3725),
+        ("d4", 3, "ignored", "permission", "無視（許可待ち）", "Ignored (needs permission)", "Claude", "Shell", "C:\\Users\\you\\src\\shell", 86000),
+        ("d5", 2, "2", "busy", "実行中", "Running", "Claude", "Fifth", "C:\\Users\\you\\src\\fifth", 40),
+        ("d6", 3, "3", "idle", "待機", "Idle", "Codex", "Sixth", "C:\\Users\\you\\src\\sixth", 7200),
+    ]
+    return {
+        "lang": "en", "now": now, "alert": "waiting", "pending": 2,
+        "rows": [{"key": k, "rank": r, "style": s, "status": c, "label": lab, "text": x, "agent": a, "name": n, "folder": f,
+                  "since": now - ago} for (k, r, s, c, lab, x, a, n, f, ago) in rows],
+    }
+
+
 def sample_state(now):
     rows = [
         ("d1", 0, "0", "許可待ち", "Claude", "表示の直し", "C:\\Users\\you\\src\\example-app", 125),
@@ -67,15 +85,16 @@ def sample_state(now):
     }
 
 
-def render(kind, w, h, muted=False, state=None):
+def render(kind, w, h, muted=False, state=None, lang=None):
     gfx = FakeGfx(w, h)
     scr = Screen(gfx, JaFont(str(FONTS / "ja16.bin")), JaFont(str(FONTS / "ja24.bin")), w, h)
     if kind == "waiting":
-        scr.waiting(("up 20s rx 664", "draw 85ms cv 1 %dx%d" % (w, h)))
+        scr.waiting(("up 20s rx 664", "draw 85ms cv 1 %dx%d" % (w, h)), lang)
     else:
         st = State()
         now = int(time.time()) if state is not None else 1800000000
-        st.apply(state if state is not None else sample_state(now), 0)
+        sample = sample_state_en if lang == "en" else sample_state
+        st.apply(state if state is not None else sample(now), 0)
         scr.list(st, muted, now, blink_on=False)
     return gfx
 
@@ -97,13 +116,19 @@ def main():
         render("list", 320, 240, state=state).img.save(path)
         print(path)
         return
-    for name, kind, w, h, muted in (
-        ("list-landscape", "list", 320, 240, False),
-        ("list-landscape-muted", "list", 320, 240, True),
-        ("list-portrait", "list", 240, 320, True),
-        ("waiting-landscape", "waiting", 320, 240, False),
+    for name, kind, w, h, muted, lang in (
+        ("list-landscape", "list", 320, 240, False, "ja"),
+        ("list-landscape-muted", "list", 320, 240, True, "ja"),
+        ("list-portrait", "list", 240, 320, True, "ja"),
+        ("waiting-landscape", "waiting", 320, 240, False, "ja"),
+        ("list-landscape-en", "list", 320, 240, False, "en"),
+        ("list-landscape-muted-en", "list", 320, 240, True, "en"),
+        ("list-portrait-en", "list", 240, 320, True, "en"),
+        ("waiting-landscape-en", "waiting", 320, 240, False, "en"),
+        ("waiting-landscape-first", "waiting", 320, 240, False, None),
+        ("waiting-portrait-first", "waiting", 240, 320, False, None),
     ):
-        gfx = render(kind, w, h, muted)
+        gfx = render(kind, w, h, muted, lang=lang)
         path = out / (name + ".png")
         gfx.img.resize((w * 2, h * 2), Image.NEAREST).save(path)
         print("%s  fillRect %d 回" % (path, gfx.calls))

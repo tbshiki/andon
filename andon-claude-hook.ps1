@@ -31,6 +31,14 @@ $script:AndonClaudeHookEvents = @('PreCompact', 'PostCompact')
 # andon の hook は、handler の文字にこの名前を含むもので見分ける
 $script:AndonClaudeHookName = 'andon-claude-hook.ps1'
 
+function Get-AndonClaudeHookText {
+    <# The text of an error, from andon-text.ps1 when andon or install.ps1 has loaded it. Claude Code runs this script alone;
+       nothing is shown then, so the key is enough #>
+    param([string]$Key, [object[]]$Values = @())
+    if (Get-Command Get-AndonText -CommandType Function -ErrorAction SilentlyContinue) { return Get-AndonText $Key $Values }
+    return (@($Key) + $Values) -join ' '
+}
+
 function Get-AndonClaudeHome {
     <# Claude Code の設定のフォルダ。CLAUDE_CONFIG_DIR があればそこ、なければ ~/.claude #>
     if ($env:CLAUDE_CONFIG_DIR) { return $env:CLAUDE_CONFIG_DIR }
@@ -82,19 +90,19 @@ function Read-AndonJsonRoot {
                 $expect = 'colon'
             }
             elseif ($wantsValue) { $done = [pscustomobject]@{ Type = 'string'; Start = $s.Index; End = $s.Index + $s.Length; Members = @(); Items = @() } }
-            else { throw 'JSON の文字列の位置が正しくありません' }
+            else { throw (Get-AndonClaudeHookText 'hook.jsonString') }
         }
         elseif ($m.Groups['v'].Success) {
             $v = $m.Groups['v']
-            if (-not $wantsValue) { throw 'JSON の値の位置が正しくありません' }
+            if (-not $wantsValue) { throw (Get-AndonClaudeHookText 'hook.jsonValue') }
             $done = [pscustomobject]@{ Type = 'scalar'; Start = $v.Index; End = $v.Index + $v.Length; Members = @(); Items = @() }
         }
         else {
             $p = $m.Groups['p']
             $c = $p.Value
             if ($c -ceq '{' -or $c -ceq '[') {
-                if (-not $wantsValue) { throw 'JSON の括弧の位置が正しくありません' }
-                if ($stack.Count -ge 64) { throw 'JSON の入れ子が深すぎます' }
+                if (-not $wantsValue) { throw (Get-AndonClaudeHookText 'hook.jsonOpen') }
+                if ($stack.Count -ge 64) { throw (Get-AndonClaudeHookText 'hook.jsonDepth') }
                 $type = 'array'
                 $expect = 'valueOrEnd'
                 if ($c -ceq '{') { $type = 'object'; $expect = 'keyOrEnd' }
@@ -108,7 +116,7 @@ function Read-AndonJsonRoot {
                 $type = 'array'
                 $empty = 'valueOrEnd'
                 if ($c -ceq '}') { $type = 'object'; $empty = 'keyOrEnd' }
-                if (-not $top -or $top.Type -cne $type -or ($expect -cne $empty -and $expect -cne 'commaOrEnd')) { throw 'JSON の閉じ括弧の位置が正しくありません' }
+                if (-not $top -or $top.Type -cne $type -or ($expect -cne $empty -and $expect -cne 'commaOrEnd')) { throw (Get-AndonClaudeHookText 'hook.jsonClose') }
                 $done = $stack.Pop()
                 $done.End = $p.Index + 1
                 if ($type -ceq 'object') { $done.Members = $done.List.ToArray() } else { $done.Items = $done.List.ToArray() }
@@ -116,11 +124,11 @@ function Read-AndonJsonRoot {
                 if ($stack.Count -gt 0) { $top = $stack.Peek() }
             }
             elseif ($c -ceq ':') {
-                if ($expect -cne 'colon') { throw 'JSON の : の位置が正しくありません' }
+                if ($expect -cne 'colon') { throw (Get-AndonClaudeHookText 'hook.jsonColon') }
                 $expect = 'value'
             }
             else {
-                if ($expect -cne 'commaOrEnd' -or -not $top) { throw 'JSON の , の位置が正しくありません' }
+                if ($expect -cne 'commaOrEnd' -or -not $top) { throw (Get-AndonClaudeHookText 'hook.jsonComma') }
                 $expect = 'value'
                 if ($top.Type -ceq 'object') { $expect = 'key' }
             }
@@ -139,8 +147,8 @@ function Read-AndonJsonRoot {
         $m = $m.NextMatch()
     }
     $pos += $script:AndonJsonSpacePattern.Match($Text, $pos).Length
-    if ($expect -cne 'end' -or $pos -ne $Text.Length) { throw 'JSON として読めません' }
-    if ($root.Type -cne 'object') { throw 'settings.json の形が、オブジェクトではありません' }
+    if ($expect -cne 'end' -or $pos -ne $Text.Length) { throw (Get-AndonClaudeHookText 'hook.jsonInvalid') }
+    if ($root.Type -cne 'object') { throw (Get-AndonClaudeHookText 'hook.rootNotObject' 'settings.json') }
     return $root
 }
 function Get-AndonJsonMember {
@@ -325,7 +333,7 @@ function Remove-AndonClaudeHooks {
         $index = [array]::IndexOf(@($f.Hooks.Members), $f.Member)
         $Json = Remove-AndonJsonChild $Json $f.Hooks $index
     }
-    throw 'andon の hook を外しきれませんでした'
+    throw (Get-AndonClaudeHookText 'hook.removeFailed')
 }
 
 function Add-AndonClaudeHooks {
@@ -343,17 +351,17 @@ function Add-AndonClaudeHooks {
             $Json = Add-AndonJsonChild $Json $root '"hooks": {}'
             $hooks = Get-AndonJsonMember (Read-AndonJsonRoot $Json) 'hooks'
         }
-        if ($hooks.Value.Type -cne 'object') { throw 'settings.json の hooks が、オブジェクトではありません' }
+        if ($hooks.Value.Type -cne 'object') { throw (Get-AndonClaudeHookText 'hook.hooksNotObject' 'settings.json') }
         $member = Get-AndonJsonMember $hooks.Value $ev
         if (-not $member) {
             $Json = Add-AndonJsonChild $Json $hooks.Value ((ConvertTo-AndonJsonString $ev) + ': []')
             $member = Get-AndonJsonMember (Get-AndonJsonMember (Read-AndonJsonRoot $Json) 'hooks').Value $ev
         }
-        if ($member.Value.Type -cne 'array') { throw "settings.json の hooks の $ev が、配列ではありません" }
+        if ($member.Value.Type -cne 'array') { throw (Get-AndonClaudeHookText 'hook.eventNotArray' $ev) }
         $Json = Add-AndonJsonChild $Json $member.Value $group
     }
     [void](Read-AndonJsonRoot $Json)
-    if (-not (Test-AndonClaudeHooks -Json $Json -ScriptPath $ScriptPath)) { throw 'andon の hook を足せませんでした' }
+    if (-not (Test-AndonClaudeHooks -Json $Json -ScriptPath $ScriptPath)) { throw (Get-AndonClaudeHookText 'hook.addFailed') }
     return $Json
 }
 
@@ -402,7 +410,7 @@ function Set-AndonClaudeHooks {
     try {
         [IO.File]::WriteAllText($tmp, $new, $utf8)
         # 読んでから書くまでのあいだに、ほかのもの（Claude Code など）が書き換えていたら、やめる
-        if ((Read-AndonClaudeSettingsFile -Path $Path) -cne $old) { throw 'settings.json が、書き換えの途中で変わりました。もう一度お試しください' }
+        if ((Read-AndonClaudeSettingsFile -Path $Path) -cne $old) { throw (Get-AndonClaudeHookText 'hook.fileChanged') }
         if ($exists) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }
         else { [IO.File]::Move($tmp, $Path) }
     }

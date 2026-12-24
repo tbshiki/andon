@@ -1,3 +1,66 @@
+andon: Install and update
+
+日本語の説明は、このファイルの後半にあります。
+
+andon is a small tool for Windows. It lists your Claude Code and Codex sessions with their status
+(running, waiting for permission, waiting for an answer, finished), and one click brings the window
+of a session (VS Code, Windows Terminal, and others) to the front.
+Sessions started from cmd or PowerShell are listed too, not only those in VS Code.
+To list Codex (OpenAI's Codex CLI) sessions, open the tray menu and choose
+"Claude and Codex" > "Show Codex sessions". You can use andon with Codex alone, without Claude Code.
+"Usage" > "Show usage limits" shows how much of your 5-hour and weekly limits you have used.
+andon follows the display language of Windows. To choose Japanese or English yourself, open the tray
+menu and choose "View" > "Language (言語)".
+For more, see the README on GitHub.
+https://github.com/tbshiki/andon
+
+
+* Install and update
+
+1. Right-click the zip, choose "Extract All", and extract it.
+   If you open install.cmd inside the zip without extracting it, some zip programs stop with
+   "install.ps1 was not found". Extract the zip first.
+2. Double-click install.cmd in the extracted folder.
+3. If "Open File - Security Warning" appears, choose "Run".
+   Windows shows it when you open a file that was downloaded from the internet.
+4. andon starts, and its window opens at the bottom right of the screen.
+   Its icon appears in the notification area (system tray).
+
+To update to a new version, do the same.
+While andon (0.1.1 or later) is running, it also tells you when a new version is available. You can
+then update from the bottom of the andon window or from "Update to v..." in the tray menu.
+
+You do not need administrator rights, and the installer does not connect to the internet.
+If something goes wrong, the black window shows the reason and stays open until you press a key.
+
+
+* Where andon is installed
+
+andon is installed in %LOCALAPPDATA%\Programs\andon and runs from there.
+The Start menu gets an entry named "andon".
+To start andon when you sign in to Windows, right-click the tray icon and choose "Start at sign-in".
+You can delete the zip and the extracted folder after installing.
+
+
+* Uninstall
+
+Open Windows Settings > Apps > Installed apps ("Apps & features" in Windows 10), choose andon, and
+click "Uninstall". In Windows 11, "Uninstall" is in the "..." menu to the right of andon.
+
+
+* Check that the zip is genuine
+
+Download andon only from the Releases page on GitHub.
+https://github.com/tbshiki/andon/releases
+
+With the GitHub CLI (gh), you can check, before extracting it, that the zip is the one in the release.
+If the zip is named andon-0.2.0.zip, run this in the folder that contains it.
+
+  gh release verify-asset v0.2.0 andon-0.2.0.zip -R tbshiki/andon
+
+
+----------------------------------------------------------------------
+
 andon のインストール・アップデート
 
 andon は、Claude Code や Codex のセッションの状態（実行中・許可待ち・質問待ち・完了）を一覧し、
@@ -7,6 +70,7 @@ VS Code のほか、cmd や PowerShell で起動したセッションも一覧�
 トレイのメニューの「Claude と Codex」→「Codex の状態を出す」で、Codex（OpenAI の Codex CLI）のセッションも一覧に出せます。
 Claude Code がなくても Codex 単独で使えます。
 「利用状況」→「Claude と Codex のリミットを出す」で、5 時間や週のリミットの使用率も出せます。
+andon の言語は、Windows の表示言語に合わせます。トレイのメニューの「表示」→「言語 (Language)」で、日本語か英語を選べます。
 使い方と詳しいことは、GitHub の README にあります。
 https://github.com/tbshiki/andon
 

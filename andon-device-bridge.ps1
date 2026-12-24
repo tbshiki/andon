@@ -77,8 +77,8 @@ $script:StopReason = ''      # 止めると決めた理由（空なら、まだ�
 function Test-BridgeStop {
     <# 止めるときなら $true。理由を $script:StopReason に残す #>
     if ($script:StopReason) { return $true }
-    if ($script:StopEvent -and $script:StopEvent.WaitOne(0)) { $script:StopReason = '止める合図を受けた'; return $true }
-    if ($script:Parent -and $script:Parent.HasExited) { $script:StopReason = 'andon が終了した'; return $true }
+    if ($script:StopEvent -and $script:StopEvent.WaitOne(0)) { $script:StopReason = 'told to stop'; return $true }
+    if ($script:Parent -and $script:Parent.HasExited) { $script:StopReason = 'andon has exited'; return $true }
     return $false
 }
 
@@ -91,7 +91,7 @@ function Wait-Bridge {
         if ($left -le 0) { return $false }
         $step = [Math]::Min(250, $left)
         if ($script:StopEvent) {
-            if ($script:StopEvent.WaitOne($step)) { $script:StopReason = '止める合図を受けた'; return $true }
+            if ($script:StopEvent.WaitOne($step)) { $script:StopReason = 'told to stop'; return $true }
         }
         else {
             Start-Sleep -Milliseconds $step
@@ -243,7 +243,7 @@ function Connect-BridgeDevice {
             $s = & $Open $name
         }
         catch {
-            if (-not $known) { Write-BridgeLog ('開けない: ' + $name + ' ' + $_.Exception.Message) }
+            if (-not $known) { Write-BridgeLog ('Cannot open: ' + $name + ' ' + $_.Exception.Message) }
             $Rejected[$name] = $Now + $script:RetryOpenFailedSeconds
             continue
         }
@@ -252,18 +252,18 @@ function Connect-BridgeDevice {
         try { $device = Wait-DeviceHello $s } catch { $failure = $_.Exception.GetBaseException().Message }
         if ($device) {
             $Rejected.Remove($name)
-            Write-BridgeLog ('接続: ' + $name + '（' + $device + '）')
+            Write-BridgeLog ('Connected: ' + $name + ' (' + $device + ')')
             return $s
         }
         Close-DevicePort $s
         if (Test-BridgeStop) { return $null }   # 待っているあいだに止めると決めた。断ったことにはしない
         if ($failure) {
             # USB が切れたなど。端末が名乗らないのとは違うので、早めに試し直す
-            if (-not $known) { Write-BridgeLog ('名乗りを待つあいだに失敗: ' + $name + ' ' + $failure) }
+            if (-not $known) { Write-BridgeLog ('Failed while waiting for the device to identify itself: ' + $name + ' ' + $failure) }
             $Rejected[$name] = $Now + $script:RetryOpenFailedSeconds
             continue
         }
-        if (-not $known) { Write-BridgeLog ('名乗らないので送らない: ' + $name) }
+        if (-not $known) { Write-BridgeLog ('Not sending, because the device did not identify itself: ' + $name) }
         $Rejected[$name] = $Now + $script:RetrySilentSeconds
     }
     return $null
@@ -291,8 +291,8 @@ function Invoke-BridgeTick {
             $Context.LastSent = ''
             $problem = $state.Status + ' ' + $state.Bytes
             if ($problem -ne $Context.LastProblem) {
-                if ($state.Status -eq 'toolarge') { Write-BridgeLog ('state.json が大きすぎるので送らない（' + $state.Bytes + ' バイト）') }
-                else { Write-BridgeLog ('state.json の形が違うので送らない（' + $state.Bytes + ' バイト）') }
+                if ($state.Status -eq 'toolarge') { Write-BridgeLog ('Not sending, because state.json is too large (' + $state.Bytes + ' bytes)') }
+                else { Write-BridgeLog ('Not sending, because state.json has an unexpected form (' + $state.Bytes + ' bytes)') }
                 $Context.LastProblem = $problem
             }
         }
@@ -317,8 +317,8 @@ $mutex = New-Object System.Threading.Mutex($false, $script:MutexName)
 try { $owned = $mutex.WaitOne(10000) }
 catch [System.Threading.AbandonedMutexException] { $owned = $true }   # 前のブリッジが強制終了された
 if (-not $owned) {
-    Write-BridgeLog 'ほかのブリッジが動いているので終了する'
-    Write-Host 'andon のブリッジは、すでに動いています。'
+    Write-BridgeLog 'Exiting, because another bridge is running'
+    Write-Host 'Another andon bridge is already running.'
     $mutex.Dispose()
     exit 2
 }
@@ -326,7 +326,7 @@ if (-not $owned) {
 if ($ParentPid -gt 0) {
     try { $script:Parent = [Diagnostics.Process]::GetProcessById($ParentPid) }
     catch {
-        Write-BridgeLog ('andon（PID ' + $ParentPid + '）が見つからないので終了する')
+        Write-BridgeLog ('Exiting, because andon (PID ' + $ParentPid + ') was not found')
         $mutex.ReleaseMutex()
         $mutex.Dispose()
         exit 3
@@ -338,7 +338,7 @@ if ($ParentPid -gt 0) {
 $script:StopEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $script:StopEventName)
 [void]$script:StopEvent.Reset()
 
-Write-BridgeLog '起動'
+Write-BridgeLog 'Started'
 # 間隔は PC の時計ではなく経過で測る（夏時間の切り替えや時計の手直しで、時刻が戻っても止まらないように）
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $serial = $null
@@ -373,7 +373,7 @@ try {
         }
         catch {
             # ここに来るのはポートの操作の失敗（USB を抜いたなど）。閉じて、探し直す
-            Write-BridgeLog ('送信で失敗: ' + $_.Exception.Message)
+            Write-BridgeLog ('Failed to send: ' + $_.Exception.Message)
             Close-DevicePort $serial
             $serial = $null
             $lastPresent = $null   # 抜いたなら一覧が変わる。すぐ探し直す
@@ -384,7 +384,7 @@ try {
 }
 finally {
     Close-DevicePort $serial
-    if ($script:StopReason) { Write-BridgeLog ('終了（' + $script:StopReason + '）') } else { Write-BridgeLog '終了' }
+    if ($script:StopReason) { Write-BridgeLog ('Exited (' + $script:StopReason + ')') } else { Write-BridgeLog 'Exited' }
     try { $script:StopEvent.Dispose() } catch { }
     $mutex.ReleaseMutex()
     $mutex.Dispose()

@@ -14,6 +14,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'andon.ps1')
 . (Join-Path $root 'install.ps1')
+# The checks below compare Japanese texts, so do not depend on the display language of this Windows (GitHub's runners use English)
+$script:AndonLanguage = 'ja'
 
 $script:Count = 0
 $script:Failures = 0
@@ -361,8 +363,8 @@ $shellAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path
 $serverCalls = @($shellAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-ServerShells' }, $true))
 $idleCalls = @($shellAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Update-ShellIdle' }, $true))
 Assert-Equal "$($serverCalls.Count)|$($idleCalls.Count)" '1|3' 'Update-ServerShells は取り込みの 1 か所で、Update-ShellIdle は取り込み・トレイのメニュー・右クリックの 3 か所で呼ぶ'
-$menuTexts = @($shellAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
-Assert-True ($menuTexts -contains 'dev サーバーは待機として出す' -and $menuTexts -contains '待機として出す') 'トレイのメニューに「dev サーバーは待機として出す」、行の右クリックに「待機として出す」がある'
+$menuIds = @($shellAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'New-TextMenuItem' }, $true) | ForEach-Object { $_.CommandElements[1].Extent.Text.Trim("'") })
+Assert-True ($menuIds -ccontains 'menu.serverIdle' -and $menuIds -ccontains 'row.showIdle' -and (Get-AndonText 'menu.serverIdle') -ceq 'dev サーバーは待機として出す' -and (Get-AndonText 'row.showIdle') -ceq '待機として出す') 'トレイのメニューに「dev サーバーは待機として出す」、行の右クリックに「待機として出す」がある'
 
 # ---------------------------------------------------------------------------
 Write-Host '== Get-AlertLevel / Get-AlertNotice'
@@ -476,6 +478,15 @@ Assert-Equal $model.alert 'waiting' 'デバイス表示: 全体の状態は待�
 Assert-Equal $model.pending 1 'デバイス表示: 待ち・完了の件数'
 Assert-Equal $model.rows.Count 3 'デバイス表示: 行の数'
 Assert-Equal $model.rows[0].label '許可待ち' 'デバイス表示: 許可待ちの文'
+Assert-Equal "$($model.lang)|$($model.rows[0].status)|$($model.rows[1].status)|$($model.rows[2].status)|$($model.rows[0].Contains('text'))" 'ja|permission|busy|shell|False' 'デバイス表示: 言語と、状態の符号。日本語なら text は書かない'
+$script:AndonLanguage = 'en'
+try {
+    $modelEn = Get-DeviceStateModel -Entries $deviceEntries -Now $deviceNow
+    $modelOne = Get-DeviceStateModel -Entries $deviceEntries[0] -Now $deviceNow
+    Assert-Equal "$($modelEn.lang)|$(@($modelEn.rows | ForEach-Object { $_.label + '=' + $_.text }) -join ',')" 'en|許可待ち=Needs permission,実行中=Running,シェル実行中=Shell running' 'デバイス表示: 英語なら text に英語。label は、前の端末のために日本語のまま'
+    Assert-Equal "$(@($modelOne.rows).Count)|$(@($modelOne.rows)[0].text)" '1|Needs permission' 'デバイス表示: 1 件だけでも同じ'
+}
+finally { $script:AndonLanguage = 'ja' }
 Assert-Equal $model.rows[0].style 0 'デバイス表示: 待ちの色の番号'
 Assert-Equal $model.rows[0].since ([long]([DateTimeOffset]$deviceNow.AddMinutes(-3)).ToUnixTimeSeconds()) 'デバイス表示: Since は Unix 秒'
 Assert-Equal $model.rows[1].name 'beta' 'デバイス表示: 名前がなければフォルダの名前'
@@ -1260,7 +1271,7 @@ Write-Host '== 利用者が読む文の表記: andon を「終わらせる」で
 $endPattern = 'andon\s*(を|は|が|に)終わ'
 # README.md と SECURITY.md、docs は英語なので見ない
 Assert-Equal ([regex]::IsMatch((Get-Content -LiteralPath (Join-Path $root 'README.txt') -Raw -Encoding UTF8), $endPattern)) $false 'README.txt は、andon が終わることを「終了」と書く'
-foreach ($scriptName in 'andon.ps1', 'install.ps1') {
+foreach ($scriptName in 'andon-text.ps1', 'andon.ps1', 'install.ps1') {
     # コメントは開発者向けなので見ない。画面とコンソールに出る文字列だけを見る
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $scriptName), [ref]$null, [ref]$null)
     $strings = @($scriptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
@@ -1417,7 +1428,7 @@ $noticeImage = [System.Drawing.Image]::FromFile((Join-Path $root 'andon.png'))
 try { Assert-Equal "$($noticeImage.RawFormat.Guid -eq [System.Drawing.Imaging.ImageFormat]::Png.Guid)|$($noticeImage.Width)x$($noticeImage.Height)|$($noticeImage.GetPixel(0, 0).A)" 'True|96x96|0' '通知のアイコンは、背景が透明な 96 px の PNG' }
 finally { $noticeImage.Dispose() }
 Assert-Equal (Test-AndonCommandLine -CommandLine 'powershell.exe -NoProfile -File "C:\x\andon-device-bridge.ps1" -ParentPid 1') $false 'ブリッジを、andon と取り違えて止めない'
-Assert-True ($andonText.Contains("ToolStripMenuItem('外部デバイスに表示する')")) 'トレイのメニューに「外部デバイスに表示する」を出す'
+Assert-True ($andonText.Contains("`$miDevice = New-TextMenuItem 'menu.device'") -and (Get-AndonText 'menu.device') -ceq '外部デバイスに表示する') 'トレイのメニューに「外部デバイスに表示する」を出す'
 Assert-Equal ([regex]::Matches($andonText, '(?m)^\s+try \{ Sync-DeviceBridge \} catch \{ \}').Count) 2 'メニューで切り替えたときと timer で、ブリッジをオン・オフに合わせる'
 $bridgeStopAt = $andonText.IndexOf('try { Stop-DeviceBridge -Bridge $script:DeviceBridge } catch { }')
 Assert-True ($bridgeStopAt -ge 0 -and $bridgeStopAt -lt $andonText.IndexOf('$script:Mutex.ReleaseMutex()')) 'andon を終了するとき、mutex を放す前にブリッジを止める'
@@ -1426,8 +1437,8 @@ $deviceStartupAt = $andonText.IndexOf('Remove-AndonDeviceState   # 起動した�
 Assert-True ($deviceMutexAt -ge 0 -and $deviceStartupAt -gt $deviceMutexAt) 'デバイス表示: 起動したときに、前回の残りを消す。二重起動の確かめより後に置く（テストと 2 つ目の起動は、実際のファイルに触れない）'
 
 Write-Host '== VS Code がなくても起動する・セッションを映しているウィンドウを開く'
-Assert-Equal ($andonText.Contains("MessageBox]::Show('VS Code の code.cmd")) $false 'VS Code（code.cmd）が見つからなくても起動する（メッセージを出して終わらない）'
-Assert-True ($andonText.Contains("`$miOpen = `$menu.Items.Add('開く')")) '行の右クリックのメニューは「開く」（VS Code の外のセッションも開く）'
+Assert-Equal ([regex]::IsMatch($andonText, '(Show-AndonMessage|Confirm-AndonAction)[^\r\n]*code\.cmd')) $false 'VS Code（code.cmd）が見つからなくても起動する（メッセージを出して終わらない）'
+Assert-True ($andonText.Contains("`$miOpen = New-TextMenuItem 'row.open'") -and (Get-AndonText 'row.open') -ceq '開く') '行の右クリックのメニューは「開く」（VS Code の外のセッションも開く）'
 Assert-True ($andonText -match '(?s)function Open-Session \{.{0,900}?Find-SessionWindow -Entry \$Entry') 'セッションを開くときは、まずセッションを映しているウィンドウを探す'
 Assert-True ($andonText -match '(?s)function Open-Session \{.{0,1500}?\[AndonSessionWindow\]::Show\(\[long\]\$window\.Handle\).{0,200}?if \(\$window\.OrcaPath\) \{\s+try \{ Start-OrcaTabSwitch') 'Orca のセッションは、先に Orca のウィンドウを前面に出してから、タブを切り替える（D-124）'
 Assert-True ($andonText -match 'Find-SessionWindow -Entry \$e -CodeProcessName \$script:CodeProcessName -Processes \$procs -Windows \$wins -AppWindows \$apps') '点滅を始めるときも、Orca のウィンドウの一覧を渡す（Orca のセッションを見分ける）'
@@ -1436,7 +1447,7 @@ Assert-True ($andonText -match '(?s)\$script:OrcaTimer\.Add_Tick\(\{\s+try \{ Up
 Assert-True ($andonText -match '(?s)\$form\.Add_FormClosed\(\{.{0,200}?Stop-OrcaTabSwitch') '終了するとき、動いている Orca の CLI を止める'
 Assert-True ($andonText -match '(?m)^try \{ Initialize-SessionWindowType \} catch \{ \}') '起動したときに、ウィンドウを探す型を定義しておく（初めてクリックしたときに待たせない）'
 Assert-Equal ([regex]::Matches($andonText, '-ForegroundWindow \(\[AndonWindow\]::GetForegroundWindow\(\)\.ToInt64\(\)\)').Count) 2 '点滅を始めるときと止めるときに、前面のウィンドウも渡す（ターミナルのセッションを見分ける）'
-Assert-True ($installText.Contains('注意: VS Code の code.cmd が見つかりません。andon は動きますが、クリックしても VS Code では開けません（cmd や PowerShell のウィンドウは前面に出せます）。')) 'install.ps1 は、VS Code がなくても andon が動くことを伝える'
+Assert-True ($installText.Contains("(Get-AndonText 'install.noVSCode')") -and (Get-AndonText 'install.noVSCode') -ceq '注意: VS Code の code.cmd が見つかりません。andon は動きますが、クリックしても VS Code では開けません（cmd や PowerShell のウィンドウは前面に出せます）。') 'install.ps1 は、VS Code がなくても andon が動くことを伝える'
 
 # ---------------------------------------------------------------------------
 Write-Host '== install.ps1: レジストリ'
@@ -2003,7 +2014,7 @@ $verticalAst = $andonAst.Find({ param($n) $n -is [System.Management.Automation.L
 Assert-True ($verticalAst -and $verticalAst.Extent.Text.Contains('PathEllipsis')) '下の段は、フォルダの途中を省略して最後のフォルダ名を残す（PathEllipsis。D-75）'
 $themeAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miTheme)')
 $verticalAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miHorizontal)')
-$exitAdd = $andonText.IndexOf('$trayMenu.Items.Add(''終了'')')
+$exitAdd = $andonText.IndexOf('$trayMenu.Items.Add($miExit)')
 Assert-True ($themeAdd -ge 0 -and $verticalAdd -gt $themeAdd -and $exitAdd -gt $verticalAdd) '「表示」ではテーマの下に横並びを置く'
 # 初めは縦表示。前に選んだものがあれば、それに従う（D-269）
 $layoutCases = @($null, [pscustomobject]@{ Vertical = $null }, [pscustomobject]@{ Vertical = $true }, [pscustomobject]@{ Vertical = $false })
@@ -2013,11 +2024,11 @@ Assert-Equal $layoutSizes '300x420,640x230' '初めてのウィンドウは、�
 Assert-Equal ([regex]::Matches($andonText, '\$script:Vertical = Test-VerticalLayout \$script:Settings').Count) 1 '起動したときの並べ方は、Test-VerticalLayout で決める'
 $layoutAt = @('$script:Settings = Read-AndonSettings', '$script:Vertical = Test-VerticalLayout', '$defaultSize = Get-DefaultClientSize -Vertical $script:Vertical', '$form.ClientSize = ', '$placement = Get-WindowPlacement') | ForEach-Object { $andonText.IndexOf($_) }
 Assert-True ($layoutAt[0] -ge 0 -and (@($layoutAt | Sort-Object) -join ',') -eq ($layoutAt -join ',')) '設定を読み、並べ方を決めてから、初めの大きさと置く場所を決める'
-Assert-True ($andonText.Contains("`$miHorizontal = New-Object System.Windows.Forms.ToolStripMenuItem('横並び')")) '切り替えの項目は「横並び」'
+Assert-True ($andonText.Contains("`$miHorizontal = New-TextMenuItem 'menu.horizontal'") -and (Get-AndonText 'menu.horizontal') -ceq '横並び') '切り替えの項目は「横並び」'
 Assert-True ($andonText.Contains('$miHorizontal.Checked = -not $script:Vertical')) '横並びのときに、チェックを付ける'
 Assert-True ($andonText -match '\$miHorizontal\.Add_Click\(\{\s+\$script:Vertical = -not \$script:Vertical\s+try \{ Write-AndonSettings [^\r\n]*Vertical = \[int\]\$script:Vertical') '選ぶと切り替えて、覚える'
 
-Assert-True ($andonText.Contains("`$miShow = `$trayMenu.Items.Add('andon を表示')")) 'トレイのメニューの、ウィンドウを出す項目は「andon を表示」（D-164）'
+Assert-True ($andonText.Contains("`$miShow = New-TextMenuItem 'menu.show'") -and (Get-AndonText 'menu.show') -ceq 'andon を表示') 'トレイのメニューの、ウィンドウを出す項目は「andon を表示」（D-164）'
 
 function Get-AndonFunctionText { param([string]$Name) $f = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }.GetNewClosure(), $true); if ($f) { return $f.Extent.Text }; return '' }
 
@@ -2263,11 +2274,12 @@ $localSessionsAdd = $andonText.IndexOf('$miSessions.DropDownItems.Add($miLocalSe
 $orcaSessionsAdd = $andonText.IndexOf('$miSessions.DropDownItems.Add($miOrcaSessions)')
 Assert-True ($localSessionsAdd -ge 0 -and $orcaSessionsAdd -gt $localSessionsAdd) '「セッションと通知」はターミナル、Orca の順'
 Assert-True ($andonText.Contains('$miAgents.DropDownItems.Add($miCodex)') -and $andonText.Contains('$miAgents.DropDownItems.Add($miRepair)')) 'Codex の設定と修復は同じサブメニューに置く'
-Assert-True ($andonText.Contains('$miUsage.DropDownItems.Add($miLimits)') -and $andonText.Contains('$miUsage.DropDownItems.Add(''残量で表示'')')) 'リミットと残量表示を利用状況にまとめる'
+Assert-True ($andonText.Contains('$miUsage.DropDownItems.Add($miLimits)') -and $andonText.Contains('$miUsage.DropDownItems.Add($miRemaining)') -and (Get-AndonText 'menu.remaining') -ceq '残量で表示') 'リミットと残量表示を利用状況にまとめる'
 Assert-True ((Get-AndonFunctionText 'Update-AndonTheme').Contains('$miView.DropDown, $miUsage.DropDown, $miSessions.DropDown, $miAgents.DropDown')) '設定のサブメニューもテーマに合わせる'
-Assert-True ($andonText.Contains("New-GroupModeMenu -Text 'ターミナルのセッション' -Group 'local'") -and $andonText.Contains("New-GroupModeMenu -Text 'Orca のセッション' -Group 'orca'")) 'メニューの名前は「ターミナルのセッション」と「Orca のセッション」（D-162）'
+Assert-True ($andonText.Contains("New-GroupModeMenu -Key 'menu.localSessions' -Group 'local'") -and $andonText.Contains("New-GroupModeMenu -Key 'menu.orcaSessions' -Group 'orca'") -and "$(Get-AndonText 'menu.localSessions')|$(Get-AndonText 'menu.orcaSessions')" -ceq 'ターミナルのセッション|Orca のセッション') 'メニューの名前は「ターミナルのセッション」と「Orca のセッション」（D-162）'
 $groupMenu = Get-AndonFunctionText 'New-GroupModeMenu'
-Assert-True ($groupMenu.Contains("Text = '表示して通知する'; Mode = `$script:ModeNotify") -and $groupMenu.Contains("Text = '表示するだけ（通知しない）'; Mode = `$script:ModeShow") -and $groupMenu.Contains("Text = '表示しない'; Mode = `$script:ModeHide")) 'グループごとに、表示して通知する・表示するだけ・出さないから選ぶ'
+Assert-True ($groupMenu.Contains("Key = 'menu.modeNotify'; Mode = `$script:ModeNotify") -and $groupMenu.Contains("Key = 'menu.modeShow'; Mode = `$script:ModeShow") -and $groupMenu.Contains("Key = 'menu.modeHide'; Mode = `$script:ModeHide") -and
+    (@('menu.modeNotify', 'menu.modeShow', 'menu.modeHide' | ForEach-Object { Get-AndonText $_ }) -join '|') -ceq '表示して通知する|表示するだけ（通知しない）|表示しない') 'グループごとに、表示して通知する・表示するだけ・出さないから選ぶ'
 Assert-True ($andonText.Contains('$sessionModes = Get-SessionModes $script:Settings') -and $andonText.Contains('$script:LocalMode = $sessionModes.Local') -and $andonText.Contains('$script:OrcaMode = $sessionModes.Orca')) '起動したときに、覚えた扱い（なければ既定と、OrcaNotify の引き継ぎ）を使う'
 Assert-True ($andonText.Contains('$miOrcaSessions.Visible = $orcaRunning -or $script:OrcaMode -ne $script:ModeShow') -and $andonText.Contains('$miOrcaRemote.Enabled = $script:OrcaMode -ne $script:ModeHide')) '「Orca のセッション」は Orca が動いているか既定から変えたときだけ出し、「表示しない」のあいだはリモートを選べない'
 Assert-True ((Get-AndonFunctionText 'Update-AndonTheme').Contains('$miLocalSessions.DropDown, $miOrcaSessions.DropDown')) 'ダークでは、グループのサブメニューも暗く塗る'
@@ -2311,7 +2323,7 @@ Assert-True ((Get-AndonFunctionText 'Get-AlertWindows') -match '(?s)if \(Test-Or
 Assert-True ($andonText -match '(?s)\$remote = Update-OrcaRemote -Now \$now.{0,400}catch \{ try \{ Stop-OrcaRemotePoll \} catch \{ \} \}') 'リモートを読む処理が失敗しても、ほかのセッションの表示は続ける'
 Assert-True ($andonText -match '(?s)\$form.Add_FormClosed\(\{.{0,300}Stop-OrcaRemotePoll') '終了するときに、リモートを読んでいる CLI を止める'
 $remoteClick = [regex]::Match($andonText, '(?s)\$miOrcaRemote.Add_DropDownOpening\(\{.*?\r?\n    \}\)').Value
-Assert-True ($remoteClick.Contains('MessageBoxButtons]::YesNo') -and $remoteClick.Contains('MessageBoxDefaultButton]::Button2') -and $remoteClick.Contains('if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }')) 'ペアリング先を選ぶときは、通信することを示して確かめる（初めから選ばれているのは「いいえ」）'
+Assert-True ($remoteClick.Contains("if (-not (Confirm-AndonAction -Text (Get-AndonText 'orca.ask' `$row.Name) -DefaultNo)) { return }") -and (Get-AndonText 'orca.ask' 'x').Contains('通信します')) 'ペアリング先を選ぶときは、通信することを示して確かめる（初めから選ばれているのは「いいえ」）'
 
 $dueNext = @{ 'a' = $t0.AddSeconds(30); 'b' = $t0.AddSeconds(10) }
 Assert-Equal "$((Get-OrcaRemoteDue -Ids @('a', 'b') -Next $dueNext).Id)|$((Get-OrcaRemoteDue -Ids @('a', 'b') -Next $dueNext).At -eq $t0.AddSeconds(10))" 'b|True' '次に読むのは、読む時刻が一番早いペアリング先'
@@ -2477,6 +2489,7 @@ try {
     Assert-True ($cmdText.Contains('"%ANDON_PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1"')) 'install.cmd は、隣の install.ps1 を引用符で囲んで渡す'
     Assert-Equal ([regex]::IsMatch($cmdText, '(?im)^\s*(rem|::).*%')) $false 'install.cmd の注釈に % を書かない（rem の行も % を展開する）'
     $readmeTxt = Get-Content -LiteralPath (Join-Path $root 'README.txt') -Raw -Encoding UTF8
+    Assert-True ($readmeTxt.IndexOf('Install and update') -ge 0 -and $readmeTxt.IndexOf('Install and update') -lt $readmeTxt.IndexOf('インストール・アップデート')) 'README.txt は、英語、日本語の順'
     Assert-Equal ([regex]::IsMatch($readmeTxt, '入れ|入る|入り')) $false 'README.txt は「入れる」ではなく「インストール」「アップデート」と書く'
     $removeCalls = @([regex]::Matches((Get-Content -LiteralPath $PSCommandPath -Raw -Encoding UTF8), '(?m)^(?!\s*#).*\bRemove-AndonRegistry\s+-.*$') | ForEach-Object { $_.Value })
     # 場所の引数は、関数の定義から取る（引数を足したときに、ここを直し忘れても漏れない）
@@ -2964,7 +2977,7 @@ try {
     Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Open-Session' }) 'Invoke-OpenSession' 'Open-Session は、失敗を通知する Invoke-OpenSession からだけ呼ぶ'
     # アップデートの表示は、トレイのメニューとウィンドウの下端のボタンで、いつも揃える
     Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -match '^\$(miUpdate|btnUpdate)\.(Text|Enabled)$' }) 'Set-UpdateAction' 'アップデートの文と、選べるかを、メニューかボタンの片方だけで変えない'
-    Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Set-UpdateAction' }) 'Show-UpdateAvailable,Show-UpdateFailure,Start-AndonUpdate' '見つけたとき、落とし始めたとき、失敗したときに、メニューとボタンをまとめて変える'
+    Assert-Equal (Get-CallerNames { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Set-UpdateAction' }) 'Show-UpdateAvailable,Show-UpdateFailure,Start-AndonUpdate,Update-AndonLanguage' '見つけたとき、落とし始めたとき、失敗したとき、言語を変えたときに、メニューとボタンをまとめて変える'
     Assert-True ($stateCalls.Count -ge 1 -and @($stateCalls | Where-Object { $_.Extent.Text -notmatch '-SessionsDir\s+\$script:SessionsDir\b' }).Count -eq 0) 'Update-SessionState を呼ぶ所は、どれも sessions フォルダを渡す'
 
     Write-Host '== Resolve-VSCodeTarget'
@@ -5551,8 +5564,8 @@ Assert-Equal (Step-Compact 10 'busy' -Pre 9) 'False|busy|False|10' '待ちから
 Assert-Equal (Step-Compact 42 'idle' -Pre 9 -Post 41) 'True|idle|True|42' '待ちから始まった実行中の完了は知らせる'
 $script:State = @{}
 
-Assert-True ((Get-AndonFunctionText 'Set-ClaudeCompactHookEnabled') -match '(?s)MessageBox\]::Show\(\$ask.+DialogResult\]::Yes\) \{ return \}.+Set-AndonClaudeHooks -Enabled \$true') 'メニューで選んだとき、何を書くかを示して確かめてから、settings.json に足す'
-Assert-True ((Get-AndonFunctionText 'Set-ClaudeCompactHookEnabled') -match 'PreCompact.+PostCompact') '確かめる画面に、足す hook を 2 つとも書く'
+Assert-True ((Get-AndonFunctionText 'Set-ClaudeCompactHookEnabled') -match '(?s)if \(-not \(Confirm-AndonAction -Text \(Get-AndonText ''claude\.compactAsk''.+?\{ return \}.+Set-AndonClaudeHooks -Enabled \$true') 'メニューで選んだとき、何を書くかを示して確かめてから、settings.json に足す'
+Assert-True ((Get-AndonText 'claude.compactAsk' -Language 'ja') -match 'PreCompact.+PostCompact' -and (Get-AndonText 'claude.compactAsk' -Language 'en') -match 'PreCompact.+PostCompact') '確かめる画面に、足す hook を 2 つとも書く'
 $andonText = [IO.File]::ReadAllText((Join-Path $root 'andon.ps1'))
 Assert-True ($andonText.Contains('-SessionsDir $script:SessionsDir -Compactions $compactions')) 'timer は、圧縮の記録を Update-SessionState に渡す'
 Assert-True ($andonText.Contains('$miCompact.Add_Click({') -and $andonText.Contains('$miCompact.Visible = $script:ClaudeHookLoaded')) 'トレイのメニューに項目があり、hook のスクリプトを読めたときだけ出す'
@@ -5603,7 +5616,7 @@ $rvIgnored = New-GroupEntry 'g9' 'orca' 'idle' $true
 $rvIgnored | Add-Member -NotePropertyName Ignored -NotePropertyValue $true
 Assert-Equal "$(Clear-GroupUnread -Entries @($rvIgnored) -Group 'orca')|$($rvIgnored.Unread)" 'False|True' '「表示しない」から戻しても、無視した行の完了は既読にしない'
 Assert-True ((Get-AndonFunctionText 'Set-AllRead') -match 'Test-EntryAsking \$e\) -and \(Get-EntryMode -Entry \$e -LocalMode \$script:LocalMode -OrcaMode \$script:OrcaMode\) -le 0\) \{ continue \}') '「すべて既読」は、「表示しない」で隠している待ちを確認済みにしない'
-Assert-True ((Get-AndonFunctionText 'Set-ClaudeCompactHookEnabled').Contains('圧縮のきっかけ')) '確かめる画面に、きっかけも書くと示す'
+Assert-True ((Get-AndonText 'claude.compactAsk' -Language 'ja').Contains('圧縮のきっかけ') -and (Get-AndonText 'claude.compactAsk' -Language 'en').Contains('whether it was manual or automatic')) '確かめる画面に、きっかけも書くと示す'
 # ---------------------------------------------------------------------------
 Write-Host '== リミット（D-259、D-260）: 答えを読む'
 # 例の値は作りもの。本物の claude と codex は起動しない
@@ -5842,7 +5855,7 @@ $r = Get-TestLimitLayout @((New-TestLimitRow 40 'note:50'), (New-TestLimitRow 36
 Assert-Equal "$($r.Kind)|$($r.Rows[0].Cells[0].Note)|$($r.Rows[1].Cells[0].X -gt $r.Rows[0].Cells[0].X + 50)" 'line|50|True' '取得中でも、入る幅なら 1 行に並べる'
 
 Write-Host '== アップデートするかを尋ねる画面'
-$dialogNames = 'ConvertTo-ThemeColor', 'Set-ThemeColors', 'Set-ThemeButton', 'Set-DialogTheme', 'New-UpdateDialog'
+$dialogNames = 'ConvertTo-ThemeColor', 'Set-ThemeColors', 'Set-ThemeButton', 'Set-DialogTheme', 'New-AndonDialog'
 $form = New-Object System.Windows.Forms.Form
 try {
     foreach ($fn in $dialogNames) { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
@@ -5850,7 +5863,7 @@ try {
     $script:Palette = Get-ThemePalette -Theme 'Light'
     foreach ($scale in 1, 1.5) {
         # 画面には出さず、並べた結果だけを見る
-        $dlg = New-UpdateDialog -Info ([pscustomobject]@{ Version = '9.8.7' })
+        $dlg = New-AndonDialog -Title (Get-AndonText 'update.title') -Text (Get-UpdatePrompt -Version '9.8.7' -CurrentVersion '9.8.6') -Yes (Get-AndonText 'update.yes') -No (Get-AndonText 'update.no')
         try {
             [void]$dlg.Handle
             $dlg.PerformLayout()
@@ -5865,9 +5878,18 @@ try {
             Assert-Equal "$dlgLeft,$dlgTop" "$([int](20 * $scale)),$([int](18 * $scale))" "アップデートの画面の文は、左と上に余白を空ける（倍率 $scale）"
             Assert-True ($dlgRight -ge $dlgLeft -and $dlgButtonRight -eq $dlgLeft -and $dlgBottom -ge [int](14 * $scale)) "右と下にも余白を空け、ボタンの右端は文の左端と同じだけ空ける（倍率 $scale。右 $dlgRight、ボタンの右 $dlgButtonRight、下 $dlgBottom）"
             Assert-Equal "$($dlg.AcceptButton.Text)|$($dlg.CancelButton.Text)" 'アップデートする|しない' 'Enter でアップデートする、Esc でしない'
+            Assert-Equal "$($dlg.ActiveControl.Text)|$($dlg.TopMost)|$($dlgText.UseMnemonic)" 'アップデートする|True|False' '初めに選んでおくボタンも同じ。手前に出し、文の & はそのまま出す'
         }
         finally { $dlg.Dispose() }
     }
+    # -DefaultNo: Enter と Esc のどちらでも「いいえ」。ボタンが 1 つなら、Enter と Esc のどちらでも閉じる
+    $scale = 1
+    $dlg = New-AndonDialog -Title 'andon' -Text 'x' -Yes (Get-AndonText 'dialog.yes') -No (Get-AndonText 'dialog.no') -DefaultNo
+    try { Assert-Equal "$($dlg.AcceptButton.DialogResult)|$($dlg.CancelButton.DialogResult)|$($dlg.ActiveControl.DialogResult)" 'No|No|No' '外と通信する設定などは、初めから選ばれているのを「いいえ」にする' }
+    finally { $dlg.Dispose() }
+    $dlg = New-AndonDialog -Title 'andon' -Text 'x' -Yes (Get-AndonText 'dialog.ok')
+    try { Assert-Equal "$($dlg.Controls[0].Controls[1].Controls.Count)|$($dlg.AcceptButton.Text)|$($dlg.CancelButton.Text)" '1|OK|OK' '知らせるだけの画面のボタンは 1 つ' }
+    finally { $dlg.Dispose() }
 }
 finally {
     $form.Dispose()
@@ -6057,7 +6079,188 @@ Assert-True ($andonText -match '(?s)\$form\.Add_Layout\(\{.{0,400}?Update-LimitL
 Assert-True ($andonText.Contains('-Wanted $form.Visible -Start {')) '聞くのは、ウィンドウを出しているあいだだけ'
 Assert-True ((Get-AndonFunctionText 'Start-LimitPoll') -match '(?s)LimitSessionIds = .*Start-RedirectedProcess') 'claude の ID は、起動する前に覚える'
 Assert-True ($andonText -match '(?s)\$form\.Add_FormClosed\(\{.*?Stop-Limits.*?ReleaseMutex') '終了するときに、聞いている途中のプロセスを片付ける'
-Assert-True ($andonText -match '(?s)\$miLimits\.Add_Click\(\{.*?Anthropic.*?OpenAI.*?MessageBoxButtons\]::YesNo.*?LimitsShown = \$enabled') '出す前に、何を動かし、どこへ通信するかを示して確かめる'
+Assert-True ($andonText -match '(?s)\$miLimits\.Add_Click\(\{.*?if \(-not \(Confirm-AndonAction -Text \(Get-AndonText ''limit\.ask''\)\)\) \{ return \}.*?LimitsShown = \$enabled' -and (Get-AndonText 'limit.ask') -match '(?s)Anthropic.*OpenAI') '出す前に、何を動かし、どこへ通信するかを示して確かめる'
+
+Write-Host '== andon-text.ps1: the table of texts'
+$textBad = @(foreach ($id in $script:AndonTexts.Keys) {
+        $pair = @($script:AndonTexts[$id])
+        if ($pair.Count -ne 2 -or -not $pair[0] -or -not $pair[1]) { "${id}: not a pair"; continue }
+        $holes = @($pair | ForEach-Object { @([regex]::Matches($_, '\{\d+\}') | ForEach-Object { $_.Value } | Sort-Object -Unique) -join ',' })
+        if ($holes[0] -cne $holes[1]) { "${id}: $($holes -join ' / ')" }
+        if ($pair[1] -match '[\u3000-\u9fff\uff00-\uffef]' -and $id -cne 'menu.language') { "${id}: Japanese in the English text" }
+        foreach ($t in $pair) { try { [void][string]::Format($t, 'a', 'b', 'c') } catch { "${id}: $($_.Exception.Message)" } }
+    })
+Assert-Equal ($textBad -join ' | ') '' 'Every text has Japanese and English with the same placeholders'
+$textRoots = (@($script:AndonTexts.Keys | ForEach-Object { ($_ -split '\.')[0] } | Sort-Object -Unique) -join '|')
+# The status codes are put together with 'status.' (Get-StateLabel)
+$usedIds = @{}
+foreach ($code in 'permission', 'request', 'question', 'waiting', 'error', 'done', 'busy', 'shell', 'idle', 'idleServer', 'idleShell') { $usedIds["status.$code"] = $true }
+$codeJapanese = New-Object System.Collections.Generic.List[string]
+foreach ($scriptName in 'andon.ps1', 'install.ps1', 'andon-claude-hook.ps1', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1') {
+    $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $scriptName), [ref]$null, [ref]$null)
+    foreach ($s in $scriptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true)) {
+        if ([string]$s.StringConstantType -match 'HereString') { continue }   # the C# code has Japanese comments, but shows no text
+        if ($s.Value -cmatch "^($textRoots)\.[a-z][A-Za-z0-9]*$" -and $s.Value -notmatch '\.(ps1|cmd|exe|json)$') { $usedIds[$s.Value] = $true }
+        if ($s.Value -match '[\u3040-\u30ff\u4e00-\u9fff]') { $codeJapanese.Add("${scriptName}: $($s.Value)") }
+    }
+}
+Assert-Equal (@($usedIds.Keys | Where-Object { -not $script:AndonTexts.ContainsKey($_) } | Sort-Object) -join ',') '' 'Every key that the scripts use is in the table'
+Assert-Equal (@($script:AndonTexts.Keys | Where-Object { -not $usedIds.ContainsKey($_) } | Sort-Object) -join ',') '' 'Every key in the table is used'
+$codeJapanese.Sort([StringComparer]::Ordinal)
+Assert-Equal ($codeJapanese -join ' | ') (@('andon.ps1: 日本語', 'andon.ps1: 漢Ag', 'andon.ps1: 漢Ag',
+        'install.ps1: andon-text.ps1 が見つかりません。zip を「すべて展開」してから、もう一度実行してください。') -join ' | ') 'No other Japanese text is written directly in the scripts'
+Assert-Equal ([regex]::Matches($andonText, '\[System\.Windows\.Forms\.MessageBox\]').Count) 0 'andon does not use MessageBox: its buttons follow the language of Windows, not of andon'
+# Messages that name a menu item or a button use the name on the screen
+foreach ($quote in @(@('install.logonDisabled', 'menu.logon'), @('install.logonOff', 'menu.logon'), @('install.notStopped', 'menu.exit'))) {
+    foreach ($lang in 'ja', 'en') {
+        Assert-True ((Get-AndonText $quote[0] -Language $lang).Contains((Get-AndonText $quote[1] -Language $lang))) "$($quote[0]) uses the name on the screen ($lang)"
+    }
+}
+foreach ($id in 'notice.logonOnFailed', 'notice.logonOffFailed') { Assert-True ((Get-AndonText $id -Language 'en').Contains((Get-AndonText 'menu.logon' -Language 'en'))) "$id uses the name on the screen" }
+foreach ($lang in 'ja', 'en') { Assert-True ((Get-AndonText 'update.noticeText' '9.8.7' $lang).Contains((Get-AndonText 'update.menu' '9.8.7' $lang))) "The update notification uses the name on the button ($lang)" }
+
+Write-Host '== andon-text.ps1: which language'
+$languageCases = @(@('System', 'ja-JP'), @('System', 'ja'), @('System', 'en-US'), @('System', 'de-DE'), @('System', ''), @('Japanese', 'en-US'), @('English', 'ja-JP'), @('other', 'ja-JP'), @($null, 'fr-FR'))
+Assert-Equal (@($languageCases | ForEach-Object { Resolve-AndonLanguage -Choice $_[0] -WindowsLanguage $_[1] }) -join ',') 'ja,ja,en,en,en,ja,en,ja,en' 'Japanese on a Japanese Windows, English on any other. The choice in the menu wins'
+Assert-True ((Get-WindowsUILanguage) -match '^[a-z]{2,3}(-|$)') 'The display language of Windows can be read'
+Assert-Equal "$(Get-AndonText 'no such text')|$(Get-AndonText 'status.busy' -Language 'en')|$(Get-AndonText 'status.busy' -Language 'ja')" 'no such text|Running|実行中' 'An unknown name returns the name'
+Assert-Equal "$(Get-AndonText 'window.countDone' 1234567 'en')|$(Get-AndonText 'notice.openFailed' 'unused' 'ja')|$(Get-AndonText 'window.error' 'a {0} b' 'en')" 'Finished 1234567|セッションを開けませんでした|Error: a {0} b' 'Values are filled in as they are'
+
+Write-Host '== English texts'
+$englishEntry = {
+    param([hashtable]$With)
+    $h = @{ Key = '1'; Kind = 'interactive'; Status = 'idle'; WaitingFor = ''; Unread = $false; Ignored = $false; ShellIdle = $false; Server = $null; Seen = $null }
+    foreach ($k in $With.Keys) { $h[$k] = $With[$k] }
+    [pscustomobject]$h
+}
+$englishCases = @(
+    @(@{ Status = 'waiting'; WaitingFor = 'permission prompt' }, 'Needs permission', '許可待ち'),
+    @(@{ Kind = 'codex'; Status = 'waiting'; WaitingFor = 'permission prompt' }, 'Permission requested', '許可要求'),
+    @(@{ Status = 'waiting'; WaitingFor = 'input needed' }, 'Needs answer', '質問待ち'),
+    @(@{ Status = 'waiting'; WaitingFor = 'dialog open' }, 'Waiting (dialog open)', '待ち（dialog open）'),
+    @(@{ Status = 'waiting' }, 'Waiting', '待ち'), @(@{ Unread = $true }, 'Finished', '完了'), @(@{}, 'Idle', '待機'), @(@{ Status = 'busy' }, 'Running', '実行中'),
+    @(@{ Status = 'shell' }, 'Shell running', 'シェル実行中'), @(@{ Status = 'shell'; Unread = $true }, 'Finished', '完了'),
+    @(@{ Status = 'shell'; ShellIdle = $true; Server = $true }, 'Idle (server)', '待機（サーバー）'), @(@{ Status = 'shell'; ShellIdle = $true }, 'Idle (shell)', '待機（シェル）'),
+    @(@{ Ignored = $true }, 'Ignored (idle)', '無視（待機）'), @(@{ Status = 'waiting'; WaitingFor = 'approval'; Ignored = $true }, 'Ignored (needs permission)', '無視（許可待ち）'),
+    @(@{ Kind = 'codex'; Status = 'error' }, 'Error', 'エラー'), @(@{ Status = 'odd' }, 'odd', 'odd'))
+foreach ($c in $englishCases) {
+    $e = & $englishEntry $c[0]
+    Assert-Equal "$(Get-StatusLabel $e 'en')|$(Get-StatusLabel $e 'ja')" "$($c[1])|$($c[2])" "Status: $($c[1])"
+}
+$e = & $englishEntry @{ Status = 'waiting'; WaitingFor = 'input needed' }
+Set-EntrySeen $e
+Assert-Equal "$(Get-StatusLabel $e 'en')|$(Get-StatusLabel $e 'ja')" 'Needs answer (seen)|質問待ち（確認済み）' 'Status: looked at'
+Assert-Equal "$(Get-StatusColumnWidth 'ja')|$((Get-DefaultClientSize -Vertical $false -Language 'ja').Width)|$((Get-DefaultClientSize -Vertical $true -Language 'en').Width)" '80|640|300' 'The Japanese widths stay as they were'
+$columnFont = New-Object System.Drawing.Font('Yu Gothic UI', 12, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)   # 9 pt at 96 dpi
+try {
+    if ($columnFont.Name -ceq 'Yu Gothic UI') {
+        $widest = (@('Needs permission (seen)', 'Ignored (needs permission)', 'Permission requested (seen)', 'Shell running') | ForEach-Object { [System.Windows.Forms.TextRenderer]::MeasureText($_, $columnFont).Width } | Measure-Object -Maximum).Maximum
+        Assert-True ($widest + 6 -le (Get-StatusColumnWidth 'en')) "The common English statuses fit in the column ($widest px)"
+    }
+    else { Write-Host '[SKIP] Yu Gothic UI is not installed' }
+}
+finally { $columnFont.Dispose() }
+$enNow = [datetime]'2026-01-02T03:04:05'
+$script:AndonLanguage = 'en'
+try {
+    Assert-Equal (@(5, 65, 3725 | ForEach-Object { Format-Elapsed ([TimeSpan]::FromSeconds($_)) }) -join ',') '5s,1m,1h 2m' 'Elapsed time'
+    Assert-Equal "$(Format-LimitRest ([TimeSpan]::FromMinutes(59)))|$(Format-LimitRest ([TimeSpan]::FromMinutes(150)))|$(Format-LimitRest ([TimeSpan]::FromHours(50)))|$(Format-LimitTime $enNow.AddDays(3) $enNow)" '59m|2h 30m|2d 2h|Jan 5 03:04' 'Time until a reset. The name of the month does not depend on the culture of this PC'
+    Assert-Equal (Get-UpdatePrompt -Version '9.8.7' -CurrentVersion '9.8.6').Replace("`r`n", "`n") "andon v9.8.7 is available. You have v9.8.6.`n`nUpdating closes andon, installs the new version, and starts andon again." 'The question before an update'
+    $command = Get-UpdateCommand -InstallScript "C:\a'b\install.ps1"
+    $commandText = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(($command.Arguments -split ' ')[-1]))
+    $commandErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($commandText, [ref]$null, [ref]$commandErrors)
+    Assert-Equal "$(@($commandErrors).Count)|$($commandText.Contains("'Couldn''t update andon. Press Enter to close'"))" '0|True' 'The apostrophe in the English text does not break the update command'
+    try { ConvertFrom-SessionJson ''; $message = '' } catch { $message = $_.Exception.Message }
+    Assert-Equal $message 'claude agents --json returned nothing' 'The text of an error'
+    $states = @([pscustomobject]@{ Windows = @((New-LimitWindow -Label '5h' -TitleKey 'limit.fiveHours' -Used 1 -ResetsAt $null),
+                (New-LimitWindow -Label 'Opus' -TitleKey 'limit.weekOf' -TitleValue 'Opus' -Used 1 -ResetsAt $null), (New-LimitWindow -Label 'x' -Title 'x' -Used 1 -ResetsAt $null)) })
+    $before = @($states[0].Windows | ForEach-Object { $_.Title }) -join ','
+    $script:AndonLanguage = 'ja'
+    Update-LimitTitles $states
+    Assert-Equal "$before|$(@($states[0].Windows | ForEach-Object { $_.Title }) -join ',')" '5-hour,Weekly (Opus),x|5 時間,週（Opus）,x' 'The titles of the limits follow a change of language'
+}
+finally { $script:AndonLanguage = 'ja' }
+
+Write-Host '== The language in the tray menu'
+$langFunctions = 'Set-FixedText', 'New-TextMenuItem', 'Set-StatusLine', 'Update-ActionWidths', 'Update-AndonLanguage'
+$form = New-Object System.Windows.Forms.Form
+$lv = New-Object System.Windows.Forms.ListView
+$langChanged = @{ List = 0; Update = '' }
+try {
+    foreach ($fn in $langFunctions) { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
+    function Update-ListView { $langChanged.List++ }
+    function Hide-HoverTip { throw 'not open' }
+    function Set-UpdateAction { param([string]$Key, [string]$Version, [bool]$Enabled) $langChanged.Update = "$Key $Version $Enabled" }
+    $scale = 1
+    $script:TextTargets = New-Object System.Collections.ArrayList
+    $script:LimitStates = @()
+    $script:UpdateAction = @('update.menu', '9.8.7')
+    $miUpdate = [pscustomobject]@{ Enabled = $true }
+    $lblStatus = New-Object System.Windows.Forms.Label
+    $chkTop = New-Object System.Windows.Forms.CheckBox
+    $btnRead = New-Object System.Windows.Forms.Button
+    Set-FixedText $chkTop 'window.alwaysOnTop'
+    Set-FixedText $btnRead 'window.markAllRead'
+    Set-FixedText $lv.Columns.Add('', 80) 'column.status'
+    $langMenu = New-TextMenuItem 'menu.view'
+    Set-StatusLine 'window.refreshed' '01:02:03'
+    $langLine = { "$($chkTop.Text)|$($btnRead.Text)|$($lv.Columns[0].Text)|$($langMenu.Text)|$($lblStatus.Text)|$($lv.Columns[0].Width)" }
+    $langSeen = @(& $langLine)
+    $script:WindowsLanguage = 'ja-JP'
+    foreach ($choice in 'System', 'English', 'English', 'System') {
+        $script:LanguageChoice = $choice
+        Update-AndonLanguage
+        $langSeen += & $langLine
+    }
+    $langJa = '常に手前|すべて既読|状態|表示|更新 01:02:03|80'
+    $langEn = "$(Get-AndonText 'window.alwaysOnTop' -Language 'en')|$(Get-AndonText 'window.markAllRead' -Language 'en')|Status|View|Checked 01:02:03|160"
+    Assert-Equal ($langSeen -join ' ') (@($langJa, $langJa, $langEn, $langEn, $langJa) -join ' ') 'Choosing a language changes the texts at once, and back'
+    Assert-Equal "$($langChanged.List)|$($langChanged.Update)" '2|update.menu 9.8.7 True' 'The list and the update button are written again only when the language changes'
+}
+finally {
+    $script:AndonLanguage = 'ja'
+    $script:UpdateAction = $null
+    $form.Dispose(); $lv.Dispose()
+    foreach ($fn in $langFunctions + 'Update-ListView', 'Hide-HoverTip', 'Set-UpdateAction') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
+    Remove-Variable form, lv, scale, miUpdate, lblStatus, chkTop, btnRead -ErrorAction SilentlyContinue
+}
+$langAt = @('$script:Settings = Read-AndonSettings', '$script:AndonLanguage = Resolve-AndonLanguage -Choice $script:LanguageChoice', '$defaultSize = Get-DefaultClientSize', '$miUpdate = $trayMenu.Items.Add') | ForEach-Object { $andonText.IndexOf($_) }
+Assert-True ($langAt[0] -ge 0 -and $langAt[1] -gt $langAt[0] -and $langAt[2] -gt $langAt[1] -and $langAt[3] -gt $langAt[1]) 'The language is decided after reading the settings and before the size of the window and the menu'
+Assert-True ($andonText -match '(?s)foreach \(\$mi in \$miLanguageItems\) \{\s+\$mi\.Add_Click\(\{.*?Language = \[array\]::IndexOf\(\$script:AndonLanguageChoices, \$script:LanguageChoice\).*?Update-AndonLanguage') 'Choosing a language saves it and applies it'
+Assert-Equal ([regex]::Matches($andonText, 'ToolStripMenuItem\(''(日本語|English)''\)').Count) 2 'The names of the languages are written in the languages themselves'
+$langKey = 'HKCU:\Software\andon-test-' + [guid]::NewGuid().ToString('N')
+try {
+    Assert-Equal "$((Read-AndonSettings -Key $langKey).Language)" '' 'No choice yet'
+    $got = @(foreach ($value in 0, 1, 2, 3, -1) { Write-AndonSettings -Key $langKey -Values ([ordered]@{ Language = $value }); "[$((Read-AndonSettings -Key $langKey).Language)]" }) -join ''
+    Assert-Equal $got '[System][Japanese][English][][]' 'The choice is kept as a number, and an unknown number is ignored'
+}
+finally { if (Test-Path -LiteralPath $langKey) { Remove-Item -LiteralPath $langKey -Recurse -Force } }
+
+Write-Host '== Without andon-text.ps1, and in the hooks'
+$noText = Join-Path ([IO.Path]::GetTempPath()) ('andon-notext-' + [guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $noText)
+try {
+    foreach ($name in @(Get-AndonPayload | Where-Object { $_ -ne 'andon-text.ps1' })) { Copy-Item -LiteralPath (Join-Path $root $name) -Destination $noText }
+    $shellExe = (Get-Process -Id $PID).Path
+    $probe = {
+        param([string]$Body)
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("[Console]::OutputEncoding = [Text.Encoding]::UTF8`n" + $Body))
+        (@(& $shellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $encoded 2>$null) -join '|').Trim()
+    }
+    Assert-Equal (& $probe ". '$noText\andon.ps1'`n""`$(`$script:TextLoaded),`$(Get-AndonText 'window.refreshed' '01:02'),`$(Get-AndonText 'menu.exit')""") 'False,window.refreshed 01:02,menu.exit' 'andon can still be loaded, and shows the keys'
+    Assert-Equal (& $probe ". '$noText\install.ps1'`n""`$(`$script:InstallTextLoaded),`$(Get-AndonText 'install.note')""") 'False,install.note' 'The installer can still be loaded, so that andon can be uninstalled'
+    Assert-Equal (& $probe ". '$noText\andon-claude-hook.ps1'`n. '$noText\andon-codex-hook.ps1'`n""`$(Get-AndonClaudeHookText 'hook.eventNotArray' 'x'),`$(Get-AndonCodexHookText 'hook.rootNotObject' 'y')""") 'hook.eventNotArray x,hook.rootNotObject y' 'The hooks work without the table of texts'
+    # The installer explains Constrained Language Mode, so the table must load there
+    Assert-Equal (& $probe "`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'`n. '$root\andon-text.ps1'`n""`$(Get-AndonText 'install.note' -Language 'en'),`$(Get-AndonText 'install.notFound' 'x' 'en'),`$(`$ExecutionContext.SessionState.LanguageMode)""") 'Note:,Not found: x,ConstrainedLanguage' 'The table works in Constrained Language Mode'
+}
+finally { Remove-Item -LiteralPath $noText -Recurse -Force }
+Assert-Equal "$(Get-AndonClaudeHookText 'hook.eventNotArray' 'x')|$(Get-AndonCodexHookText 'hook.rootNotObject' 'hooks.json')" 'settings.json の hooks の x が、配列ではありません|hooks.json の形が、オブジェクトではありません' 'In andon, the errors of the hooks come from the table'
+$hookTexts = @('andon-claude-hook.ps1', 'andon-codex-hook.ps1' | ForEach-Object { Get-Content -LiteralPath (Join-Path $root $_) -Raw -Encoding UTF8 }) -join "`n"
+Assert-Equal ([regex]::Matches($hookTexts, '(?m)^\s*\. .*andon-text').Count) 0 'The hooks do not load andon-text.ps1'
+Assert-True ($installText -match '(?s)if \(-not \$script:InstallTextLoaded\) \{.{0,600}?Exit-Install 1') 'The installer does not install andon without its texts'
+Assert-True ($installText.IndexOf('if (-not $script:InstallTextLoaded) {') -gt $installText.IndexOf("Get-AndonText 'install.uninstalled'")) 'Uninstalling comes before that check'
+
 # ---------------------------------------------------------------------------
 $passed = $script:Count - $script:Failures
 Write-Host ''

@@ -47,7 +47,29 @@ def row_colors(style):
     return (25, 25, 25), (235, 235, 235), False  # 待機
 
 
-def header_style(alert, pending):
+# The texts that the device makes itself, in Japanese and English. The texts of the statuses come from andon.
+TEXTS = {
+    "pending": ("待ち %d 件", "%d waiting"),
+    "busy": ("実行中", "Running"),
+    "more": ("ほか %d 件", "+%d more"),
+    "muted": ("消音", "Muted"),
+    "seconds": ("%d秒", "%ds"),
+    "minutes": ("%d分", "%dm"),
+    "hours": ("%d時間%d分", "%dh %dm"),
+    "permission": ("許可待ち %d", "Permission %d"),
+    "done": ("完了 %d", "Finished %d"),
+    "empty": ("セッションはありません", "No sessions"),
+    "disconnected": ("接続待ち", "Waiting for andon"),
+    "connect": ("USBでWindowsに繋いでください", "Connect to Windows with USB"),
+}
+
+
+def tr(key, lang):
+    """The text for key. lang is "en" for English, and anything else is Japanese."""
+    return TEXTS[key][1 if lang == "en" else 0]
+
+
+def header_style(alert, pending, lang="ja"):
     """帯の (背景, 文字, 左の文言)。alert は andon の Get-AlertLevel の値。"""
     pending = _int(pending)
     if alert == "waiting":
@@ -59,28 +81,29 @@ def header_style(alert, pending):
     else:
         bg, fg = (90, 90, 90), (255, 255, 255)
     if pending > 0:
-        text = "待ち %d 件" % pending
+        text = tr("pending", lang) % pending
     elif alert == "busy":
-        text = "実行中"
+        text = tr("busy", lang)
     else:
         text = "andon"
     return bg, fg, text
 
 
-def header_right(more, muted, short=False):
+def header_right(more, muted, short=False, lang="ja"):
     """帯の右の文言。more は入りきらない行の数。short は幅が足りないときの短い形。"""
     if short:
         right = "+%d" % more if more > 0 else ""
         sep = " "
     else:
-        right = "ほか %d 件" % more if more > 0 else ""
+        right = tr("more", lang) % more if more > 0 else ""
         sep = "  "
     if muted:
-        right = right + sep + "消音" if right else "消音"
+        text = tr("muted", lang)
+        right = right + sep + text if right else text
     return right
 
 
-def format_elapsed(since, now_sec):
+def format_elapsed(since, now_sec, lang="ja"):
     since = _int(since)
     if since <= 0:
         return ""
@@ -88,10 +111,10 @@ def format_elapsed(since, now_sec):
     if diff < 0:
         diff = 0
     if diff < 60:
-        return "%d秒" % diff
+        return tr("seconds", lang) % diff
     if diff < 3600:
-        return "%d分" % (diff // 60)
-    return "%d時間%d分" % (diff // 3600, (diff % 3600) // 60)
+        return tr("minutes", lang) % (diff // 60)
+    return tr("hours", lang) % (diff // 3600, (diff % 3600) // 60)
 
 
 HALF_WIDTH = "…"  # フォントに無いときの幅の決め方で、ASCII のほかに半角とするもの
@@ -168,6 +191,21 @@ class LineBuffer:
         return None
 
 
+# The status codes for the Japanese labels, for an andon before 0.7.0, which does not send "status"
+OLD_LABELS = (("許可待ち", "permission"), ("許可要求", "request"), ("質問待ち", "question"))
+
+
+def status_code(row):
+    code = row.get("status")
+    if isinstance(code, str):
+        return code
+    label = _str(row.get("label"))
+    for text, code in OLD_LABELS:
+        if label.startswith(text):
+            return code
+    return ""
+
+
 class State:
     """受けた状態。ticks_sec は端末が動き出してからの秒（時計が無いので、ハートビートの now で合わせる）。"""
 
@@ -176,6 +214,7 @@ class State:
         self.pending = 0
         self.rows = []
         self.have = False
+        self.lang = None  # "ja" or "en", or None until the first state arrives
         self.clock_offset = 0  # epoch_sec = ticks_sec + clock_offset
         self.clock_from_hb = False
         self.prev_rank = {}
@@ -187,6 +226,7 @@ class State:
         now = _int(state.get("now"))
         if now > 0 and not self.clock_from_hb:
             self.clock_offset = now - ticks_sec
+        self.lang = "en" if state.get("lang") == "en" else "ja"  # an andon before 0.7.0 sends no lang and is Japanese
         self.alert = _str(state.get("alert")) or "none"
         self.pending = max(0, _int(state.get("pending")))
         rows = []
@@ -200,7 +240,8 @@ class State:
                 "key": str(r.get("key")),
                 "rank": rank if 0 <= rank <= 3 else 3,
                 "style": "3" if style is None else str(style),
-                "label": _str(r.get("label")),
+                "status": status_code(r),
+                "label": _str(r.get("text")) or _str(r.get("label")),
                 "agent": _str(r.get("agent")),
                 "name": _str(r.get("name")),
                 "folder": _str(r.get("folder")),

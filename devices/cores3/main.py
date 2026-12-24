@@ -156,7 +156,7 @@ class App:
                     "up %ds rx %d err %d" % (time.ticks_ms() // 1000, self.rx_bytes, self.error_total),
                     "draw %dms cv %d %dx%d" % (self.draw_ms, 1 if self.canvas is not None else 0, self.w, self.h),
                 )
-            self.screen.waiting(lines)
+            self.screen.waiting(lines, self.state.lang)
         if self.canvas is not None:
             self.canvas.push(0, 0)
         self.draw_ms = time.ticks_diff(time.ticks_ms(), start)
@@ -216,7 +216,9 @@ class App:
                     # 同じ状態で描くたびに失敗しているかもしれないので、受けた状態を捨てて接続待ちに戻す。
                     # ブリッジが次に送り直したときに、また当てはめる
                     self.errors = 0
+                    lang = self.state.lang
                     self.state = State()
+                    self.state.lang = lang
                     self.lines = LineBuffer(16384)
                     _try(self.render)
             time.sleep_ms(10)

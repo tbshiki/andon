@@ -135,6 +135,20 @@ $script:AndonRepository = 'tbshiki/andon'
 # 状態の管理（GUI に依存しない部分。ドットソースして単体で確かめられる）
 # ---------------------------------------------------------------------------
 
+# The text to show, in Japanese and English (andon-text.ps1). Without the file, andon still runs and shows the keys
+$script:TextLoaded = $false
+try {
+    . (Join-Path $PSScriptRoot 'andon-text.ps1')
+    $script:TextLoaded = $true
+}
+catch {
+    $script:AndonLanguage = 'en'
+    $script:AndonLanguageChoices = @('System', 'Japanese', 'English')
+    function Get-AndonText { param([string]$Key, [object[]]$Values = @(), [string]$Language) return (@($Key) + @($Values)) -join ' ' }
+    function Get-WindowsUILanguage { return '' }
+    function Resolve-AndonLanguage { return 'en' }
+}
+
 $script:State = @{}        # pid -> エントリ
 $script:DeviceStateLast = $null   # デバイス表示用に最後に書いた状態（now を除く）。同じなら書き直さない（Export-AndonDeviceState）
 $script:DeviceStateMaxBytes = 16384 - 23   # 書く状態の大きさの上限。端末が受ける 1 行の上限（devices/protocol.md）から、ブリッジが包む {"t":"state","state":…} と改行の分を引く
@@ -150,7 +164,7 @@ function Get-JsonValue {
 
 function ConvertFrom-SessionJson {
     param([string]$Json)
-    if ([string]::IsNullOrWhiteSpace($Json)) { throw 'claude agents --json の出力が空です' }
+    if ([string]::IsNullOrWhiteSpace($Json)) { throw (Get-AndonText 'error.outputEmpty' 'claude agents --json') }
     # 前後に通知などの行が混ざっても読めるよう、行頭の [ と行末の ] の組を順に試し、JSON として読めるものを使う
     $starts = @([regex]::Matches($Json, '(?m)^[ \t]*\[') | ForEach-Object { $_.Index + $_.Length - 1 })
     $ends = @([regex]::Matches($Json, '\][ \t]*\r?$', 'Multiline') | ForEach-Object { $_.Index })
@@ -164,7 +178,7 @@ function ConvertFrom-SessionJson {
             return , @(foreach ($x in $parsed) { $x })
         }
     }
-    throw 'claude agents --json の出力が JSON 配列ではありません'
+    throw (Get-AndonText 'error.outputNotArray' 'claude agents --json')
 }
 
 function New-StateEntry {
@@ -492,10 +506,14 @@ function Get-StateRank {
 function Get-StatusLabel {
     <# 一覧と通知に出す状態の文字。無視した行は「無視（許可待ち）」「無視（待機）」、確認した待ちは「許可待ち（確認済み）」のように、
        本当の状態も出す #>
-    param($Entry)
-    $label = Get-StateLabel $Entry
-    if (Test-EntryIgnored $Entry) { return "無視（$label）" }
-    if (Test-EntrySeen $Entry) { return "$label（確認済み）" }
+    param($Entry, [string]$Language = $script:AndonLanguage)
+    $label = Get-StateLabel $Entry $Language
+    if (Test-EntryIgnored $Entry) {
+        # "Ignored (idle)", not "Ignored (Idle)"
+        if ($Language -ceq 'en' -and $label) { $label = $label.Substring(0, 1).ToLowerInvariant() + $label.Substring(1) }
+        return Get-AndonText 'status.ignored' $label $Language
+    }
+    if (Test-EntrySeen $Entry) { return Get-AndonText 'status.seen' $label $Language }
     return $label
 }
 
@@ -511,30 +529,38 @@ function Get-ActionSummary {
     return [pscustomobject]@{ Approval = $approval; Done = $done }
 }
 
-function Get-StateLabel {
-    <# セッションの状態そのものの文字（無視と確認済みを添える前。Get-StatusLabel） #>
+function Get-StateCode {
+    <# The status of the session itself, as the last part of a status.* key in andon-text.ps1. '' if andon does not know the status.
+       External devices also get this code (devices/protocol.md) #>
     param($Entry)
     switch ($Entry.Status) {
         'waiting' {
-            if ($Entry.Kind -eq 'codex' -and $Entry.WaitingFor -eq 'permission prompt') { return '許可要求' }
-            if ($Entry.WaitingFor -eq 'approval') { return '許可待ち' }
-            if ($Entry.WaitingFor -eq 'permission prompt') { return '許可待ち' }
-            if ($Entry.WaitingFor -eq 'input needed') { return '質問待ち' }
-            if ($Entry.WaitingFor) { return "待ち（$($Entry.WaitingFor)）" }
-            return '待ち'
+            if ($Entry.Kind -eq 'codex' -and $Entry.WaitingFor -eq 'permission prompt') { return 'request' }
+            if ($Entry.WaitingFor -in 'approval', 'permission prompt') { return 'permission' }
+            if ($Entry.WaitingFor -eq 'input needed') { return 'question' }
+            return 'waiting'
         }
-        'idle' { if ($Entry.Unread) { return '完了' } else { return '待機' } }
+        'idle' { if ($Entry.Unread) { return 'done' } else { return 'idle' } }
         'shell' {
-            if ($Entry.Unread) { return '完了' }
-            if ($Entry.ShellIdle) { if ($Entry.Server -eq $true) { return '待機（サーバー）' } else { return '待機（シェル）' } }
-            return 'シェル実行中'
+            if ($Entry.Unread) { return 'done' }
+            if ($Entry.ShellIdle) { if ($Entry.Server -eq $true) { return 'idleServer' } else { return 'idleShell' } }
+            return 'shell'
         }
-        'busy' { return '実行中' }
+        'busy' { return 'busy' }
         default {
-            if (Test-EntryError $Entry) { return 'エラー' }
-            return [string]$Entry.Status
+            if (Test-EntryError $Entry) { return 'error' }
+            return ''
         }
     }
+}
+
+function Get-StateLabel {
+    <# セッションの状態そのものの文字（無視と確認済みを添える前。Get-StatusLabel） #>
+    param($Entry, [string]$Language = $script:AndonLanguage)
+    $code = Get-StateCode $Entry
+    if (-not $code) { return [string]$Entry.Status }
+    if ($code -ceq 'waiting' -and $Entry.WaitingFor) { return Get-AndonText 'status.waitingFor' $Entry.WaitingFor $Language }
+    return Get-AndonText "status.$code" -Language $Language
 }
 
 function Test-SdkCommandLine {
@@ -620,9 +646,9 @@ function Get-AlertNotice {
         $text = Get-HorizontalName -Name $folder -Label (Get-NoticeTool $first)
     }
     else {
-        $more = '（ほか {0} 件）' -f $rest.Count
+        $more = Get-AndonText 'notice.more' $rest.Count
         $lines = @(foreach ($e in ($rest | Select-Object -First $MaxLines)) {
-                '{0}（{1}）' -f (Limit-NoticeText (Get-NoticeHeadline $e) 60), (Get-NoticeTool $e)
+                Get-AndonText 'notice.line' (Limit-NoticeText (Get-NoticeHeadline $e) 60), (Get-NoticeTool $e)
             })
         if ($rest.Count -gt $MaxLines) { $lines += '…' }
         $text = $lines -join "`n"
@@ -687,9 +713,9 @@ function Get-SeenKeys {
 
 function Format-Elapsed {
     param([TimeSpan]$Span)
-    if ($Span.TotalSeconds -lt 60) { return '{0}秒' -f [int][Math]::Floor($Span.TotalSeconds) }
-    if ($Span.TotalMinutes -lt 60) { return '{0}分' -f [int][Math]::Floor($Span.TotalMinutes) }
-    return '{0}時間{1}分' -f [int][Math]::Floor($Span.TotalHours), $Span.Minutes
+    if ($Span.TotalSeconds -lt 60) { return Get-AndonText 'time.seconds' ([int][Math]::Floor($Span.TotalSeconds)) }
+    if ($Span.TotalMinutes -lt 60) { return Get-AndonText 'time.minutes' ([int][Math]::Floor($Span.TotalMinutes)) }
+    return Get-AndonText 'time.hoursMinutes' ([int][Math]::Floor($Span.TotalHours)), $Span.Minutes
 }
 
 function Get-ClaudeConfigDir {
@@ -1587,14 +1613,14 @@ function ConvertFrom-OrcaTerminalList {
     <# orca terminal list --json の出力から、ターミナルの一覧（result.terminals）を返す。ok でなければ、読めなければ例外。
        一覧が切れていれば（result.truncated）も例外。同じ worktree の 2 つ目が切れて 1 つに見え、別のタブを選ぶおそれがあるため #>
     param([string]$Json)
-    if ([string]::IsNullOrWhiteSpace($Json)) { throw 'orca terminal list --json の出力が空です' }
+    if ([string]::IsNullOrWhiteSpace($Json)) { throw (Get-AndonText 'error.outputEmpty' 'orca terminal list --json') }
     $start = $Json.IndexOf('{')
     $end = $Json.LastIndexOf('}')
-    if ($start -lt 0 -or $end -lt $start) { throw 'orca terminal list --json の出力が JSON ではありません' }
+    if ($start -lt 0 -or $end -lt $start) { throw (Get-AndonText 'error.outputNotJson' 'orca terminal list --json') }
     $o = ConvertFrom-Json -InputObject $Json.Substring($start, $end - $start + 1) -ErrorAction Stop
-    if ((Get-JsonValue $o 'ok') -ne $true) { throw 'orca terminal list --json が失敗しました' }
+    if ((Get-JsonValue $o 'ok') -ne $true) { throw (Get-AndonText 'error.commandFailed' 'orca terminal list --json') }
     $result = Get-JsonValue $o 'result'
-    if ((Get-JsonValue $result 'truncated') -eq $true) { throw 'orca terminal list --json の一覧が切れています' }
+    if ((Get-JsonValue $result 'truncated') -eq $true) { throw (Get-AndonText 'error.listTruncated' 'orca terminal list --json') }
     return , @(foreach ($t in @(Get-JsonValue $result 'terminals')) { if ($null -ne $t) { $t } })
 }
 
@@ -1786,9 +1812,9 @@ function Get-UpdatePrompt {
     <# アップデートするかを尋ねる画面の文。通知のクリックとトレイの「アップデート」の両方で、同じ画面を出す #>
     param([string]$Version, [string]$CurrentVersion)
     return (@(
-            "andon v$Version があります（今のバージョンは v$CurrentVersion）。"
+            (Get-AndonText 'update.available' $Version, $CurrentVersion)
             ''
-            'アップデートは、いま起動している andon を終了して新しいバージョンをインストールして起動しなおします。'
+            (Get-AndonText 'update.explain')
         ) -join "`r`n")
 }
 
@@ -1819,12 +1845,12 @@ function Expand-UpdatePackage {
        配るファイルの一覧（install.ps1 の Get-AndonPayload）とは照らさない。配るファイルを足した版も入れられるようにするため。
        余分なファイルがあっても、新しい版の install.ps1 は自分の一覧にあるファイルしか置かない #>
     param([byte[]]$Bytes, [string]$Sha256, [string]$WorkDir, [long]$MaxBytes = 16MB)
-    if (-not $Bytes -or $Bytes.Length -eq 0) { throw 'zip が空です' }
-    if ($Bytes.Length -gt $MaxBytes) { throw 'zip が大きすぎます' }
+    if (-not $Bytes -or $Bytes.Length -eq 0) { throw (Get-AndonText 'update.zipEmpty') }
+    if ($Bytes.Length -gt $MaxBytes) { throw (Get-AndonText 'update.zipTooLarge') }
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $actual = -join ($sha.ComputeHash($Bytes) | ForEach-Object { $_.ToString('x2') }) }
     finally { $sha.Dispose() }
-    if (-not $Sha256 -or $actual -ne $Sha256.ToLowerInvariant()) { throw 'zip の sha256 が、Release が示す値と違います' }
+    if (-not $Sha256 -or $actual -ne $Sha256.ToLowerInvariant()) { throw (Get-AndonText 'update.zipHash') }
 
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $stream = New-Object IO.MemoryStream(, $Bytes)
@@ -1834,14 +1860,14 @@ function Expand-UpdatePackage {
             $entries = @{}   # 名前の大文字小文字を区別しない（Windows のファイル名と同じ）
             $total = 0
             foreach ($e in $zip.Entries) {
-                if ($e.FullName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\z') { throw "zip に扱えない項目があります: $($e.FullName)" }
-                if ($entries.ContainsKey($e.FullName)) { throw "zip に同じ名前の項目が 2 つあります: $($e.FullName)" }
+                if ($e.FullName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\z') { throw (Get-AndonText 'update.zipBadEntry' $e.FullName) }
+                if ($entries.ContainsKey($e.FullName)) { throw (Get-AndonText 'update.zipDuplicate' $e.FullName) }
                 $entries[$e.FullName] = $e
                 $total += $e.Length
             }
-            if ($total -gt $MaxBytes) { throw 'zip を展開すると大きすぎます' }
+            if ($total -gt $MaxBytes) { throw (Get-AndonText 'update.zipExpanded') }
             foreach ($required in @('andon.ps1', 'install.ps1')) {
-                if (-not $entries.ContainsKey($required)) { throw "zip に $required がありません" }
+                if (-not $entries.ContainsKey($required)) { throw (Get-AndonText 'update.zipMissing' $required) }
             }
             if (-not (Test-Path -LiteralPath $WorkDir)) { New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null }
             foreach ($e in $entries.Values) {
@@ -1862,11 +1888,13 @@ function Get-UpdateCommand {
        - パスの引用を誤らないよう、-EncodedCommand で渡す。単一引用符の中では、U+2018 や U+2019 なども ' として扱われるので重ねる #>
     param([string]$InstallScript, [string]$SystemRoot = $env:SystemRoot)
     $quoted = $InstallScript -replace '([''\u2018\u2019\u201A\u201B])', '$1$1'
+    $title = (Get-AndonText 'update.title') -replace '([''\u2018\u2019\u201A\u201B])', '$1$1'
+    $failed = (Get-AndonText 'update.consoleFailed') -replace '([''\u2018\u2019\u201A\u201B])', '$1$1'
     $command = @"
-`$Host.UI.RawUI.WindowTitle = 'andon のアップデート'
+`$Host.UI.RawUI.WindowTitle = '$title'
 try { & '$quoted'; `$code = `$LASTEXITCODE } catch { Write-Host (`$_.Exception.Message) -ForegroundColor Red; `$code = 1 }
 if (`$null -eq `$code) { `$code = 0 }
-if (`$code -ne 0) { [void](Read-Host 'アップデートできませんでした。Enter キーで閉じます') } else { Start-Sleep -Seconds 3 }
+if (`$code -ne 0) { [void](Read-Host '$failed') } else { Start-Sleep -Seconds 3 }
 exit `$code
 "@
     return [pscustomobject]@{
@@ -1940,7 +1968,7 @@ function Set-LogonStartup {
     param([bool]$Enabled, [string]$StartMenu, [string]$Startup, [string]$ApprovedKey)
     if ($Enabled) {
         if (-not (Test-LogonStartupShortcut -Path $Startup)) {
-            if (-not (Test-LogonStartupShortcut -Path $StartMenu)) { throw "スタートメニューに andon のショートカットがありません: $StartMenu" }
+            if (-not (Test-LogonStartupShortcut -Path $StartMenu)) { throw (Get-AndonText 'error.noShortcut' $StartMenu) }
             $dir = Split-Path -Parent $Startup
             if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
             Copy-Item -LiteralPath $StartMenu -Destination $Startup -Force -ErrorAction Stop
@@ -1983,7 +2011,7 @@ function Read-AndonSettings {
             if ($names -contains 'OrcaRemote' -and $item.GetValueKind('OrcaRemote') -eq [Microsoft.Win32.RegistryValueKind]::String) {
                 $remoteText = [string]$item.GetValue('OrcaRemote')
             }
-            foreach ($name in 'Left', 'Top', 'Width', 'Height', 'TopMost', 'Theme', 'Vertical', 'OrcaNotify', 'LocalSessions', 'OrcaSessions', 'ServerIdle', 'DeviceExport', 'UseDaemon', 'Limits') {
+            foreach ($name in 'Left', 'Top', 'Width', 'Height', 'TopMost', 'Theme', 'Vertical', 'OrcaNotify', 'LocalSessions', 'OrcaSessions', 'ServerIdle', 'DeviceExport', 'UseDaemon', 'Limits', 'Language') {
                 if ($names -notcontains $name) { continue }
                 if ($item.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { continue }
                 $raw[$name] = [int]$item.GetValue($name)
@@ -1993,7 +2021,7 @@ function Read-AndonSettings {
     catch { $raw = @{}; $remoteText = $null }
     $s = [pscustomobject]@{
         Left = $null; Top = $null; Width = $null; Height = $null; TopMost = $null; Theme = $null; Vertical = $null; OrcaNotify = $null; OrcaRemote = @()
-        LocalSessions = $null; OrcaSessions = $null; ServerIdle = $null; DeviceExport = $null; UseDaemon = $false; Limits = $false
+        LocalSessions = $null; OrcaSessions = $null; ServerIdle = $null; DeviceExport = $null; UseDaemon = $false; Limits = $false; Language = $null
     }
     $s.OrcaRemote = ConvertFrom-OrcaRemoteSetting $remoteText   # 配列で返る（@() で包むと、配列の配列になる）
     if ($raw.ContainsKey('Left') -and $raw.ContainsKey('Top') -and
@@ -2006,6 +2034,7 @@ function Read-AndonSettings {
     }
     if ($raw.ContainsKey('TopMost') -and ($raw['TopMost'] -eq 0 -or $raw['TopMost'] -eq 1)) { $s.TopMost = ($raw['TopMost'] -eq 1) }
     if ($raw.ContainsKey('Theme') -and $raw['Theme'] -ge 0 -and $raw['Theme'] -lt $script:ThemeChoices.Count) { $s.Theme = $script:ThemeChoices[$raw['Theme']] }
+    if ($raw.ContainsKey('Language') -and $raw['Language'] -ge 0 -and $raw['Language'] -lt $script:AndonLanguageChoices.Count) { $s.Language = $script:AndonLanguageChoices[$raw['Language']] }
     if ($raw.ContainsKey('Vertical') -and ($raw['Vertical'] -eq 0 -or $raw['Vertical'] -eq 1)) { $s.Vertical = ($raw['Vertical'] -eq 1) }
     if ($raw.ContainsKey('OrcaNotify') -and ($raw['OrcaNotify'] -eq 0 -or $raw['OrcaNotify'] -eq 1)) { $s.OrcaNotify = ($raw['OrcaNotify'] -eq 1) }
     # 「dev サーバーは待機として出す」（D-172。既定はオン）
@@ -2140,7 +2169,7 @@ function Get-ContrastRatio {
 function Write-AndonSettings {
     <# 設定を書く。$Values は名前 -> 整数で、DWORD で書く。キーがなければ作る #>
     param([string]$Key, [System.Collections.IDictionary]$Values)
-    if (-not $Key) { throw '設定のキーがありません' }
+    if (-not $Key) { throw (Get-AndonText 'error.settingsKey') }
     if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
     foreach ($name in $Values.Keys) {
         New-ItemProperty -LiteralPath $Key -Name $name -PropertyType DWord -Value ([int]$Values[$name]) -Force | Out-Null
@@ -2150,7 +2179,7 @@ function Write-AndonSettings {
 function Write-AndonSettingText {
     <# 設定を文字の値で書く（選んだ Orca のペアリング先の ID の並び）。キーがなければ作る #>
     param([string]$Key, [string]$Name, [string]$Value)
-    if (-not $Key) { throw '設定のキーがありません' }
+    if (-not $Key) { throw (Get-AndonText 'error.settingsKey') }
     if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
     New-ItemProperty -LiteralPath $Key -Name $Name -PropertyType String -Value $Value -Force | Out-Null
 }
@@ -2161,11 +2190,18 @@ function Test-VerticalLayout {
     return $null -eq $Saved -or $Saved.Vertical -ne $false
 }
 
+function Get-StatusColumnWidth {
+    <# The width of the Status column in the table layout, at 96 dpi. English labels are longer #>
+    param([string]$Language = $script:AndonLanguage)
+    if ($Language -ceq 'en') { return 160 }
+    return 80
+}
+
 function Get-DefaultClientSize {
     <# 大きさを覚えていないときの、ウィンドウの中身の大きさ（96 dpi での値）。縦表示は細長く、横並びは列が入る幅にする（D-269） #>
-    param([bool]$Vertical)
+    param([bool]$Vertical, [string]$Language = $script:AndonLanguage)
     if ($Vertical) { return [pscustomobject]@{ Width = 300; Height = 420 } }
-    return [pscustomobject]@{ Width = 640; Height = 230 }
+    return [pscustomobject]@{ Width = 560 + (Get-StatusColumnWidth $Language); Height = 230 }
 }
 
 function Get-WindowPlacement {
@@ -2285,7 +2321,7 @@ function Format-HoverTime {
     else { return }
     if (-not $at -or $at -gt $Now) { return }
     if ($at.Date -eq $Now.Date) { return $at.ToString('HH:mm:ss') }
-    return $at.ToString('yyyy/MM/dd HH:mm:ss')
+    return $at.ToString((Get-AndonText 'time.fullFormat'), [Globalization.CultureInfo]::InvariantCulture)
 }
 
 function Get-HoverTipText {
@@ -2293,35 +2329,35 @@ function Get-HoverTipText {
     param($Entry, [datetime]$Now)
     if ($null -eq $Entry) { return '' }
     $first = Get-StatusLabel $Entry
-    if (Test-EntryPending $Entry) { $first += '（未確認）' }
+    if (Test-EntryPending $Entry) { $first += Get-AndonText 'hover.unseen' }
     $since = Format-HoverTime $Entry.Since $Now
     if ($since) { $first += ' · ' + (Format-Elapsed ($Now - $Entry.Since)) }
     $lines = @($first, (Get-HorizontalName -Name $Entry.Name -Label (Get-AgentLabel $Entry)))
     if ($Entry.Status -eq 'shell') {
-        if ($Entry.Server -eq $true) { $lines += 'バックグラウンド　dev サーバーのみ' }
-        else { $lines += '応答は終了し、シェルが動いています' }
+        if ($Entry.Server -eq $true) { $lines += Get-AndonText 'hover.serverOnly' }
+        else { $lines += Get-AndonText 'hover.shellRunning' }
     }
-    if ($Entry.AskWait.Under) { $lines += '許可要求元　サブエージェント' }
-    if ($since) { $lines += "状態を検知　$since" }
+    if ($Entry.AskWait.Under) { $lines += Get-AndonText 'hover.askSubagent' }
+    if ($since) { $lines += Get-AndonText 'hover.since' $since }
     $started = Format-HoverTime $Entry.StartedAt $Now
-    if ($started) { $lines += "セッション開始　$started" }
+    if ($started) { $lines += Get-AndonText 'hover.started' $started }
 
-    $source = if ($Entry.Remote) { 'Orca（リモート）' }
+    $source = if ($Entry.Remote) { Get-AndonText 'hover.sourceOrcaRemote' }
     elseif ($Entry.Group -eq 'orca') { 'Orca' }
     elseif ($Entry.Kind -eq 'codex') {
         switch ($Entry.HostKind) {
-            'terminal' { 'ターミナル' }
+            'terminal' { Get-AndonText 'hover.sourceTerminal' }
             'vscode' { 'VS Code' }
-            'daemon' { '共有デーモン' }
+            'daemon' { Get-AndonText 'hover.sourceDaemon' }
         }
     }
     elseif ($Entry.Sdk) { 'SDK' }
-    if ($source) { $lines += "起動元　$source" }
+    if ($source) { $lines += Get-AndonText 'hover.source' $source }
     if ($Entry.Kind -eq 'codex' -and (Test-CodexKey ([string]$Entry.Key))) {
         $id = $Entry.Key.Substring($script:CodexKeyPrefix.Length)
-        if ($id) { $lines += 'セッション ID　' + $id.Substring([Math]::Max(0, $id.Length - 8)) }
+        if ($id) { $lines += Get-AndonText 'hover.sessionId' $id.Substring([Math]::Max(0, $id.Length - 8)) }
     }
-    if ($Entry.Remote.EnvName) { $lines += "接続先　$($Entry.Remote.EnvName)" }
+    if ($Entry.Remote.EnvName) { $lines += Get-AndonText 'hover.server' $Entry.Remote.EnvName }
     if (-not [string]::IsNullOrWhiteSpace($Entry.Cwd)) { $lines += $Entry.Cwd }
     return ($lines -join "`n")
 }
@@ -2496,7 +2532,7 @@ function Read-WebSocketFrame {
         for ($i = 0; $i -lt 8; $i++) { $len = ($len -shl 8) -bor $Buffer[$Offset + 2 + $i] }
         $pos = 10
     }
-    if ($len -lt 0 -or $len -gt $MaxLength) { throw "WebSocket のフレームが大きすぎます（$len バイト）" }
+    if ($len -lt 0 -or $len -gt $MaxLength) { throw (Get-AndonText 'error.frameTooLarge' $len) }
     $mask = $null
     if (($b1 -band 0x80) -ne 0) {
         if ($Count -lt $pos + 4) { return $null }
@@ -2558,7 +2594,7 @@ function Add-CodexBytes {
     <# proxy から読んだバイトを足し、揃ったテキストのメッセージを返す。Upgrade の応答が揃ったら initialize を送る。
        ping には pong を返す。close を受けたか、Upgrade の応答が 101 でなければ、Phase を Closed にする #>
     param($Client, [byte[]]$Bytes, [int]$Count, [datetime]$Now)
-    if ($Client.Phase -eq 'Handshake' -and $Client.RxCount -gt 65536) { throw 'Upgrade の応答が長すぎます' }
+    if ($Client.Phase -eq 'Handshake' -and $Client.RxCount -gt 65536) { throw (Get-AndonText 'error.upgradeTooLong') }
     if ($Client.RxCount + $Count -gt $Client.Rx.Length) {
         $grown = New-Object byte[] ([Math]::Max($Client.Rx.Length * 2, $Client.RxCount + $Count))
         [Array]::Copy($Client.Rx, $grown, $Client.RxCount)
@@ -2586,7 +2622,7 @@ function Add-CodexBytes {
         elseif ($f.Opcode -eq 9) { Send-CodexFrame -Client $Client -Payload $f.Payload -Opcode 10 }
         elseif ($f.Opcode -le 2) {
             # 0 は続きのフレーム。FIN のフレームまでつないで、1 つのメッセージにする
-            if ($Client.Fragment.Length + $f.Payload.Length -gt 16MB) { throw 'メッセージが大きすぎます' }
+            if ($Client.Fragment.Length + $f.Payload.Length -gt 16MB) { throw (Get-AndonText 'error.messageTooLarge') }
             $Client.Fragment.Write($f.Payload, 0, $f.Payload.Length)
             if ($f.Fin) {
                 [void]$messages.Add([Text.Encoding]::UTF8.GetString($Client.Fragment.ToArray()))
@@ -3013,7 +3049,7 @@ function Send-CodexOutbox {
     $out = $Connection.Client.Outbox
     if ($Connection.Writer) {
         if (-not $Connection.Writer.IsCompleted) { return }
-        if ($Connection.Writer.IsFaulted -or $Connection.Writer.IsCanceled) { throw 'proxy に送信できません' }
+        if ($Connection.Writer.IsFaulted -or $Connection.Writer.IsCanceled) { throw (Get-AndonText 'error.proxySend') }
     }
     if ($out.Count -eq 0) { return }
     $buffer = New-Object IO.MemoryStream
@@ -3170,16 +3206,16 @@ function Get-CodexDiagnostics {
     $total = $script:AndonCodexHookEvents.Count
     try {
         $missing = @(Get-MissingCodexHooks (Read-AndonCodexHooksFile $Path))
-        $lines = @("hook の登録　$($total - $missing.Count) / $total")
-        if ($missing.Count) { $lines += '未登録　' + ($missing -join '、') }
+        $lines = @(Get-AndonText 'codex.checkHooks' ($total - $missing.Count), $total)
+        if ($missing.Count) { $lines += Get-AndonText 'codex.checkMissing' ($missing -join (Get-AndonText 'list.separator')) }
     }
-    catch { $lines = @('hooks.json を読み取れません') }
+    catch { $lines = @(Get-AndonText 'codex.checkUnreadable') }
     $errors = 0
     $last = $null
     if ([IO.Directory]::Exists($Dir)) {
         try {
             $files = [IO.Directory]::GetFiles($Dir, '*.json')
-            $lines += '記録フォルダ　あり'
+            $lines += Get-AndonText 'codex.checkFolder'
             foreach ($file in $files) {
                 try {
                     $record = ConvertFrom-Json -InputObject (Read-AndonCodexText $file) -ErrorAction Stop
@@ -3191,11 +3227,12 @@ function Get-CodexDiagnostics {
                 catch { $errors++ }
             }
         }
-        catch { $lines += '記録フォルダを読み取れません' }
+        catch { $lines += Get-AndonText 'codex.checkFolderUnreadable' }
     }
-    else { $lines += '記録フォルダ　未作成またはアクセス不可' }
-    $when = if ($last) { $last.ToString('yyyy-MM-dd HH:mm:ss') } else { 'なし' }
-    $lines += "最新の記録　$when", "セッション数　$Count", "記録の読み取りエラー　$errors", 'hook の信頼状態は Codex の /hooks で確認してください。'
+    else { $lines += Get-AndonText 'codex.checkFolderMissing' }
+    $when = if ($last) { $last.ToString('yyyy-MM-dd HH:mm:ss') } else { Get-AndonText 'codex.checkNone' }
+    $lines += (Get-AndonText 'codex.checkLatest' $when), (Get-AndonText 'codex.checkCount' $Count),
+    (Get-AndonText 'codex.checkErrors' $errors), (Get-AndonText 'codex.checkTrust')
     return ($lines -join "`n")
 }
 
@@ -3214,7 +3251,7 @@ function Read-CodexSessions {
     $endedLimit = $Now.ToUniversalTime().AddMinutes(-$EndedMinutes).Ticks
     $lock = Enter-AndonCodexLock -WaitMs 100
     try {
-        if ($lock.Busy) { throw 'Codex の hook が記録を書いています' }
+        if ($lock.Busy) { throw (Get-AndonText 'error.codexHookBusy') }
         foreach ($f in [IO.Directory]::GetFiles($Dir, '*.json')) {
             $s = $null
             $dead = $false
@@ -3445,12 +3482,12 @@ function ConvertTo-OrcaText {
 function ConvertFrom-OrcaResult {
     <# Orca の CLI の --json の出力から、result を返す。空、JSON でない、ok でなければ例外。$What は例外に書くコマンドの名前 #>
     param([string]$Json, [string]$What = 'orca')
-    if ([string]::IsNullOrWhiteSpace($Json)) { throw "$What の出力が空です" }
+    if ([string]::IsNullOrWhiteSpace($Json)) { throw (Get-AndonText 'error.outputEmpty' $What) }
     $start = $Json.IndexOf('{')
     $end = $Json.LastIndexOf('}')
-    if ($start -lt 0 -or $end -lt $start) { throw "$What の出力が JSON ではありません" }
+    if ($start -lt 0 -or $end -lt $start) { throw (Get-AndonText 'error.outputNotJson' $What) }
     $o = ConvertFrom-Json -InputObject $Json.Substring($start, $end - $start + 1) -ErrorAction Stop
-    if ((Get-JsonValue $o 'ok') -ne $true) { throw "$What が失敗しました" }
+    if ((Get-JsonValue $o 'ok') -ne $true) { throw (Get-AndonText 'error.commandFailed' $What) }
     return (Get-JsonValue $o 'result')
 }
 
@@ -3485,9 +3522,9 @@ function ConvertTo-OrcaRemoteSessions {
        - At は、状態が変わった時刻（stateStartedAt。ペアリング先の時計）。変わったかを見るためだけに使い、経過には使わない
        - Active は、実行中か待ちか（取りに行く間隔を決める。Get-OrcaRemoteInterval） #>
     param([string]$Json, [string]$EnvId)
-    if (-not (Test-OrcaId $EnvId)) { throw 'ペアリング先の ID の形が違います' }
+    if (-not (Test-OrcaId $EnvId)) { throw (Get-AndonText 'error.orcaId') }
     $result = ConvertFrom-OrcaResult -Json $Json -What 'orca worktree ps --json'
-    if ((Get-JsonValue $result 'truncated') -eq $true) { throw 'orca worktree ps --json の一覧が切れています' }
+    if ((Get-JsonValue $result 'truncated') -eq $true) { throw (Get-AndonText 'error.listTruncated' 'orca worktree ps --json') }
     $sessions = @()
     $seen = @{}
     foreach ($w in @(Get-JsonValue $result 'worktrees')) {
@@ -3701,7 +3738,9 @@ function Get-DeviceStateModel {
             key    = [string]$e.Key
             rank   = $rank
             style  = $style
-            label  = Get-StatusLabel $e
+            # label stays Japanese: device programs written before 0.7.0 decide by it. Newer ones use status and text (devices/protocol.md)
+            label  = Get-StatusLabel $e 'ja'
+            status = Get-StateCode $e
             agent  = Get-AgentLabel $e
             name   = Get-VerticalName -Name $e.Name -Cwd $e.Cwd
             folder = Get-EntryFolder $e
@@ -3709,8 +3748,13 @@ function Get-DeviceStateModel {
             unread = [bool]$e.Unread
         }
     })
+    # The text in andon's language. Left out when it is the same as label, because the bridge sends only about 1 KB per second
+    if ($script:AndonLanguage -cne 'ja') {
+        for ($i = 0; $i -lt $rows.Count; $i++) { $rows[$i]['text'] = Get-StatusLabel @($Entries)[$i] }
+    }
     return [ordered]@{
         v       = 1
+        lang    = $script:AndonLanguage
         now     = [long]([DateTimeOffset]$Now).ToUnixTimeSeconds()
         alert   = Get-AlertLevel $Entries
         pending = @($Entries | Where-Object { Test-EntryPending $_ }).Count
@@ -3955,10 +3999,20 @@ function ConvertTo-LimitTime {
 
 function New-LimitWindow {
     <# 枠 1 つ。Label は下端に出す短い名前、Title はマウスを乗せたときの名前、Used は使用率（0〜100）。使用率が数でなければ $null #>
-    param([string]$Label, [string]$Title, $Used, $ResetsAt)
+    param([string]$Label, [string]$Title, $Used, $ResetsAt, [string]$TitleKey = '', $TitleValue = $null)
     if ($null -eq $Used -or $Used -isnot [ValueType] -or $Used -is [bool] -or $Used -is [datetime]) { return $null }
+    # TitleKey and TitleValue are kept so that the title can follow a change of language (Update-LimitTitles)
+    if ($TitleKey) { $Title = Get-AndonText $TitleKey $TitleValue }
     return [pscustomobject]@{
-        Label = $Label; Title = $Title; Used = [Math]::Max(0.0, [Math]::Min(100.0, [double]$Used)); ResetsAt = (ConvertTo-LimitTime $ResetsAt)
+        Label = $Label; Title = $Title; TitleKey = $TitleKey; TitleValue = $TitleValue; Used = [Math]::Max(0.0, [Math]::Min(100.0, [double]$Used)); ResetsAt = (ConvertTo-LimitTime $ResetsAt)
+    }
+}
+
+function Update-LimitTitles {
+    <# Writes the titles of the limits again, in the current language #>
+    param([object[]]$States)
+    foreach ($s in $States) {
+        foreach ($w in $s.Windows) { if ($w.TitleKey) { $w.Title = Get-AndonText $w.TitleKey $w.TitleValue } }
     }
 }
 
@@ -3971,31 +4025,31 @@ function ConvertFrom-ClaudeLimits {
         if ($null -eq $l) { continue }
         $kind = ConvertTo-OrcaText (Get-JsonValue $l 'kind') 20
         $model = ConvertTo-OrcaText (Get-JsonValue (Get-JsonValue (Get-JsonValue $l 'scope') 'model') 'display_name') 20
+        $titleKey = ''
         switch -CaseSensitive ($kind) {
-            'session' { $label = '5h'; $title = '5 時間' }
-            'weekly_all' { $label = '7d'; $title = '週' }
+            'session' { $label = '5h'; $titleKey = 'limit.fiveHours' }
+            'weekly_all' { $label = '7d'; $titleKey = 'limit.week' }
             default {
                 $label = $model
                 if (-not $label) { $label = $kind }
                 if (-not $label) { $label = '?' }
-                $title = $label
-                if ($kind -ceq 'weekly_scoped') { $title = "週（$label）" }
+                if ($kind -ceq 'weekly_scoped') { $titleKey = 'limit.weekOf' }
             }
         }
-        $w = New-LimitWindow -Label $label -Title $title -Used (Get-JsonValue $l 'percent') -ResetsAt (Get-JsonValue $l 'resets_at')
+        $w = New-LimitWindow -Label $label -Title $label -TitleKey $titleKey -TitleValue $label -Used (Get-JsonValue $l 'percent') -ResetsAt (Get-JsonValue $l 'resets_at')
         if ($w) { $windows += $w }
     }
     if ($windows.Count -gt 0) { return , $windows }
     $rows = @(
-        [pscustomobject]@{ Label = '5h'; Title = '5 時間'; Value = (Get-JsonValue $RateLimits 'five_hour') }
-        [pscustomobject]@{ Label = '7d'; Title = '週'; Value = (Get-JsonValue $RateLimits 'seven_day') }
+        [pscustomobject]@{ Label = '5h'; TitleKey = 'limit.fiveHours'; Value = (Get-JsonValue $RateLimits 'five_hour') }
+        [pscustomobject]@{ Label = '7d'; TitleKey = 'limit.week'; Value = (Get-JsonValue $RateLimits 'seven_day') }
         foreach ($m in @(Get-JsonValue $RateLimits 'model_scoped')) {
             $model = ConvertTo-OrcaText (Get-JsonValue $m 'display_name') 20
-            if ($model) { [pscustomobject]@{ Label = $model; Title = "週（$model）"; Value = $m } }
+            if ($model) { [pscustomobject]@{ Label = $model; TitleKey = 'limit.weekOf'; Value = $m } }
         }
     )
     foreach ($row in $rows) {
-        $w = New-LimitWindow -Label $row.Label -Title $row.Title -Used (Get-JsonValue $row.Value 'utilization') -ResetsAt (Get-JsonValue $row.Value 'resets_at')
+        $w = New-LimitWindow -Label $row.Label -TitleKey $row.TitleKey -TitleValue $row.Label -Used (Get-JsonValue $row.Value 'utilization') -ResetsAt (Get-JsonValue $row.Value 'resets_at')
         if ($w) { $windows += $w }
     }
     return , $windows
@@ -4010,12 +4064,13 @@ function ConvertFrom-CodexLimits {
         if ($null -eq $l) { continue }
         $minutes = 0
         try { $minutes = [int](Get-JsonValue $l 'windowDurationMins') } catch { $minutes = 0 }
-        if ($minutes -eq 10080) { $label = '7d'; $title = '週' }
-        elseif ($minutes -le 0) { $label = '?'; $title = '長さの分からない枠' }
-        elseif ($minutes % 1440 -eq 0) { $label = "$($minutes / 1440)d"; $title = "$($minutes / 1440) 日" }
-        elseif ($minutes % 60 -eq 0) { $label = "$($minutes / 60)h"; $title = "$($minutes / 60) 時間" }
-        else { $label = "${minutes}m"; $title = "$minutes 分" }
-        $w = New-LimitWindow -Label $label -Title $title -Used (Get-JsonValue $l 'usedPercent') -ResetsAt (Get-JsonValue $l 'resetsAt')
+        $length = $null
+        if ($minutes -eq 10080) { $label = '7d'; $titleKey = 'limit.week' }
+        elseif ($minutes -le 0) { $label = '?'; $titleKey = 'limit.unknownLength' }
+        elseif ($minutes % 1440 -eq 0) { $length = $minutes / 1440; $label = "${length}d"; $titleKey = 'limit.days' }
+        elseif ($minutes % 60 -eq 0) { $length = $minutes / 60; $label = "${length}h"; $titleKey = 'limit.hours' }
+        else { $length = $minutes; $label = "${minutes}m"; $titleKey = 'limit.minutes' }
+        $w = New-LimitWindow -Label $label -TitleKey $titleKey -TitleValue $length -Used (Get-JsonValue $l 'usedPercent') -ResetsAt (Get-JsonValue $l 'resetsAt')
         if ($w) { $windows += $w }
     }
     return , $windows
@@ -4242,22 +4297,22 @@ function Format-LimitTime {
     <# 時刻。今日なら 12:30、ほかの日なら 12/28 11:00 #>
     param([datetime]$At, [datetime]$Now)
     if ($At.Date -eq $Now.Date) { return $At.ToString('HH:mm') }
-    return $At.ToString('M/d HH:mm')
+    return $At.ToString((Get-AndonText 'time.dateFormat'), [Globalization.CultureInfo]::InvariantCulture)
 }
 
 function Format-LimitRest {
     <# リセットまでの残り時間。5日22時間、4時間32分、27分。-Short なら、下端の行に出す短い形（5d 22h、4h 32m、27m）。1 分より短ければ 1 分とする #>
     param([TimeSpan]$Span, [switch]$Short)
     $days = [int][Math]::Floor($Span.TotalDays)
-    if ($days -gt 0) { $values = $days, $Span.Hours; $units = '日', '時間', 'd', 'h' }
-    elseif ($Span.Hours -gt 0) { $values = $Span.Hours, $Span.Minutes; $units = '時間', '分', 'h', 'm' }
+    if ($days -gt 0) { $values = $days, $Span.Hours; $key = 'time.daysHours'; $units = 'd', 'h' }
+    elseif ($Span.Hours -gt 0) { $values = $Span.Hours, $Span.Minutes; $key = 'time.hoursMinutes'; $units = 'h', 'm' }
     else {
         $minutes = [Math]::Max(1, $Span.Minutes)
         if ($Short) { return "${minutes}m" }
-        return "${minutes}分"
+        return Get-AndonText 'time.minutes' $minutes
     }
-    if ($Short) { return "$($values[0])$($units[2]) $($values[1])$($units[3])" }
-    return "$($values[0])$($units[0])$($values[1])$($units[1])"
+    if ($Short) { return "$($values[0])$($units[0]) $($values[1])$($units[1])" }
+    return Get-AndonText $key $values
 }
 
 function Get-LimitSegments {
@@ -4273,13 +4328,13 @@ function Get-LimitSegments {
         })
     $text = ''
     if ($segments.Count -eq 0) {
-        $text = '取得中…'
-        if ($State.Failures -gt 0) { $text = '取得できません' }
-        elseif ($State.At) { $text = 'リミットなし' }
+        $text = Get-AndonText 'limit.loading'
+        if ($State.Failures -gt 0) { $text = Get-AndonText 'limit.unavailable' }
+        elseif ($State.At) { $text = Get-AndonText 'limit.none' }
     }
     elseif ($State.Failures -gt 0 -or $State.Stale) {
-        $text = '（前の値）'
-        if ($State.At) { $text = "（$(Format-LimitTime $State.At $Now) 時点）" }
+        $text = Get-AndonText 'limit.old'
+        if ($State.At) { $text = Get-AndonText 'limit.asOf' (Format-LimitTime $State.At $Now) }
     }
     if ($text) { $segments += [pscustomobject]@{ Label = ''; Used = $null; Level = 0; Rest = ''; Timed = $false; Text = $text } }
     return , $segments
@@ -4387,26 +4442,26 @@ function Get-LimitTipText {
     <# 下端の行にマウスを乗せたときに出す文。枠ごとの使用率とリセットの時刻と、いつの値か #>
     param($State, [datetime]$Now, [switch]$Remaining)
     if ($null -eq $State) { return '' }
-    $mode = if ($Remaining) { '残量' } else { '使用率' }
-    $lines = @("$($State.Label) のリミット（$mode）")
+    $mode = if ($Remaining) { 'limit.remaining' } else { 'limit.used' }
+    $lines = @(Get-AndonText 'limit.title' $State.Label, (Get-AndonText $mode))
     foreach ($w in $State.Windows) {
         $value = [Math]::Round($w.Used)
         if ($Remaining) { $value = 100 - $value }
         $line = "$($w.Title): $value%"
         if ($w.ResetsAt) {
-            $line += "（$(Format-LimitTime $w.ResetsAt $Now) にリセット"
-            if ($w.ResetsAt -gt $Now) { $line += "、あと $(Format-LimitRest ($w.ResetsAt - $Now))" }
-            $line += '）'
+            $at = Format-LimitTime $w.ResetsAt $Now
+            if ($w.ResetsAt -gt $Now) { $line += Get-AndonText 'limit.resetIn' $at, (Format-LimitRest ($w.ResetsAt - $Now)) }
+            else { $line += Get-AndonText 'limit.reset' $at }
         }
         $lines += $line
     }
     if ($State.At) {
-        if (@($State.Windows).Count -eq 0) { $lines += '枠がありません（API キーで使っているときなど）' }
-        $lines += "$(Format-LimitTime $State.At $Now) に取得"
+        if (@($State.Windows).Count -eq 0) { $lines += Get-AndonText 'limit.noWindows' }
+        $lines += Get-AndonText 'limit.fetched' (Format-LimitTime $State.At $Now)
     }
-    if ($State.Failures -gt 0) { $lines += "取得できませんでした。$(Format-LimitTime $State.Next $Now) にもう一度試します" }
-    elseif ($State.Stale) { $lines += "いまの値は取れず、Claude Code が前に取った値を出しています。$(Format-LimitTime $State.Next $Now) にもう一度試します" }
-    elseif (-not $State.At) { $lines += '取得中です' }
+    if ($State.Failures -gt 0) { $lines += Get-AndonText 'limit.failed' (Format-LimitTime $State.Next $Now) }
+    elseif ($State.Stale) { $lines += Get-AndonText 'limit.stale' (Format-LimitTime $State.Next $Now) }
+    elseif (-not $State.At) { $lines += Get-AndonText 'limit.fetching' }
     return ($lines -join "`n")
 }
 
@@ -4645,7 +4700,7 @@ function Invoke-OpenSession {
     catch {
         $script:NoticeKey = $null   # この通知のクリックでは、何も開かない
         $script:NoticeUpdate = $false
-        $tray.ShowBalloonTip(10000, 'セッションを開けませんでした', $_.Exception.GetBaseException().Message, [System.Windows.Forms.ToolTipIcon]::Warning)
+        $tray.ShowBalloonTip(10000, (Get-AndonText 'notice.openFailed'), $_.Exception.GetBaseException().Message, [System.Windows.Forms.ToolTipIcon]::Warning)
     }
 }
 
@@ -4965,21 +5020,13 @@ function Set-CodexHooksEnabled {
     if (-not $Enabled) {
         $shifted = @(Get-AndonCodexHooksShifted (Read-AndonCodexHooksFile -Path (Get-CodexHooksPath)))
         if ($shifted.Count -gt 0) {
-            $ask = "Codex の hooks で、andon の hook の後ろに、ほかの hook があります（$($shifted -join '、')）。`n`n" +
-            "andon の hook を外すと、Codex は、それらの hook を信頼し直すまで動かしません（Codex は、hook の信頼を、並びの位置で覚えているため）。" +
-            "外したあと、ターミナルで codex を起動し、/hooks を開いて、確認待ちになった hook を信頼し直してください。`n`n外しますか？"
-            $answer = [System.Windows.Forms.MessageBox]::Show($ask, 'andon', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
-            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            $ask = Get-AndonText 'codex.shiftedAsk' ($shifted -join (Get-AndonText 'list.separator'))
+            if (-not (Confirm-AndonAction -Text $ask -DefaultNo)) { return }
         }
     }
     Set-AndonCodexHooks -Enabled $Enabled -Path (Get-CodexHooksPath) -Command (Get-AndonCodexHookCommand -ScriptPath $script:CodexHookScript) -MissingOnly:$MissingOnly
     if ($Enabled) {
-        $text = "Codex の hooks（$(Get-CodexHooksPath)）に、andon の hook を足しました。`n`n" +
-        "Codex のセッションを一覧に出すには、次のことを行ってください。`n" +
-        "1. ターミナルで codex を起動し、/hooks を開いて、andon の hook（andon-codex-hook.ps1 を動かすもの）を信頼します。`n" +
-        "2. VS Code の Codex 拡張機能で使うときは、VS Code を起動し直します。`n`n" +
-        'ターミナルの codex のセッションは、最初のプロンプトを送ったときに一覧に出ます。'
-        [void][System.Windows.Forms.MessageBox]::Show($text, 'andon', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        Show-AndonMessage -Text (Get-AndonText 'codex.added' (Get-CodexHooksPath))
         return
     }
     if ($script:CodexStateDir -and [IO.Directory]::Exists($script:CodexStateDir)) {
@@ -4987,8 +5034,7 @@ function Set-CodexHooksEnabled {
     }
     if (Clear-CodexState) { Update-ListView }
     if ($shifted.Count -gt 0) {
-        $done = "andon の hook を外しました。`n`nターミナルで codex を起動し、/hooks を開いて、確認待ちになった hook（$($shifted -join '、')）を信頼し直してください。"
-        [void][System.Windows.Forms.MessageBox]::Show($done, 'andon', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        Show-AndonMessage -Text (Get-AndonText 'codex.removedShifted' ($shifted -join (Get-AndonText 'list.separator')))
     }
 }
 
@@ -5001,14 +5047,7 @@ function Set-ClaudeCompactHookEnabled {
     param([bool]$Enabled)
     $path = Get-ClaudeSettingsPath
     if ($Enabled) {
-        $ask = "Claude Code の設定（$path）に、andon の hook を 2 つ足します（会話の圧縮の前に動く PreCompact と、後に動く PostCompact）。`n`n" +
-        "・待機しているセッションが、会話の圧縮のあいだだけ実行中になっても、「完了」として知らせなくなります。`n" +
-        "・hook は、セッションの ID と、圧縮の前と後の時刻、圧縮のきっかけ（手動か自動か）だけを、$($script:ClaudeStateDir) に書きます。会話の中身は書きません。`n" +
-        "・ほかの設定は変えません。書き換える前の写しを、settings.json.andon-backup に残します。`n" +
-        "・圧縮のたびに、PowerShell が 2 回動きます（1 回 1 秒ほど）。`n`n" +
-        '足しますか？'
-        $answer = [System.Windows.Forms.MessageBox]::Show($ask, 'andon', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
-        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        if (-not (Confirm-AndonAction -Text (Get-AndonText 'claude.compactAsk' $path, $script:ClaudeStateDir))) { return }
         Set-AndonClaudeHooks -Enabled $true -Path $path -ScriptPath $script:ClaudeHookScript
         return
     }
@@ -5103,7 +5142,7 @@ function Start-Flash {
     param([object[]]$Hits, [hashtable]$Windows)
     if (@($Hits).Count -eq 0) { return }
     try {
-        if ($null -eq $Windows) { throw 'ウィンドウを調べられませんでした' }
+        if ($null -eq $Windows) { throw (Get-AndonText 'error.windows') }
         $keys = @{}
         foreach ($e in $Hits) {
             $keys[$e.Key] = Get-FlashMark -Entry $e -SessionWindow $Windows[[string]$e.Key]
@@ -5182,6 +5221,28 @@ $g.Dispose()
 # 覚えた位置と大きさがあれば戻す。なければ主画面の右下。画面の外になっていれば、一番近い画面に収める
 $script:SettingsKey = Get-AndonSettingsKey
 $script:Settings = Read-AndonSettings -Key $script:SettingsKey
+# The language: the user's choice in the tray menu, or the display language of Windows. Decided before any text is made
+$script:LanguageChoice = 'System'
+if ($script:Settings.Language) { $script:LanguageChoice = $script:Settings.Language }
+$script:WindowsLanguage = Get-WindowsUILanguage
+$script:AndonLanguage = Resolve-AndonLanguage -Choice $script:LanguageChoice -WindowsLanguage $script:WindowsLanguage
+# Menu items, buttons and columns with a fixed text, so that Update-AndonLanguage can write them again
+$script:TextTargets = New-Object System.Collections.ArrayList
+
+function Set-FixedText {
+    <# Gives $Target (anything with a Text property) the text for $Key, now and whenever the language changes #>
+    param($Target, [string]$Key)
+    $Target.Text = Get-AndonText $Key
+    [void]$script:TextTargets.Add([pscustomobject]@{ Target = $Target; Key = $Key })
+}
+
+function New-TextMenuItem {
+    param([string]$Key)
+    $mi = New-Object System.Windows.Forms.ToolStripMenuItem
+    Set-FixedText $mi $Key
+    return $mi
+}
+
 $script:Vertical = Test-VerticalLayout $script:Settings
 $defaultSize = Get-DefaultClientSize -Vertical $script:Vertical
 $form.ClientSize = New-Object System.Drawing.Size([int]($defaultSize.Width * $scale), [int]($defaultSize.Height * $scale))
@@ -5239,68 +5300,84 @@ $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $miVersion = $trayMenu.Items.Add("andon $script:AndonVersion")
 $miVersion.Enabled = $false
 # 新しい版が見つかったときだけ出す
-$miUpdate = $trayMenu.Items.Add('アップデート')
+$miUpdate = $trayMenu.Items.Add('')   # Set-UpdateAction writes the text
 $miUpdate.Visible = $false
 [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$miShow = $trayMenu.Items.Add('andon を表示')
-$miTrayRead = $trayMenu.Items.Add('すべて既読')
+$miShow = New-TextMenuItem 'menu.show'
+[void]$trayMenu.Items.Add($miShow)
+$miTrayRead = New-TextMenuItem 'menu.markAllRead'
+[void]$trayMenu.Items.Add($miTrayRead)
 [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$miView = $trayMenu.Items.Add('表示')
-$miUsage = $trayMenu.Items.Add('利用状況')
-$miSessions = $trayMenu.Items.Add('セッションと通知')
-$miAgents = $trayMenu.Items.Add('Claude と Codex')
+$miView = New-TextMenuItem 'menu.view'
+[void]$trayMenu.Items.Add($miView)
+$miUsage = New-TextMenuItem 'menu.usage'
+[void]$trayMenu.Items.Add($miUsage)
+$miSessions = New-TextMenuItem 'menu.sessions'
+[void]$trayMenu.Items.Add($miSessions)
+$miAgents = New-TextMenuItem 'menu.agents'
+[void]$trayMenu.Items.Add($miAgents)
 # ログオン時の起動はインストールしたときだけ表示する。
-$miLogon = New-Object System.Windows.Forms.ToolStripMenuItem('ログオン時に起動')
+$miLogon = New-TextMenuItem 'menu.logon'
 # Codex の hooks に andon の hook を入れ外しする（D-110）。hook のスクリプトがなければ出さない。Codex を使っていなければ灰色
-$miCompact = New-Object System.Windows.Forms.ToolStripMenuItem('Claude の圧縮を「完了」にしない')
+$miCompact = New-TextMenuItem 'menu.compact'
 $miCompact.Visible = $script:ClaudeHookLoaded
-$miCodex = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の状態を出す')
-$miRepair = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を修復する')
-$miDiagnostics = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を診断する')
+$miCodex = New-TextMenuItem 'menu.codex'
+$miRepair = New-Object System.Windows.Forms.ToolStripMenuItem   # the text is written when the menu opens
+$miDiagnostics = New-TextMenuItem 'menu.codexCheck'
 $miDiagnostics.Visible = $script:CodexHookLoaded
-$miDaemon = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の共有デーモンで待ちとエラーを補う')
+$miDaemon = New-TextMenuItem 'menu.daemon'
 $miDaemon.Visible = $script:CodexHookLoaded
 $miDaemon.Checked = $script:UseDaemon
 # リミット（5 時間や週の使用率）を、ウィンドウの下端に出す（D-259、D-260）。claude も codex もなければ、選べない（メニューを開いたときに見る）
-$miLimits = New-Object System.Windows.Forms.ToolStripMenuItem('Claude と Codex のリミットを出す')
+$miLimits = New-TextMenuItem 'menu.limits'
 # セッションのグループごとの扱い（D-156〜D-162）。「テーマ」と同じく、3 つから選ぶ。クリックでどれを選んだかを Tag で見分ける。
 # 「Orca のセッション」は、Orca が動いているときと、初めの値（表示するだけ）から変えたときだけ出す（メニューを開いたときに決める）
 function New-GroupModeMenu {
-    param([string]$Text, [string]$Group)
-    $parent = New-Object System.Windows.Forms.ToolStripMenuItem($Text)
-    foreach ($choice in @(@{ Text = '表示して通知する'; Mode = $script:ModeNotify }, @{ Text = '表示するだけ（通知しない）'; Mode = $script:ModeShow },
-            @{ Text = '表示しない'; Mode = $script:ModeHide })) {
-        $mi = New-Object System.Windows.Forms.ToolStripMenuItem($choice.Text)
+    param([string]$Key, [string]$Group)
+    $parent = New-TextMenuItem $Key
+    foreach ($choice in @(@{ Key = 'menu.modeNotify'; Mode = $script:ModeNotify }, @{ Key = 'menu.modeShow'; Mode = $script:ModeShow },
+            @{ Key = 'menu.modeHide'; Mode = $script:ModeHide })) {
+        $mi = New-TextMenuItem $choice.Key
         $mi.Tag = [pscustomobject]@{ Group = $Group; Mode = [int]$choice.Mode }
         [void]$parent.DropDownItems.Add($mi)
     }
     return $parent
 }
-$miLocalSessions = New-GroupModeMenu -Text 'ターミナルのセッション' -Group 'local'
-$miOrcaSessions = New-GroupModeMenu -Text 'Orca のセッション' -Group 'orca'
+$miLocalSessions = New-GroupModeMenu -Key 'menu.localSessions' -Group 'local'
+$miOrcaSessions = New-GroupModeMenu -Key 'menu.orcaSessions' -Group 'orca'
 # Orca のリモート（ペアリング先）のセッションを出す（D-141）。下に、ペアリング先の名前を並べる（開いたときに取る）
-$miOrcaRemote = New-Object System.Windows.Forms.ToolStripMenuItem('Orca のリモートを出す')
-[void]$miOrcaRemote.DropDownItems.Add('読み込み中…')
+$miOrcaRemote = New-TextMenuItem 'menu.orcaRemote'
+[void]$miOrcaRemote.DropDownItems.Add((New-TextMenuItem 'menu.loading'))
 # 返事が終わって dev サーバーだけが動いているセッションを、確認したあと待機として出す（D-171、D-172）
-$miServerIdle = New-Object System.Windows.Forms.ToolStripMenuItem('dev サーバーは待機として出す')
+$miServerIdle = New-TextMenuItem 'menu.serverIdle'
 # 外部デバイス（USB で繋いだ小型画面など）に表示する。状態をローカルのファイルに書き出し、ブリッジが端末へ送る
-$miDevice = New-Object System.Windows.Forms.ToolStripMenuItem('外部デバイスに表示する')
-$miTheme = New-Object System.Windows.Forms.ToolStripMenuItem('テーマ')
+$miDevice = New-TextMenuItem 'menu.device'
+$miTheme = New-TextMenuItem 'menu.theme'
 $miThemeItems = @()
-foreach ($choice in @(@{ Text = 'ライト'; Name = 'Light' }, @{ Text = 'ダーク'; Name = 'Dark' }, @{ Text = 'Windows に合わせる'; Name = 'System' })) {
-    $mi = New-Object System.Windows.Forms.ToolStripMenuItem($choice.Text)
+foreach ($choice in @(@{ Key = 'menu.themeLight'; Name = 'Light' }, @{ Key = 'menu.themeDark'; Name = 'Dark' }, @{ Key = 'menu.matchWindows'; Name = 'System' })) {
+    $mi = New-TextMenuItem $choice.Key
     $mi.Tag = $choice.Name   # クリックでどれを選んだかを Tag で見分ける
     [void]$miTheme.DropDownItems.Add($mi)
     $miThemeItems += $mi
 }
-$miHorizontal = New-Object System.Windows.Forms.ToolStripMenuItem('横並び')
+$miHorizontal = New-TextMenuItem 'menu.horizontal'
+# The names of the languages are written in the languages themselves
+$miLanguage = New-TextMenuItem 'menu.language'
+$miLanguageItems = @((New-TextMenuItem 'menu.matchWindows'), (New-Object System.Windows.Forms.ToolStripMenuItem('日本語')), (New-Object System.Windows.Forms.ToolStripMenuItem('English')))
+for ($i = 0; $i -lt $miLanguageItems.Count; $i++) {
+    $miLanguageItems[$i].Tag = $script:AndonLanguageChoices[$i]
+    [void]$miLanguage.DropDownItems.Add($miLanguageItems[$i])
+}
 [void]$miView.DropDownItems.Add($miTheme)
+[void]$miView.DropDownItems.Add($miLanguage)
 [void]$miView.DropDownItems.Add($miHorizontal)
-$miFolderOnly = $miView.DropDownItems.Add('フォルダ名のみ表示')
+$miFolderOnly = New-TextMenuItem 'menu.folderOnly'
+[void]$miView.DropDownItems.Add($miFolderOnly)
 $miFolderOnly.CheckOnClick = $true
 $miFolderOnly.Checked = $true
 [void]$miUsage.DropDownItems.Add($miLimits)
-$miRemaining = $miUsage.DropDownItems.Add('残量で表示')
+$miRemaining = New-TextMenuItem 'menu.remaining'
+[void]$miUsage.DropDownItems.Add($miRemaining)
 $miRemaining.CheckOnClick = $true
 [void]$miSessions.DropDownItems.Add($miLocalSessions)
 [void]$miSessions.DropDownItems.Add($miOrcaSessions)
@@ -5316,7 +5393,8 @@ $miAgents.Visible = $script:ClaudeHookLoaded -or $script:CodexHookLoaded
 [void]$trayMenu.Items.Add($miDevice)
 [void]$trayMenu.Items.Add($miLogon)
 [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$miExit = $trayMenu.Items.Add('終了')
+$miExit = New-TextMenuItem 'menu.exit'
+[void]$trayMenu.Items.Add($miExit)
 $script:LogonLayout = Get-LogonStartupLayout
 $script:ScriptDir = $PSScriptRoot   # イベントの中では $PSScriptRoot に頼らない
 $tray.ContextMenuStrip = $trayMenu
@@ -5344,10 +5422,10 @@ $lv.FullRowSelect = $true
 $lv.MultiSelect = $false
 $lv.HideSelection = $true
 $lv.Activation = 'OneClick'
-[void]$lv.Columns.Add('状態', [int](80 * $scale))
-[void]$lv.Columns.Add('経過', [int](70 * $scale))
-[void]$lv.Columns.Add('セッション', [int](170 * $scale))
-[void]$lv.Columns.Add('フォルダ', [int](300 * $scale))
+foreach ($column in @(@{ Key = 'column.status'; Width = (Get-StatusColumnWidth) }, @{ Key = 'column.elapsed'; Width = 70 },
+        @{ Key = 'column.session'; Width = 170 }, @{ Key = 'column.folder'; Width = 300 })) {
+    Set-FixedText $lv.Columns.Add('', [int]($column.Width * $scale)) $column.Key
+}
 
 # 縦表示の一覧（D-78、D-79）。見出しのない 1 列の一覧で、行の高さを 3 段分に広げ、行を自分で描く（Show-VerticalItem）。
 # 横の一覧とは別に作り、表示する方を入れ替える（広げた行の高さは、一覧を作り直さないと戻せないため）
@@ -5383,7 +5461,7 @@ $panel.Dock = 'Top'
 $panel.AutoSize = $true
 $panel.WrapContents = $false
 $chkTop = New-Object System.Windows.Forms.CheckBox
-$chkTop.Text = '常に手前'
+Set-FixedText $chkTop 'window.alwaysOnTop'
 $chkTop.Checked = $true
 # 覚えた「常に手前」を戻す。切り替えたときの処理（保存）は、あとで付けるので、ここでは保存しない
 if ($null -ne $script:Settings.TopMost) {
@@ -5413,20 +5491,36 @@ $chkTop.Add_Paint({
         finally { $pen.Dispose(); $g.Restore($saved) }
     })
 $btnRead = New-Object System.Windows.Forms.Button
-$btnRead.Text = 'すべて既読'
+Set-FixedText $btnRead 'window.markAllRead'
 foreach ($action in $chkTop, $btnRead) {
     $action.FlatStyle = 'Flat'
     $action.FlatAppearance.BorderSize = 0
     $leftGap = if ($action -eq $chkTop) { 7 } else { 4 }
     $action.Margin = [Windows.Forms.Padding]::new([int]($leftGap * $scale), [int](3 * $scale), [int](4 * $scale), [int](3 * $scale))
     $action.Height = $script:VerticalLine + [int](10 * $scale)
-    $extra = if ($action -eq $chkTop) { 24 } else { 12 }
-    $action.Width = [Windows.Forms.TextRenderer]::MeasureText($action.Text, $form.Font).Width + [int]($extra * $scale)
 }
+
+function Update-ActionWidths {
+    <# The widths of the two buttons at the top follow their texts. $chkTop also has an icon #>
+    foreach ($action in $chkTop, $btnRead) {
+        $extra = if ($action -eq $chkTop) { 24 } else { 12 }
+        $action.Width = [Windows.Forms.TextRenderer]::MeasureText($action.Text, $form.Font).Width + [int]($extra * $scale)
+    }
+}
+Update-ActionWidths
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.AutoSize = $true
 $lblStatus.Margin = [Windows.Forms.Padding]::new([int](7 * $scale), [int](8 * $scale), [int](7 * $scale), 0)
 $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
+$script:StatusLine = $null   # what $lblStatus shows: a key of andon-text.ps1 and its value
+
+function Set-StatusLine {
+    param([string]$Key, $Value = $null)
+    # Without the texts, the window shows keys such as status.busy. Say why, in the place that is always visible
+    if (-not $script:TextLoaded) { $lblStatus.Text = 'andon-text.ps1 not found'; return }
+    $script:StatusLine = @($Key, $Value)
+    $lblStatus.Text = Get-AndonText $Key $Value
+}
 $panel.Controls.AddRange(@($chkTop, $btnRead, $lblStatus))
 
 # 新しい版があるあいだだけ、下端に 1 行で出す。押すと、通知のクリックやトレイの「アップデート」と同じ画面を出す（D-233）。
@@ -5480,13 +5574,15 @@ $form.Controls.Add($limitPanel)
 $form.Controls.Add($btnUpdate)
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$miOpen = $menu.Items.Add('開く')
-$miRead = $menu.Items.Add('既読にする')
+$miOpen = New-TextMenuItem 'row.open'
+[void]$menu.Items.Add($miOpen)
+$miRead = New-TextMenuItem 'row.markRead'
+[void]$menu.Items.Add($miRead)
 # セッションを、戻すか終わるまで無視する（一番下に灰色で出し、アイコンの色や件数に数えず、通知もしない。D-252、D-256）
-$miIgnore = New-Object System.Windows.Forms.ToolStripMenuItem('無視する')
+$miIgnore = New-TextMenuItem 'row.ignore'
 [void]$menu.Items.Add($miIgnore)
 # 裏のシェルだけが動いているセッションを、確認したあと待機として出すか、そのセッションだけ選ぶ（D-172）
-$miShellIdle = New-Object System.Windows.Forms.ToolStripMenuItem('待機として出す')
+$miShellIdle = New-TextMenuItem 'row.showIdle'
 [void]$menu.Items.Add($miShellIdle)
 $lv.ContextMenuStrip = $menu
 $lvV.ContextMenuStrip = $menu
@@ -6316,8 +6412,8 @@ function Update-ListView {
             @{ Expression = { if ($_.Since) { $_.Since } else { [datetime]::MinValue } } })
     Update-CodexNames -Entries $entries
     $summary = Get-ActionSummary $entries
-    $approvalLabel.Text = "許可待ち $($summary.Approval)"
-    $doneLabel.Text = "完了 $($summary.Done)"
+    $approvalLabel.Text = Get-AndonText 'window.countPermission' $summary.Approval
+    $doneLabel.Text = Get-AndonText 'window.countDone' $summary.Done
     $neutral = if ($script:Palette.Name -eq 'Dark') { [Drawing.Color]::White } else { [Drawing.Color]::Black }
     $approvalLabel.ForeColor = if ($summary.Approval) { Get-AccentColor 'approval' } else { $neutral }
     $doneLabel.ForeColor = if ($summary.Done) { Get-AccentColor 'done' } else { $neutral }
@@ -6368,7 +6464,7 @@ function Update-ListView {
     try { Sync-HoverTip } catch { }
 
     $pending = @($entries | Where-Object { Test-EntryPending $_ }).Count
-    if ($pending -gt 0) { $form.Text = "andon - 待ち $pending 件" } else { $form.Text = 'andon' }
+    if ($pending -gt 0) { $form.Text = Get-AndonText 'window.title' $pending } else { $form.Text = 'andon' }
 
     # 変わったときだけ差し替える（毎回差し替えると、トレイのアイコンがちらつく）
     $icon = $script:Icons[(Get-AlertLevel $entries)]
@@ -6444,6 +6540,7 @@ $script:NextUpdateCheck = (Get-Date).AddSeconds(30)   # ログオンの直後は
 $script:CheckClient = $null
 $script:CheckTask = $null
 $script:Update = $null           # 見つけた新しい版（Get-UpdateInfo）
+$script:UpdateAction = $null     # The key and the version that Set-UpdateAction showed last
 $script:NotifiedUpdate = $null   # 通知した版。起動ごとに、同じ版は 1 回だけ知らせる
 $script:DownloadClient = $null
 $script:DownloadTask = $null
@@ -6473,11 +6570,13 @@ function Set-UpdateAction {
     <# アップデートを、トレイのメニューと、ウィンドウの下端のボタンに、同じ文で出す。$Enabled が偽なら、メニューは選べないようにする。
        ボタンは選べるままにする。ダークでは、選べないボタンの文字が背景に沈んで読めないため。zip を落としているあいだに押しても、
        何もしない（Request-AndonUpdate） #>
-    param([string]$Text, [bool]$Enabled)
-    $miUpdate.Text = $Text
+    param([string]$Key, [string]$Version, [bool]$Enabled)
+    $script:UpdateAction = @($Key, $Version)
+    $text = Get-AndonText $Key $Version
+    $miUpdate.Text = $text
     $miUpdate.Enabled = $Enabled
     $miUpdate.Visible = $true
-    $btnUpdate.Text = $Text
+    $btnUpdate.Text = $text
     $btnUpdate.Visible = $true
 }
 
@@ -6485,24 +6584,26 @@ function Show-UpdateAvailable {
     <# 新しい版をトレイのメニューとウィンドウの下端に出し、その版をまだ知らせていなければ通知する #>
     param($Info)
     $script:Update = $Info
-    if (-not $script:DownloadTask) { Set-UpdateAction -Text "アップデート（v$($Info.Version)）" -Enabled $true }
+    if (-not $script:DownloadTask) { Set-UpdateAction -Key 'update.menu' -Version $Info.Version -Enabled $true }
     if ($script:NotifiedUpdate -ne $Info.Version) {
         $script:NotifiedUpdate = $Info.Version
         $script:NoticeKey = $null
         $script:NoticeUpdate = $true
-        $tray.ShowBalloonTip(10000, 'andon の新しいバージョンがあります',
-            ('クリックすると、v{0} にアップデートするかを選べます。あとでアップデートするときは、andon のウィンドウの下端か、トレイのメニューの「アップデート（v{0}）」を押します。' -f $Info.Version),
+        $tray.ShowBalloonTip(10000, (Get-AndonText 'update.noticeTitle'),
+            (Get-AndonText 'update.noticeText' $Info.Version),
             [System.Windows.Forms.ToolTipIcon]::None)
     }
 }
 
-function New-UpdateDialog {
-    <# アップデートするかを尋ねる画面を作る（出すのは Confirm-AndonUpdate）。余白は、中身の入れ物（TableLayoutPanel）に付ける。
-       画面（Form）の Padding は、Dock していない中身の左と上には効かず、文が端に付く #>
-    param($Info)
+function New-AndonDialog {
+    <# 尋ねる画面と、知らせる画面を作る（出すのは Confirm-AndonAction と Show-AndonMessage）。Windows の MessageBox は、ボタンが
+       andon の言語にならず、ダークの色も付かないので使わない（D-280）。$No が空なら、ボタンは 1 つ。
+       初めに選んでおくボタン（Enter で押すもの）は $Yes。$DefaultNo なら $No。Esc は $No（ボタンが 1 つなら、そのボタン）。
+       余白は、中身の入れ物（TableLayoutPanel）に付ける。画面（Form）の Padding は、Dock していない中身の左と上には効かず、文が端に付く #>
+    param([string]$Title, [string]$Text, [string]$Yes, [string]$No = '', [switch]$DefaultNo)
     $dlg = New-Object System.Windows.Forms.Form
     try {
-        $dlg.Text = 'andon のアップデート'
+        $dlg.Text = $Title
         $dlg.Font = $form.Font
         $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
         $dlg.MaximizeBox = $false
@@ -6519,45 +6620,68 @@ function New-UpdateDialog {
         $layout.Margin = New-Object System.Windows.Forms.Padding(0)
         $layout.Padding = New-Object System.Windows.Forms.Padding([int](20 * $scale), [int](18 * $scale), [int](20 * $scale), [int](14 * $scale))
         $layout.ColumnCount = 1
-        $text = New-Object System.Windows.Forms.Label
-        $text.AutoSize = $true
-        $text.MaximumSize = New-Object System.Drawing.Size([int](420 * $scale), 0)
-        $text.Text = Get-UpdatePrompt -Version $Info.Version -CurrentVersion $script:AndonVersion
-        $text.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, [int](18 * $scale))
+        $label = New-Object System.Windows.Forms.Label
+        $label.AutoSize = $true
+        $label.UseMnemonic = $false   # a path can contain &
+        $label.MaximumSize = New-Object System.Drawing.Size([int](420 * $scale), 0)
+        $label.Text = $Text
+        $label.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, [int](18 * $scale))
         $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
         $buttons.AutoSize = $true
         $buttons.FlowDirection = [System.Windows.Forms.FlowDirection]::RightToLeft
         $buttons.Dock = [System.Windows.Forms.DockStyle]::Fill
         $buttons.Margin = New-Object System.Windows.Forms.Padding(0)
-        $no = New-Object System.Windows.Forms.Button
-        $no.Text = 'しない'
-        $no.AutoSize = $true
-        $no.Margin = New-Object System.Windows.Forms.Padding([int](8 * $scale), 0, 0, 0)
-        $no.DialogResult = [System.Windows.Forms.DialogResult]::No
-        $yes = New-Object System.Windows.Forms.Button
-        $yes.Text = 'アップデートする'
-        $yes.AutoSize = $true
-        $yes.Margin = New-Object System.Windows.Forms.Padding(0)
-        $yes.DialogResult = [System.Windows.Forms.DialogResult]::Yes
-        $buttons.Controls.AddRange(@($no, $yes))   # 右から並ぶので、「アップデートする」が左、「しない」が右
-        $layout.Controls.Add($text)
+        $yesButton = New-Object System.Windows.Forms.Button
+        $yesButton.Text = $Yes
+        $yesButton.AutoSize = $true
+        $yesButton.Margin = New-Object System.Windows.Forms.Padding(0)
+        $yesButton.DialogResult = [System.Windows.Forms.DialogResult]::Yes
+        $noButton = $null
+        if ($No) {
+            $noButton = New-Object System.Windows.Forms.Button
+            $noButton.Text = $No
+            $noButton.AutoSize = $true
+            $noButton.Margin = New-Object System.Windows.Forms.Padding([int](8 * $scale), 0, 0, 0)
+            $noButton.DialogResult = [System.Windows.Forms.DialogResult]::No
+        }
+        $all = @(@($noButton, $yesButton) | Where-Object { $_ })
+        $buttons.Controls.AddRange($all)   # 右から並ぶので、$Yes が左、$No が右
+        $layout.Controls.Add($label)
         $layout.Controls.Add($buttons)
         $dlg.Controls.Add($layout)
-        $dlg.AcceptButton = $yes
-        $dlg.CancelButton = $no
-        Set-DialogTheme -Dialog $dlg -Buttons @($yes, $no)
+        $default = $yesButton
+        if ($DefaultNo -and $noButton) { $default = $noButton }
+        $dlg.AcceptButton = $default
+        $dlg.CancelButton = $all[0]
+        $dlg.ActiveControl = $default   # Enter presses the button that has the focus, which is the first one in the tab order otherwise
+        Set-DialogTheme -Dialog $dlg -Buttons $all
         $dlg.Add_Shown({ param($source) $source.Activate() })   # 通知から開いたときも、前面に出して操作できるように
         return $dlg
     }
     catch { $dlg.Dispose(); throw }
 }
 
+function Confirm-AndonAction {
+    <# 尋ねる画面を出し、$Yes を選んだら $true を返す。Esc と × は $false #>
+    param([string]$Text, [string]$Title = 'andon', [string]$Yes = (Get-AndonText 'dialog.yes'), [string]$No = (Get-AndonText 'dialog.no'), [switch]$DefaultNo)
+    $dlg = New-AndonDialog -Title $Title -Text $Text -Yes $Yes -No $No -DefaultNo:$DefaultNo
+    try { return ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::Yes) }
+    finally { $dlg.Dispose() }
+}
+
+function Show-AndonMessage {
+    <# 知らせる画面を出し、閉じるまで待つ #>
+    param([string]$Text, [string]$Title = 'andon')
+    $dlg = New-AndonDialog -Title $Title -Text $Text -Yes (Get-AndonText 'dialog.ok')
+    try { [void]$dlg.ShowDialog() }
+    finally { $dlg.Dispose() }
+}
+
 function Confirm-AndonUpdate {
     <# 新しい版にアップデートするかを尋ねる。「アップデートする」なら $true。Enter で「アップデートする」、Esc で「しない」 #>
     param($Info)
-    $dlg = New-UpdateDialog -Info $Info
-    try { return ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::Yes) }
-    finally { $dlg.Dispose() }
+    return Confirm-AndonAction -Title (Get-AndonText 'update.title') -Text (Get-UpdatePrompt -Version $Info.Version -CurrentVersion $script:AndonVersion) `
+        -Yes (Get-AndonText 'update.yes') -No (Get-AndonText 'update.no')
 }
 
 $script:Confirming = $false
@@ -6576,7 +6700,7 @@ function Start-AndonUpdate {
     <# 新しい版の zip を落とし始める。続きは Complete-AndonUpdate #>
     if (-not $script:Update -or $script:DownloadTask) { return }
     $info = $script:Update
-    Set-UpdateAction -Text "アップデート（v$($info.Version)）を準備しています…" -Enabled $false
+    Set-UpdateAction -Key 'update.preparing' -Version $info.Version -Enabled $false
     try {
         $script:DownloadInfo = $info
         $script:DownloadClient = New-UpdateClient
@@ -6591,10 +6715,10 @@ function Start-AndonUpdate {
 
 function Show-UpdateFailure {
     param($Info, [string]$Message)
-    Set-UpdateAction -Text "アップデート（v$($Info.Version)）" -Enabled $true
+    Set-UpdateAction -Key 'update.menu' -Version $Info.Version -Enabled $true
     $script:NoticeKey = $null
     $script:NoticeUpdate = $false
-    $tray.ShowBalloonTip(10000, 'andon をアップデートできませんでした', $Message, [System.Windows.Forms.ToolTipIcon]::Warning)
+    $tray.ShowBalloonTip(10000, (Get-AndonText 'update.failed'), $Message, [System.Windows.Forms.ToolTipIcon]::Warning)
 }
 
 function Complete-AndonUpdate {
@@ -6605,7 +6729,7 @@ function Complete-AndonUpdate {
     $script:DownloadTask = $null
     try {
         if ($task.Status -ne [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
-            $reason = 'zip を落とせませんでした'
+            $reason = Get-AndonText 'update.downloadFailed'
             if ($task.Exception) { $reason += ': ' + $task.Exception.GetBaseException().Message }
             throw $reason
         }
@@ -6762,7 +6886,7 @@ $trayMenu.Add_Opening({
                     if ($codexOn) {
                         $missing = @(Get-MissingCodexHooks $json)
                         $miRepair.Visible = $missing.Count -gt 0
-                        $miRepair.Text = "Codex の連携を修復する（不足 $($missing.Count) 件）"
+                        $miRepair.Text = Get-AndonText 'menu.codexRepair' $missing.Count
                     }
                 }
             }
@@ -6780,6 +6904,7 @@ $trayMenu.Add_Opening({
         $miLimits.Checked = $script:LimitsShown
         $miLimits.Enabled = $script:LimitsShown -or [bool]$script:ClaudeExe -or [bool](Find-CodexCommand)
         foreach ($mi in $miThemeItems) { $mi.Checked = ([string]$mi.Tag -eq $script:ThemeChoice) }
+        foreach ($mi in $miLanguageItems) { $mi.Checked = ([string]$mi.Tag -eq $script:LanguageChoice) }
         $miHorizontal.Checked = -not $script:Vertical
         $miFolderOnly.Enabled = $script:Vertical
         $miRemaining.Enabled = $script:LimitsShown
@@ -6805,11 +6930,11 @@ $miOrcaRemote.Add_DropDownOpening({
         $rows = @()
         foreach ($e in @($envs)) { if ($e) { $rows += [pscustomobject]@{ Id = $e.Id; Name = $e.Name; Text = $e.Name }; $shown[$e.Id] = $true } }
         foreach ($id in @($script:OrcaRemoteIds)) {
-            if (-not $shown.ContainsKey($id)) { $rows += [pscustomobject]@{ Id = $id; Name = ''; Text = "$id（見つかりません）" } }
+            if (-not $shown.ContainsKey($id)) { $rows += [pscustomobject]@{ Id = $id; Name = ''; Text = (Get-AndonText 'orca.notFound' $id) } }
         }
         if ($rows.Count -eq 0) {
-            $text = 'ペアリング先がありません'
-            if ($null -eq $envs) { $text = 'Orca から一覧を取れませんでした' }
+            $text = Get-AndonText 'orca.noServers'
+            if ($null -eq $envs) { $text = Get-AndonText 'orca.listFailed' }
             $none = $miOrcaRemote.DropDownItems.Add($text)
             $none.Enabled = $false
             return
@@ -6823,12 +6948,7 @@ $miOrcaRemote.Add_DropDownOpening({
                     $row = $source.Tag
                     $select = -not $source.Checked
                     if ($select) {
-                        $text = "「$($row.Name)」のセッションを一覧に出します。`n`n" +
-                        "andon は、Orca が動いているあいだ、Orca の CLI を 10〜60 秒ごとに動かします。CLI は、この PC から「$($row.Name)」へ通信します。`n" +
-                        "受け取った内容のうち、使うのは状態・種類・名前・パスだけで、保存しません。`n`n出しますか。"
-                        $answer = [System.Windows.Forms.MessageBox]::Show($text, 'andon', [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                            [System.Windows.Forms.MessageBoxIcon]::Question, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
-                        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+                        if (-not (Confirm-AndonAction -Text (Get-AndonText 'orca.ask' $row.Name) -DefaultNo)) { return }
                     }
                     try { Set-OrcaRemoteSelected -EnvId $row.Id -EnvName $row.Name -Selected $select } catch { }
                 })
@@ -6843,6 +6963,30 @@ foreach ($mi in $miThemeItems) {
             try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ Theme = [array]::IndexOf($script:ThemeChoices, $script:ThemeChoice) }) }
             catch { }   # 覚えられなくても、今の andon の色は変える
             Update-AndonTheme
+        })
+}
+
+function Update-AndonLanguage {
+    <# Decides the language again after the user's choice changed, and writes every text again if it is different #>
+    $language = Resolve-AndonLanguage -Choice $script:LanguageChoice -WindowsLanguage $script:WindowsLanguage
+    if ($language -ceq $script:AndonLanguage) { return }
+    $script:AndonLanguage = $language
+    foreach ($t in $script:TextTargets) { $t.Target.Text = Get-AndonText $t.Key }
+    Update-ActionWidths
+    $lv.Columns[0].Width = [int]((Get-StatusColumnWidth) * $scale)
+    if ($script:StatusLine) { $lblStatus.Text = Get-AndonText $script:StatusLine[0] $script:StatusLine[1] }
+    if ($script:UpdateAction) { Set-UpdateAction -Key $script:UpdateAction[0] -Version $script:UpdateAction[1] -Enabled $miUpdate.Enabled }
+    Update-LimitTitles $script:LimitStates
+    try { Hide-HoverTip } catch { }
+    Update-ListView   # also the window title, the limits and the external device
+}
+foreach ($mi in $miLanguageItems) {
+    $mi.Add_Click({
+            param($source)
+            $script:LanguageChoice = [string]$source.Tag
+            try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ Language = [array]::IndexOf($script:AndonLanguageChoices, $script:LanguageChoice) }) }
+            catch { }   # the current andon changes its language even if the choice cannot be saved
+            Update-AndonLanguage
         })
 }
 # 「dev サーバーは待機として出す」を切り替えたら、覚えて一覧を作り直す（行の右クリックで選んだセッションは、そのまま）
@@ -6896,8 +7040,8 @@ $miLogon.Add_Click({
         $enable = -not $miLogon.Checked
         try { Set-LogonStartup -Enabled $enable -StartMenu $l.StartMenu -Startup $l.Startup -ApprovedKey $l.ApprovedKey }
         catch {
-            $what = 'ログオン時に起動しないようにできませんでした'
-            if ($enable) { $what = 'ログオン時に起動するようにできませんでした' }
+            $what = Get-AndonText 'notice.logonOffFailed'
+            if ($enable) { $what = Get-AndonText 'notice.logonOnFailed' }
             $script:NoticeKey = $null   # この通知のクリックでは、何も開かない
             $script:NoticeUpdate = $false
             $tray.ShowBalloonTip(10000, $what, $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
@@ -6906,15 +7050,11 @@ $miLogon.Add_Click({
 $miDaemon.Add_Click({
         $enabled = -not $script:UseDaemon
         if ($enabled) {
-            $message = '実行中の Codex の共有デーモンから、許可待ち・質問待ちと、エラーで止まったことを取得します。' +
-                '接続順によってはデーモンの再起動まで、Codex が OpenAI に伝えるアプリ名が andon になる場合があります。オンにしますか？'
-            $answer = [System.Windows.Forms.MessageBox]::Show($message, 'andon', [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Information, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
-            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            if (-not (Confirm-AndonAction -Text (Get-AndonText 'codex.daemonAsk') -DefaultNo)) { return }
         }
         try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ UseDaemon = [int]$enabled }) }
         catch {
-            [void][System.Windows.Forms.MessageBox]::Show('共有デーモンの設定を保存できませんでした。', 'andon')
+            Show-AndonMessage -Text (Get-AndonText 'codex.daemonSaveFailed')
             return
         }
         $script:UseDaemon = $enabled
@@ -6926,12 +7066,7 @@ $miDaemon.Add_Click({
 $miLimits.Add_Click({
         $enabled = -not $script:LimitsShown
         if ($enabled) {
-            $message = "Claude Code と Codex のリミット（5 時間や週の使用率）を、ウィンドウの下端に出します。`n`n" +
-            "・andon のウィンドウを出しているあいだ、5 分ごとに、この PC の claude と codex を短く起動して聞きます（1 回 1〜2 秒）。プロンプトは送りません。`n" +
-            "・claude は Anthropic に、codex は OpenAI に通信します。andon は、ログイン情報を読みません。`n" +
-            "・起動した claude は、動いているあいだ、ほかのアプリのセッションの一覧に出ることがあります（andon の一覧には出しません）。`n`n出しますか？"
-            $answer = [System.Windows.Forms.MessageBox]::Show($message, 'andon', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
-            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            if (-not (Confirm-AndonAction -Text (Get-AndonText 'limit.ask'))) { return }
         }
         $script:LimitsShown = $enabled
         try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ Limits = [int]$enabled }) }
@@ -6941,25 +7076,25 @@ $miLimits.Add_Click({
 $miDiagnostics.Add_Click({
         $count = @($script:State.Keys | Where-Object { Test-CodexKey $_ }).Count
         $report = Get-CodexDiagnostics -Path (Get-CodexHooksPath) -Dir $script:CodexStateDir -Count $count
-        $phase = 'オフ'
+        $phase = 'codex.daemonOff'
         if ($script:UseDaemon) {
-            $phase = '対象なし、または再接続待ち'
+            $phase = 'codex.daemonNone'
             if ($script:DaemonConnection) {
-                $phase = if ($script:DaemonConnection.Client.Ready) { '接続済み' } else { '接続中' }
+                $phase = if ($script:DaemonConnection.Client.Ready) { 'codex.daemonReady' } else { 'codex.daemonConnecting' }
             }
         }
-        [void][System.Windows.Forms.MessageBox]::Show("$report`n共有デーモン　$phase", 'Codex の連携')
+        Show-AndonMessage -Text ($report + "`n" + (Get-AndonText 'codex.checkDaemon' (Get-AndonText $phase))) -Title (Get-AndonText 'codex.checkTitle')
     })
 $miRepair.Add_Click({
         try { Set-CodexHooksEnabled -Enabled $true -MissingOnly }
-        catch { [void][System.Windows.Forms.MessageBox]::Show('Codex の連携を修復できませんでした。hooks.json を確認してください。', 'andon') }
+        catch { Show-AndonMessage -Text (Get-AndonText 'codex.repairFailed') }
     })
 $miCodex.Add_Click({
         $enable = -not $miCodex.Checked
         try { Set-CodexHooksEnabled -Enabled $enable }
         catch {
-            $what = 'Codex の hooks から andon の hook を消せませんでした'
-            if ($enable) { $what = 'Codex の hooks に andon の hook を足せませんでした' }
+            $what = Get-AndonText 'notice.codexRemoveFailed'
+            if ($enable) { $what = Get-AndonText 'notice.codexAddFailed' }
             $script:NoticeKey = $null   # この通知のクリックでは、何も開かない
             $script:NoticeUpdate = $false
             $tray.ShowBalloonTip(10000, $what, $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
@@ -6969,8 +7104,8 @@ $miCompact.Add_Click({
         $enable = -not $miCompact.Checked
         try { Set-ClaudeCompactHookEnabled -Enabled $enable }
         catch {
-            $what = 'Claude Code の設定から andon の hook を消せませんでした'
-            if ($enable) { $what = 'Claude Code の設定に andon の hook を足せませんでした' }
+            $what = Get-AndonText 'notice.claudeRemoveFailed'
+            if ($enable) { $what = Get-AndonText 'notice.claudeAddFailed' }
             $script:NoticeKey = $null   # この通知のクリックでは、何も開かない
             $script:NoticeUpdate = $false
             $tray.ShowBalloonTip(10000, $what, $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
@@ -7105,7 +7240,7 @@ $timer.Add_Tick({
                         $script:PollProc = $null
                         $script:PollTask = $null
                         $script:NextPoll = $now.AddSeconds(5)
-                        $lblStatus.Text = 'claude agents --json が応答しません'
+                        Set-StatusLine 'window.claudeSilent'
                     }
                     return
                 }
@@ -7135,7 +7270,7 @@ $timer.Add_Tick({
                 Update-ShellIdle -Entries @($script:State.Values) -AutoIdle $script:ServerIdle
                 Update-ListView
                 $script:NextRender = $now.AddSeconds(5)
-                $lblStatus.Text = '更新 ' + $now.ToString('HH:mm:ss')
+                Set-StatusLine 'window.refreshed' $now.ToString('HH:mm:ss')
                 if ($alert) { Invoke-Alert -Now $now }
                 $script:NextPoll = $now.AddSeconds($FallbackSec)
                 return
@@ -7149,7 +7284,7 @@ $timer.Add_Tick({
                 Start-Poll
                 return
             }
-            if (-not $script:ClaudeExe) { $lblStatus.Text = 'Claude Code なし' }
+            if (-not $script:ClaudeExe) { Set-StatusLine 'window.noClaude' }
             if ($now -ge $script:NextRender) {
                 Update-ListView   # 経過時間の表示だけ更新する
                 $script:NextRender = $now.AddSeconds(5)
@@ -7162,7 +7297,7 @@ $timer.Add_Tick({
                 $script:PollProc = $null
             }
             $script:NextPoll = (Get-Date).AddSeconds(5)
-            $lblStatus.Text = 'エラー: ' + $_.Exception.Message
+            Set-StatusLine 'window.error' $_.Exception.Message
         }
     })
 

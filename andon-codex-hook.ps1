@@ -55,6 +55,14 @@ function Get-AndonCodexHookCommand {
     return "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{0}'" -f $ScriptPath.Replace("'", "''")
 }
 
+function Get-AndonCodexHookText {
+    <# The text of an error, from andon-text.ps1 when andon or install.ps1 has loaded it. Codex runs this script alone;
+       nothing is shown then, so the key is enough #>
+    param([string]$Key, [object[]]$Values = @())
+    if (Get-Command Get-AndonText -CommandType Function -ErrorAction SilentlyContinue) { return Get-AndonText $Key $Values }
+    return (@($Key) + $Values) -join ' '
+}
+
 function Test-AndonCodexHandler {
     <# hooks.json の 1 つの handler が、andon の hook か #>
     param($Handler)
@@ -69,9 +77,9 @@ function ConvertFrom-AndonCodexHooksJson {
     param([string]$Json)
     if ([string]::IsNullOrWhiteSpace($Json)) { return [pscustomobject]@{ hooks = [pscustomobject]@{} } }
     $root = ConvertFrom-Json -InputObject $Json -ErrorAction Stop
-    if ($null -eq $root -or $root -is [array] -or $root -is [string] -or $root -is [ValueType]) { throw 'hooks.json の形が、オブジェクトではありません' }
+    if ($null -eq $root -or $root -is [array] -or $root -is [string] -or $root -is [ValueType]) { throw (Get-AndonCodexHookText 'hook.rootNotObject' 'hooks.json') }
     if (-not $root.PSObject.Properties['hooks']) { $root | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{}) }
-    elseif ($null -eq $root.hooks -or $root.hooks -is [array] -or $root.hooks -is [string] -or $root.hooks -is [ValueType]) { throw 'hooks.json の hooks が、オブジェクトではありません' }
+    elseif ($null -eq $root.hooks -or $root.hooks -is [array] -or $root.hooks -is [string] -or $root.hooks -is [ValueType]) { throw (Get-AndonCodexHookText 'hook.hooksNotObject' 'hooks.json') }
     return $root
 }
 
