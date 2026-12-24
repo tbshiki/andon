@@ -6,6 +6,22 @@ The only device so far is the M5Stack CoreS3, running MicroPython (M5Stack's UIF
 
 The files in this folder are not part of the Release zip. Get them from this repository.
 
+## What andon does
+
+Nothing is sent to a device until you check **外部デバイスに表示する** ("Show on an external device"). While it is checked:
+
+- andon writes the status, name, folder, and time of the last change of each session in the list to `%LOCALAPPDATA%\andon\device\state.json`, whenever something changes. It does not write any text from prompts or replies.
+- andon runs the bridge as a separate process without a window. The bridge opens the COM ports of Espressif USB devices (ESP32 boards such as the CoreS3), asks each device to identify itself, and sends the content of `state.json` over USB only to those that answer as an andon device. Nothing is sent over the network.
+
+To stop, uncheck it in the same menu. andon then stops the bridge and deletes `state.json`. It does the same when you exit andon. If another program has the file open, andon deletes it once that program closes it, or when andon next starts.
+
+- **Using another ESP32 board:** the bridge closes the COM port of a board that has not answered within 8 seconds, and tries it again only every 5 minutes until you plug it in again. Uncheck the option while you flash a board or use its COM port for something else.
+- **If the bridge stops unexpectedly,** andon starts it again after 5 seconds to 5 minutes. When andon stops the bridge, it signals it to exit and ends the process if it is still running after 5 seconds (2 seconds when you exit andon). The bridge also exits on its own when andon is gone.
+
+`state.json` is JSON in UTF-8 without a BOM. It also has the overall status (waiting, finished, running, or none) and the number of waiting and finished sessions. A row's color follows from its sort order (0: waiting, 1: finished, 2: running, 3: idle) and from `shell`, which marks a session that is read and has only a shell running. There is no elapsed time: the file has the time of the last change in Unix seconds, so count from that.
+
+andon compares the content each time it builds the list and replaces the file through a temporary file only if something changed. If a reader has the file open and it cannot be replaced, andon tries again the next time.
+
 ## Layout
 
 ```
