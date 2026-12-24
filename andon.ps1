@@ -127,7 +127,7 @@ param(
 )
 
 # 版（MAJOR.MINOR.PATCH）。Release の tag（v<版>）と同じにする。install.ps1 はこの行から版を読む
-$script:AndonVersion = '0.5.0'
+$script:AndonVersion = '0.6.0'
 # 新しい版を確かめる GitHub のリポジトリ
 $script:AndonRepository = 'tbshiki/andon'
 
@@ -176,6 +176,10 @@ function New-StateEntry {
         Sdk = $null   # 拡張機能のパネルなど、ターミナルではなく SDK から動かしているか。$null は未判定
         StartedAt = $StartedAt
         HookSnapshot = $null; DaemonWait = $null; ResolvedApprovalAt = [long]0
+        # 最後に知らせたデーモンの待ちの、照会を始めた時刻（UTC の Ticks）。許可要求の hook が届いて DaemonWait を消したあとも残す。
+        # WaitMoved は、そのあとデーモンが待ちの終わりを知らせてきたか（切れて分からなくなったときも $true）。
+        # どちらも、続いている待ちに届いた hook を見分けるのに使う（Update-CodexState）
+        WaitAskedAt = [long]0; WaitMoved = $true
         # 知らせる前に預かっている、Codex の許可要求。Until まで待つ。Answered は、利用者を待っていないと分かったか（D-244）
         ApprovalHold = $null
         # Codex のセッションの、最後に当てたイベントのターンと、エラーで止まったと分かった照会を始めた時刻（UTC の Ticks）、
@@ -495,6 +499,18 @@ function Get-StatusLabel {
     return $label
 }
 
+function Get-ActionSummary {
+    param($Entries)
+    $approval = 0
+    $done = 0
+    foreach ($entry in $Entries) {
+        if (-not (Test-EntryPending $entry)) { continue }
+        if ((Get-Rank $entry) -eq 1) { $done++ }
+        elseif ($entry.Status -eq 'waiting' -and $entry.WaitingFor -in 'approval', 'permission prompt') { $approval++ }
+    }
+    return [pscustomobject]@{ Approval = $approval; Done = $done }
+}
+
 function Get-StateLabel {
     <# セッションの状態そのものの文字（無視と確認済みを添える前。Get-StatusLabel） #>
     param($Entry)
@@ -561,30 +577,62 @@ function Get-AlertLevel {
     return 'none'
 }
 
+function Limit-NoticeText {
+    <# 通知の文を $Max 文字までに縮める。縮めたら、末尾を「…」にする。絵文字など、2 つの char で 1 文字のものは途中で切らない #>
+    param([string]$Text, [int]$Max)
+    if ($Text.Length -le $Max) { return $Text }
+    $keep = $Max - 1
+    if ([char]::IsHighSurrogate($Text[$keep - 1])) { $keep-- }
+    return $Text.Substring(0, $keep) + '…'
+}
+
+function Get-NoticeHeadline {
+    <# 通知に出す、1 件のセッションの状態と名前（「許可待ち · api-refactor」）。状態は一覧と同じ言葉にする。
+       名前がなければ、一覧と同じくフォルダの名前。改行は、行が増えないように空白にする #>
+    param($Entry)
+    $name = Get-VerticalName -Name $Entry.Name -Cwd $Entry.Cwd
+    if (-not $name) { $name = [string]$Entry.Key }
+    return '{0} · {1}' -f (Get-StatusLabel $Entry), ($name -replace '\s+', ' ').Trim()
+}
+
+function Get-NoticeTool {
+    <# 通知に出す、セッションの種類 #>
+    param($Entry)
+    if ((Get-SessionAgent $Entry) -eq 'codex') { return 'Codex' }
+    return 'Claude Code'
+}
+
 function Get-AlertNotice {
     <# 時刻 $Now に新しく待ち・完了になったセッションから、通知の題・本文と、クリックで開くセッションを作る。なければ $null。
+       題は、クリックで開く先頭のセッションの状態と名前。本文は、1 件なら種類とフォルダの名前（題の名前と同じなら種類だけ）、
+       2 件以上なら残りのセッションを $MaxLines 件まで並べる（D-267）。
        $Quiet（キー -> $true）にあるセッションは、通知に載せない（グループの設定が「表示するだけ」のもの。Get-QuietKeys。D-156） #>
     param([object[]]$Entries, [datetime]$Now, [int]$MaxLines = 3, [hashtable]$Quiet = $null)
     $hits = @($Entries | Where-Object { $_.AlertAt -eq $Now -and (Get-Rank $_) -le 1 -and -not ($Quiet -and $Quiet.ContainsKey([string]$_.Key)) } |
             Sort-Object @{ Expression = { Get-Rank $_ } }, @{ Expression = { $_.Key } })
     if ($hits.Count -eq 0) { return $null }
-    $lines = foreach ($e in ($hits | Select-Object -First $MaxLines)) {
-        $title = $e.Name
-        if (-not $title -and $e.Cwd) { $title = Split-Path -Leaf $e.Cwd }
-        if (-not $title) { $title = $e.Key }
-        '{0}: {1}' -f (Get-StatusLabel $e), $title
+    $first = $hits[0]
+    $rest = @($hits | Select-Object -Skip 1)
+    $more = ''
+    if ($rest.Count -eq 0) {
+        $folder = Get-CwdLeaf $first.Cwd
+        if ($folder -eq (Get-VerticalName -Name $first.Name -Cwd $first.Cwd)) { $folder = '' }
+        $text = Get-HorizontalName -Name $folder -Label (Get-NoticeTool $first)
     }
-    if ($hits.Count -gt $MaxLines) { $lines = @($lines) + ('ほか {0} 件' -f ($hits.Count - $MaxLines)) }
-    $text = @($lines) -join "`n"
-    if ($text.Length -gt 250) { $text = $text.Substring(0, 249) + '…' }   # 通知の本文は 255 文字まで
-    # 題は、先頭のセッションで決める（Claude Code か Codex か）
-    $tool = 'Claude Code'
-    if ((Test-CodexKey $hits[0].Key) -or $hits[0].Agent -eq 'codex') { $tool = 'Codex' }
-    $heading = "$tool が完了しました"
-    if ((Get-Rank $hits[0]) -eq 0) { $heading = "$tool が待っています" }
-    if ($hits[0].Kind -eq 'codex' -and $hits[0].WaitingFor -eq 'permission prompt' -and $hits[0].Status -eq 'waiting') { $heading = 'Codex が許可を求めました' }
-    if (Test-EntryError $hits[0]) { $heading = 'Codex でエラーが起きました' }
-    return [pscustomobject]@{ Title = $heading; Text = $text; Key = $hits[0].Key }
+    else {
+        $more = '（ほか {0} 件）' -f $rest.Count
+        $lines = @(foreach ($e in ($rest | Select-Object -First $MaxLines)) {
+                '{0}（{1}）' -f (Limit-NoticeText (Get-NoticeHeadline $e) 60), (Get-NoticeTool $e)
+            })
+        if ($rest.Count -gt $MaxLines) { $lines += '…' }
+        $text = $lines -join "`n"
+    }
+    # Windows の通知は、題が 63 文字、本文が 255 文字まで。題は、名前のほうを縮めて「ほか N 件」を残す
+    return [pscustomobject]@{
+        Title = (Limit-NoticeText (Get-NoticeHeadline $first) (63 - $more.Length)) + $more
+        Text  = Limit-NoticeText $text 250
+        Key   = $first.Key
+    }
 }
 
 function Get-PendingFlashKeys {
@@ -1636,16 +1684,22 @@ function Test-DedicatedProcess {
 }
 
 function Register-AppUserModelId {
-    <# アプリ ID に、通知の送り元として出す表示名を登録する（HKCU なので管理者の権限は要らない）。登録できたら $true。
-       登録しないと、Windows は ID の文字列をそのまま送り元に出す #>
-    param([string]$Id, [string]$DisplayName, [string]$Root = 'HKCU:\Software\Classes\AppUserModelId')
+    <# アプリ ID に、通知の送り元として出す表示名とアイコン（PNG）を登録する（HKCU なので管理者の権限は要らない）。表示名を登録できたら $true。
+       登録しないと、Windows は ID の文字列をそのまま送り元に出し、アイコンは Windows の既定の絵になる #>
+    param([string]$Id, [string]$DisplayName, [string]$IconPath, [string]$Root = 'HKCU:\Software\Classes\AppUserModelId')
     try {
         $key = Join-Path $Root $Id
         if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force -ErrorAction Stop | Out-Null }
         Set-ItemProperty -LiteralPath $key -Name DisplayName -Value $DisplayName -ErrorAction Stop
-        return $true
     }
     catch { return $false }
+    # アイコンは、登録できなくても既定の絵になるだけなので続ける。画像がなければ、前に登録した場所を残さない
+    try {
+        if ($IconPath -and [IO.File]::Exists($IconPath)) { Set-ItemProperty -LiteralPath $key -Name IconUri -Value $IconPath -ErrorAction Stop }
+        else { Remove-ItemProperty -LiteralPath $key -Name IconUri -ErrorAction Stop }
+    }
+    catch { }
+    return $true
 }
 
 function Get-ProcessDescendant {
@@ -2204,27 +2258,58 @@ function Get-VerticalItemLayout {
 # 窓の型はここで定義し、窓を出す・消すのは GUI の部分で行う（Show-HoverTip）
 # ---------------------------------------------------------------------------
 
+function Format-HoverTime {
+    # startedAt は数値の秒・ミリ秒と ISO 日時に対応する。不明な値から時刻を推測しない。
+    param($Value, [datetime]$Now)
+    if ($null -eq $Value) { return }
+    if ($Value -is [datetime]) {
+        $at = $Value
+        if ($at.Kind -eq 'Utc') { $at = $at.ToLocalTime() }
+    }
+    elseif ([string]$Value -match '^[0-9]{13}\z') { $at = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$Value).LocalDateTime }
+    elseif ([string]$Value -match '^[0-9]{10}\z') { $at = [DateTimeOffset]::FromUnixTimeSeconds([long]$Value).LocalDateTime }
+    elseif ([string]$Value -match '^[0-9]{4}-[0-9]{2}-[0-9]{2}T') { $at = ConvertTo-LimitTime $Value }
+    else { return }
+    if (-not $at -or $at -gt $Now) { return }
+    if ($at.Date -eq $Now.Date) { return $at.ToString('HH:mm:ss') }
+    return $at.ToString('yyyy/MM/dd HH:mm:ss')
+}
+
 function Get-HoverTipText {
-    <# 行にマウスを乗せたときに出す文。行の中身を、縦表示の 3 段と同じ並びの 3 行で、省略せずに出す。
-       1 行目に状態と経過（経過がなければ状態だけ）、2 行目に Claude Code か Codex かの印とセッション名（横の一覧の「セッション」の列と同じ。
-       名前がなければ印だけ）、3 行目にフォルダ（一覧の「フォルダ」と同じ。なければ出さない） #>
+    <# 通常の更新で得た行の値だけを使う。ホバー時にファイル、プロセス、外部サービスを調べない。 #>
     param($Entry, [datetime]$Now)
     if ($null -eq $Entry) { return '' }
     $first = Get-StatusLabel $Entry
-    if ($Entry.Since) { $first = '{0} · {1}' -f $first, (Format-Elapsed ($Now - $Entry.Since)) }
+    if (Test-EntryPending $Entry) { $first += '（未確認）' }
+    $since = Format-HoverTime $Entry.Since $Now
+    if ($since) { $first += ' · ' + (Format-Elapsed ($Now - $Entry.Since)) }
     $lines = @($first, (Get-HorizontalName -Name $Entry.Name -Label (Get-AgentLabel $Entry)))
-    if ($Entry.Kind -eq 'codex' -and (Test-CodexKey ([string]$Entry.Key))) {
-        $source = switch ($Entry.HostKind) {
+    if ($Entry.Status -eq 'shell') {
+        if ($Entry.Server -eq $true) { $lines += 'バックグラウンド　dev サーバーのみ' }
+        else { $lines += '応答は終了し、シェルが動いています' }
+    }
+    if ($Entry.AskWait.Under) { $lines += '許可要求元　サブエージェント' }
+    if ($since) { $lines += "状態を検知　$since" }
+    $started = Format-HoverTime $Entry.StartedAt $Now
+    if ($started) { $lines += "セッション開始　$started" }
+
+    $source = if ($Entry.Remote) { 'Orca（リモート）' }
+    elseif ($Entry.Group -eq 'orca') { 'Orca' }
+    elseif ($Entry.Kind -eq 'codex') {
+        switch ($Entry.HostKind) {
             'terminal' { 'ターミナル' }
             'vscode' { 'VS Code' }
             'daemon' { '共有デーモン' }
-            default { '起動元不明' }
         }
-        $id = $Entry.Key.Substring($script:CodexKeyPrefix.Length)
-        $lines += $source + ' · ' + $id.Substring([Math]::Max(0, $id.Length - 8))
     }
-    $folder = Get-EntryFolder $Entry
-    if (-not [string]::IsNullOrWhiteSpace($folder)) { $lines += $folder }
+    elseif ($Entry.Sdk) { 'SDK' }
+    if ($source) { $lines += "起動元　$source" }
+    if ($Entry.Kind -eq 'codex' -and (Test-CodexKey ([string]$Entry.Key))) {
+        $id = $Entry.Key.Substring($script:CodexKeyPrefix.Length)
+        if ($id) { $lines += 'セッション ID　' + $id.Substring([Math]::Max(0, $id.Length - 8)) }
+    }
+    if ($Entry.Remote.EnvName) { $lines += "接続先　$($Entry.Remote.EnvName)" }
+    if (-not [string]::IsNullOrWhiteSpace($Entry.Cwd)) { $lines += $Entry.Cwd }
     return ($lines -join "`n")
 }
 
@@ -2716,6 +2801,20 @@ function Invoke-CodexMessage {
     if ($m.method) {
         if ($null -eq $m.id -and $m.method -eq 'thread/status/changed') {
             $Client.Seen.Remove([string]$m.params.threadId)
+            $entry = $script:State[$script:CodexKeyPrefix + [string]$m.params.threadId]
+            $flags = $m.params.status.activeFlags
+            if ($entry -and $flags -notcontains 'waitingOnApproval' -and $flags -notcontains 'waitingOnUserInput') {
+                # 待ちが終わった（状態が読めないときも、そうみなす）。待ちのあいだに届いて当てなかった busy の hook を、ここで当てる。
+                # 当てないと、すぐに次の待ちが始まったときに、同じ待ちとみなして知らせ損ねる
+                $entry.WaitMoved = $true
+                Hide-CodexAskWait $entry
+                if ($entry.Status -eq 'waiting' -and $entry.HookSnapshot.Status -eq 'busy' -and -not $entry.ApprovalHold) {
+                    Restore-CodexHookStatus $entry
+                    $entry.DaemonWait = $null
+                    $r.Changed = $true
+                }
+                Show-CodexAskWait $entry
+            }
         }
         return $r
     }
@@ -2830,13 +2929,11 @@ function Set-CodexThreadAnswer {
         $entry.Unread = $true
         $r.Alert = $true
     }
-    # デーモンが通知した待ちを記憶し、再接続で同じ待ちなら既読と経過を戻す。AskedAt は照会を始めた時刻（hook の At と同じ UTC の Ticks）で、
-    # 待ちより前に起動した hook を見分けるのに使う（Update-CodexState）
+    # デーモンが通知した待ちを記憶し、再接続で同じ待ちなら既読と経過を戻す
     if ($reason -and $r.Alert) {
-        $entry.DaemonWait = @{
-            Reason = $reason; Since = $entry.Since; AlertAt = $entry.AlertAt; Unread = $entry.Unread
-            AskedAt = $req.SentAt.ToUniversalTime().Ticks
-        }
+        $entry.DaemonWait = @{ Reason = $reason; Since = $entry.Since; AlertAt = $entry.AlertAt; Unread = $entry.Unread }
+        $entry.WaitAskedAt = $req.SentAt.ToUniversalTime().Ticks
+        $entry.WaitMoved = $false
     }
     $entry.WaitingFor = $reason
     $r.Changed = $true
@@ -2972,6 +3069,7 @@ function Disconnect-CodexDaemon {
     foreach ($entry in @(Get-CodexDaemonEntries)) {
         Hide-CodexAskWait $entry
         Restore-CodexHookStatus $entry
+        $entry.WaitMoved = $true   # 切れているあいだに終わっても、分からない
         # 待ちと確かめたものは、hook から見ても待ちなら「許可要求」に戻す。答えのないものは、Resolve-CodexHolds が知らせる
         foreach ($ask in $entry.Asks.Values) {
             Reset-CodexAskAnswer $ask
@@ -3162,9 +3260,14 @@ function Update-CodexState {
         $askedAt = [long]0
         $lateStatus = @('busy')
         if ($entry -and (Test-EntryError $entry)) { $askedAt = $entry.ErrorAskedAt; $lateStatus = @('busy', 'waiting') }
-        elseif ($entry -and $entry.DaemonWait) { $askedAt = $entry.DaemonWait.AskedAt }
-        $lateHook = $entry -and $lateStatus -contains $s.Status -and $s.At -gt $entry.CodexAt -and $s.At -le $askedAt -and
+        elseif ($entry -and ($entry.DaemonWait -or $entry.Status -eq 'waiting')) { $askedAt = $entry.WaitAskedAt }
+        # デーモンが待ちの終わりを知らせてこなければ、待ちのあとに起動した hook（並行して動いている道具など）でも、待ちは続いている。
+        # 時刻だけでは見分けられない（尋ねてから答えを読むまでに 1 秒ほどかかり、そのあいだにも hook が起動する）
+        $waitGoesOn = $entry -and $entry.Status -eq 'waiting' -and $entry.HookSnapshot -and -not $entry.WaitMoved -and $s.Status -eq 'busy'
+        $lateHook = $entry -and $lateStatus -contains $s.Status -and $s.At -gt $entry.CodexAt -and ($s.At -le $askedAt -or $waitGoesOn) -and
             $s.HostPid -eq $entry.HostPid -and $s.HostStart -eq $entry.HostStart
+        # 前の待ちが終わったあとの許可要求は、まだ hook の届いていない前の要求の分ではない
+        if ($sameHostApproval -and $entry.WaitMoved -and $s.At -gt $entry.WaitAskedAt -and $entry.DaemonWait.Reason -eq 'approval') { $entry.DaemonWait = $null }
         # 解消済みの要求は再読しても表示に当てない。セッション自体は alive に残す。
         if ($sameHostApproval -and $s.At -le $entry.ResolvedApprovalAt) { continue }
         $hold = $null
@@ -3173,7 +3276,8 @@ function Update-CodexState {
             # 続けて届いても、待つ時間を延ばさない
             if ($entry.ApprovalHold -and -not $entry.ApprovalHold.Answered) { $hold.Until = $entry.ApprovalHold.Until }
         }
-        if ($entry -and $entry.CodexAt -ne $s.At) { $entry.ApprovalHold = $null }
+        # 遅れた hook では、確かめている途中の要求を落とさない
+        if ($entry -and $entry.CodexAt -ne $s.At -and -not $lateHook) { $entry.ApprovalHold = $null }
         if (-not $entry) {
             $status = if ($hold) { 'busy' } else { $s.Status }
             $entry = New-StateEntry -Key $s.Key -Status $status -StartedAt $null -Now $Now
@@ -3195,8 +3299,8 @@ function Update-CodexState {
         }
         elseif ($lateHook) {
             # 待ちもエラーも続いているので、消さない（消すと、次の照会で同じものをもう一度通知し、既読も戻る）。待ちは、切れたときに
-            # 戻す先だけを、実行中にする
-            if (Test-EntryError $entry) { }
+            # 戻す先だけを、実行中にする。許可要求の hook も届いていて（DaemonWait がない）、尋ねる前に起動した hook なら、戻す先も変えない
+            if ((Test-EntryError $entry) -or (-not $entry.DaemonWait -and $s.At -le $entry.WaitAskedAt)) { }
             elseif ($entry.HookSnapshot) {
                 if ($entry.HookSnapshot.Status -ne 'busy') { $entry.HookSnapshot.Since = $Now }
                 $entry.HookSnapshot.Status = 'busy'
@@ -3243,7 +3347,7 @@ function Update-CodexState {
         $entry.CodexTurn = $s.Turn
         if ($s.Status -ne 'waiting') { $entry.CodexMovedAt = $s.At }
         $entry.Cwd = $s.Cwd
-        if (-not $entry.HookSnapshot -and -not $entry.ApprovalHold) { $entry.WaitingFor = $s.WaitingFor }
+        if (-not $entry.HookSnapshot -and -not $entry.ApprovalHold -and -not ($lateHook -and $entry.Status -eq 'waiting')) { $entry.WaitingFor = $s.WaitingFor }
         $entry.Sdk = ($s.HostKind -eq 'vscode')
         # 同じセッション ID でも再開先のプロセスが違えば、所属を調べ直す。
         if ($entry.HostPid -ne $s.HostPid -or $entry.HostStart -ne $s.HostStart -or $entry.HostKind -ne $s.HostKind) {
@@ -4153,7 +4257,10 @@ function Get-LimitSegments {
             $rest = ''
             $timed = $w.Label -cmatch '^\d+[mhd]\z'
             if ($timed -and $w.ResetsAt -and $w.ResetsAt -gt $Now) { $rest = "あと $(Format-LimitRest ($w.ResetsAt - $Now) -Short)" }
-            [pscustomobject]@{ Text = "$($w.Label) $([Math]::Round($w.Used))%"; Level = (Get-LimitLevel $w.Used); Rest = $rest; Timed = $timed }
+            [pscustomobject]@{
+                Text = "$($w.Label) $([Math]::Round($w.Used))%"; Level = (Get-LimitLevel $w.Used); Rest = $rest; Timed = $timed
+                Label = $w.Label; Used = $w.Used
+            }
         })
     $text = ''
     if ($segments.Count -eq 0) {
@@ -4200,11 +4307,14 @@ function Select-LimitLayout {
 
 function Get-LimitTipText {
     <# 下端の行にマウスを乗せたときに出す文。枠ごとの使用率とリセットの時刻と、いつの値か #>
-    param($State, [datetime]$Now)
+    param($State, [datetime]$Now, [switch]$Remaining)
     if ($null -eq $State) { return '' }
-    $lines = @("$($State.Label) のリミット（使用率）")
+    $mode = if ($Remaining) { '残量' } else { '使用率' }
+    $lines = @("$($State.Label) のリミット（$mode）")
     foreach ($w in $State.Windows) {
-        $line = "$($w.Title): $([Math]::Round($w.Used))%"
+        $value = [Math]::Round($w.Used)
+        if ($Remaining) { $value = 100 - $value }
+        $line = "$($w.Title): $value%"
         if ($w.ResetsAt) {
             $line += "（$(Format-LimitTime $w.ResetsAt $Now) にリセット"
             if ($w.ResetsAt -gt $Now) { $line += "、あと $(Format-LimitRest ($w.ResetsAt - $Now))" }
@@ -4269,13 +4379,13 @@ if (Test-Path -LiteralPath $script:ClaudeHookScript -PathType Leaf) {
 # 上のメッセージボックスを出したときは、そのまま終わるので ID は要らない。
 # 付けられなくても、送り元が PowerShell のままになるだけなので続ける。
 # ID はプロセス全体に付き、外せない。対話で使っているシェルで直接動かしたときは、andon を終えたあともシェルに残るので付けない。
-# ID は、ほかのアプリと通知の設定が混ざらないよう tbshiki.andon にし、送り元に andon と出るよう表示名を登録する。
+# ID は、ほかのアプリと通知の設定が混ざらないよう tbshiki.andon にし、送り元に andon と出るよう表示名とアイコンを登録する。
 # 登録できなければ、ID の文字列がそのまま送り元に出るので、ID を andon にする。
 # AndonNative とは別の型にする。同じセッションで前の版の andon を動かしていると、前の版の AndonNative が残っていて、
 # 定義し直せないため
 if (Test-DedicatedProcess -Arguments ([Environment]::GetCommandLineArgs()) -ScriptName ([IO.Path]::GetFileName($PSCommandPath))) {
     $appId = 'andon'
-    if (Register-AppUserModelId -Id 'tbshiki.andon' -DisplayName 'andon') { $appId = 'tbshiki.andon' }
+    if (Register-AppUserModelId -Id 'tbshiki.andon' -DisplayName 'andon' -IconPath (Join-Path $PSScriptRoot 'andon.png')) { $appId = 'tbshiki.andon' }
     try {
         if (-not ('AndonAppId' -as [type])) {
             Add-Type -TypeDefinition @'
@@ -5054,29 +5164,25 @@ $miUpdate.Visible = $false
 [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $miShow = $trayMenu.Items.Add('andon を表示')
 $miTrayRead = $trayMenu.Items.Add('すべて既読')
-# 設定の組。「ログオン時に起動」は、インストールした andon だけで出す（clone から動かしているときは出さない）
-$sepSettings = New-Object System.Windows.Forms.ToolStripSeparator
-[void]$trayMenu.Items.Add($sepSettings)
+[void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$miView = $trayMenu.Items.Add('表示')
+$miUsage = $trayMenu.Items.Add('利用状況')
+$miSessions = $trayMenu.Items.Add('セッションと通知')
+$miAgents = $trayMenu.Items.Add('Claude と Codex')
+# ログオン時の起動はインストールしたときだけ表示する。
 $miLogon = New-Object System.Windows.Forms.ToolStripMenuItem('ログオン時に起動')
-[void]$trayMenu.Items.Add($miLogon)
 # Codex の hooks に andon の hook を入れ外しする（D-110）。hook のスクリプトがなければ出さない。Codex を使っていなければ灰色
 $miCompact = New-Object System.Windows.Forms.ToolStripMenuItem('Claude の圧縮を「完了」にしない')
 $miCompact.Visible = $script:ClaudeHookLoaded
-[void]$trayMenu.Items.Add($miCompact)
 $miCodex = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の状態を出す')
-[void]$trayMenu.Items.Add($miCodex)
 $miRepair = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を修復する')
-[void]$trayMenu.Items.Add($miRepair)
 $miDiagnostics = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の連携を診断する')
 $miDiagnostics.Visible = $script:CodexHookLoaded
-[void]$trayMenu.Items.Add($miDiagnostics)
 $miDaemon = New-Object System.Windows.Forms.ToolStripMenuItem('Codex の共有デーモンで待ちとエラーを補う')
 $miDaemon.Visible = $script:CodexHookLoaded
 $miDaemon.Checked = $script:UseDaemon
-[void]$trayMenu.Items.Add($miDaemon)
 # リミット（5 時間や週の使用率）を、ウィンドウの下端に出す（D-259、D-260）。claude も codex もなければ、選べない（メニューを開いたときに見る）
 $miLimits = New-Object System.Windows.Forms.ToolStripMenuItem('Claude と Codex のリミットを出す')
-[void]$trayMenu.Items.Add($miLimits)
 # セッションのグループごとの扱い（D-156〜D-162）。「テーマ」と同じく、3 つから選ぶ。クリックでどれを選んだかを Tag で見分ける。
 # 「Orca のセッション」は、Orca が動いているときと、初めの値（表示するだけ）から変えたときだけ出す（メニューを開いたときに決める）
 function New-GroupModeMenu {
@@ -5091,19 +5197,14 @@ function New-GroupModeMenu {
     return $parent
 }
 $miLocalSessions = New-GroupModeMenu -Text 'ターミナルのセッション' -Group 'local'
-[void]$trayMenu.Items.Add($miLocalSessions)
 $miOrcaSessions = New-GroupModeMenu -Text 'Orca のセッション' -Group 'orca'
-[void]$trayMenu.Items.Add($miOrcaSessions)
 # Orca のリモート（ペアリング先）のセッションを出す（D-141）。下に、ペアリング先の名前を並べる（開いたときに取る）
 $miOrcaRemote = New-Object System.Windows.Forms.ToolStripMenuItem('Orca のリモートを出す')
 [void]$miOrcaRemote.DropDownItems.Add('読み込み中…')
-[void]$trayMenu.Items.Add($miOrcaRemote)
 # 返事が終わって dev サーバーだけが動いているセッションを、確認したあと待機として出す（D-171、D-172）
 $miServerIdle = New-Object System.Windows.Forms.ToolStripMenuItem('dev サーバーは待機として出す')
-[void]$trayMenu.Items.Add($miServerIdle)
 # 外部デバイス（USB で繋いだ小型画面など）に表示する。状態をローカルのファイルに書き出し、ブリッジが端末へ送る
 $miDevice = New-Object System.Windows.Forms.ToolStripMenuItem('外部デバイスに表示する')
-[void]$trayMenu.Items.Add($miDevice)
 $miTheme = New-Object System.Windows.Forms.ToolStripMenuItem('テーマ')
 $miThemeItems = @()
 foreach ($choice in @(@{ Text = 'ライト'; Name = 'Light' }, @{ Text = 'ダーク'; Name = 'Dark' }, @{ Text = 'Windows に合わせる'; Name = 'System' })) {
@@ -5112,9 +5213,28 @@ foreach ($choice in @(@{ Text = 'ライト'; Name = 'Light' }, @{ Text = 'ダー
     [void]$miTheme.DropDownItems.Add($mi)
     $miThemeItems += $mi
 }
-[void]$trayMenu.Items.Add($miTheme)
 $miVertical = New-Object System.Windows.Forms.ToolStripMenuItem('縦表示')
-[void]$trayMenu.Items.Add($miVertical)
+[void]$miView.DropDownItems.Add($miTheme)
+[void]$miView.DropDownItems.Add($miVertical)
+$miFolderOnly = $miView.DropDownItems.Add('フォルダ名のみ表示')
+$miFolderOnly.CheckOnClick = $true
+$miFolderOnly.Checked = $true
+[void]$miUsage.DropDownItems.Add($miLimits)
+$miRemaining = $miUsage.DropDownItems.Add('残量で表示')
+$miRemaining.CheckOnClick = $true
+[void]$miSessions.DropDownItems.Add($miLocalSessions)
+[void]$miSessions.DropDownItems.Add($miOrcaSessions)
+[void]$miSessions.DropDownItems.Add($miOrcaRemote)
+[void]$miSessions.DropDownItems.Add($miServerIdle)
+[void]$miAgents.DropDownItems.Add($miCompact)
+[void]$miAgents.DropDownItems.Add($miCodex)
+[void]$miAgents.DropDownItems.Add($miDaemon)
+[void]$miAgents.DropDownItems.Add($miDiagnostics)
+[void]$miAgents.DropDownItems.Add($miRepair)
+$miAgents.Visible = $script:ClaudeHookLoaded -or $script:CodexHookLoaded
+[void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+[void]$trayMenu.Items.Add($miDevice)
+[void]$trayMenu.Items.Add($miLogon)
 [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $miExit = $trayMenu.Items.Add('終了')
 $script:LogonLayout = Get-LogonStartupLayout
@@ -5169,7 +5289,7 @@ catch { }
 [void]$lvV.Columns.Add('', [int](300 * $scale))   # 幅は、一覧の幅に合わせ直す（Update-VerticalColumn）
 $script:VerticalLine = [Math]::Max([System.Windows.Forms.TextRenderer]::MeasureText('漢Ag', $form.Font).Height,
     [System.Windows.Forms.TextRenderer]::MeasureText('漢Ag', $boldFont).Height)
-$script:VerticalPadding = [int](4 * $scale)
+$script:VerticalPadding = [int](3 * $scale)
 $script:VerticalGap = [int](8 * $scale)   # 上の段の、状態と経過の間
 $script:VerticalHot = -1                  # マウスを乗せている行の番号。なければ -1
 # 行の高さは、小さい画像の一覧の、画像の高さまで広がる。画像は描かない（画像の高さは 256 まで）
@@ -5191,14 +5311,42 @@ if ($null -ne $script:Settings.TopMost) {
     $chkTop.Checked = $script:Settings.TopMost
     $form.TopMost = $script:Settings.TopMost
 }
-$chkTop.AutoSize = $true
-$chkTop.Margin = New-Object System.Windows.Forms.Padding(6, 6, 6, 3)
+$chkTop.Appearance = 'Button'
+$chkTop.TextAlign = 'MiddleRight'
+$chkTop.Add_Paint({
+        param($source, $e)
+        $g = $e.Graphics
+        $saved = $g.Save()
+        $pen = [Drawing.Pen]::new($source.ForeColor, 1.5)
+        try {
+            $g.SmoothingMode = 'AntiAlias'
+            $g.TranslateTransform(11 * $scale, $source.Height / 2)
+            $g.ScaleTransform($scale, $scale)
+            if (-not $source.Checked) { $g.RotateTransform(40) }
+            $g.DrawLine($pen, -3, -6, 3, -6)
+            $g.DrawLine($pen, -2, -6, -2, -1)
+            $g.DrawLine($pen, 2, -6, 2, -1)
+            $g.DrawLine($pen, -2, -1, -4, 1)
+            $g.DrawLine($pen, 2, -1, 4, 1)
+            $g.DrawLine($pen, -4, 1, 4, 1)
+            $g.DrawLine($pen, 0, 1, 0, 6)
+        }
+        finally { $pen.Dispose(); $g.Restore($saved) }
+    })
 $btnRead = New-Object System.Windows.Forms.Button
 $btnRead.Text = 'すべて既読'
-$btnRead.AutoSize = $true
+foreach ($action in $chkTop, $btnRead) {
+    $action.FlatStyle = 'Flat'
+    $action.FlatAppearance.BorderSize = 0
+    $leftGap = if ($action -eq $chkTop) { 7 } else { 4 }
+    $action.Margin = [Windows.Forms.Padding]::new([int]($leftGap * $scale), [int](3 * $scale), [int](4 * $scale), [int](3 * $scale))
+    $action.Height = $script:VerticalLine + [int](10 * $scale)
+    $extra = if ($action -eq $chkTop) { 24 } else { 12 }
+    $action.Width = [Windows.Forms.TextRenderer]::MeasureText($action.Text, $form.Font).Width + [int]($extra * $scale)
+}
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.AutoSize = $true
-$lblStatus.Margin = New-Object System.Windows.Forms.Padding(6, 8, 3, 3)
+$lblStatus.Margin = [Windows.Forms.Padding]::new([int](7 * $scale), [int](8 * $scale), [int](7 * $scale), 0)
 $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
 $panel.Controls.AddRange(@($chkTop, $btnRead, $lblStatus))
 
@@ -5226,6 +5374,28 @@ catch { }   # 立てられなくても、少しちらつくだけ
 # Fill を先、Top と Bottom を後に追加する（後に追加したものから先に配置される）。横と縦の一覧は、表示している方だけが場所を取る
 $form.Controls.Add($lv)
 $form.Controls.Add($lvV)
+$summaryPanel = New-Object System.Windows.Forms.Panel
+$summaryPanel.Dock = 'Top'
+$summaryPanel.Height = 2 * $script:VerticalLine
+$summaryPanel.Visible = $script:Vertical
+$approvalLabel = New-Object System.Windows.Forms.Label
+$doneLabel = New-Object System.Windows.Forms.Label
+$counterFont = [Drawing.Font]::new($form.Font.FontFamily, 11, [Drawing.FontStyle]::Bold)
+foreach ($counter in $approvalLabel, $doneLabel) {
+    $counter.Font = $counterFont
+    $counter.TextAlign = 'MiddleCenter'
+    $summaryPanel.Controls.Add($counter)
+}
+$approvalLabel.Dock = 'Left'
+$divider = [Windows.Forms.Panel]::new()
+$divider.Width = [Math]::Max(1, [int]$scale)
+$divider.Dock = 'Left'
+$summaryPanel.Controls.Add($divider)
+$divider.BringToFront()
+$doneLabel.Dock = 'Fill'
+$doneLabel.BringToFront()
+$summaryPanel.Add_Resize({ $approvalLabel.Width = [int]($summaryPanel.ClientSize.Width * 0.55) })
+$form.Controls.Add($summaryPanel)
 $form.Controls.Add($panel)
 $form.Controls.Add($limitPanel)
 $form.Controls.Add($btnUpdate)
@@ -5254,6 +5424,21 @@ $script:ThemeApplied = $false
 $script:DarkMenuRenderer = $null
 $script:DarkMenuFailed = $false
 $script:NextThemeCheck = Get-Date
+
+function Get-AccentColor {
+    param([string]$Kind)
+    $dark = $script:Palette.Name -eq 'Dark'
+    $hex = switch ($Kind) {
+        'approval' { if ($dark) { '#FF897F' } else { '#AA2222' } }
+        'done'     { if ($dark) { '#FFDD58' } else { '#775500' } }
+        'seenApproval' { if ($dark) { '#DF9999' } else { '#934545' } }
+        'busy'     { if ($dark) { '#81DB91' } else { '#14753C' } }
+        'Claude'   { if ($dark) { '#FFC09C' } else { '#94431A' } }
+        'Codex'    { if ($dark) { '#9DD9FF' } else { '#126392' } }
+        default    { if ($dark) { '#B2B6BE' } else { '#555962' } }
+    }
+    return [Drawing.ColorTranslator]::FromHtml($hex)
+}
 
 function ConvertTo-ThemeColor {
     param([int[]]$Rgb)
@@ -5368,8 +5553,14 @@ function Update-AndonTheme {
     $dark = $name -eq 'Dark'
     Set-ThemeColors -Control $form -Back $p.Back -Fore $p.Text
     Set-ThemeColors -Control $panel -Back $p.Back -Fore $p.Text
-    Set-ThemeColors -Control $chkTop -Back $p.Back -Fore $p.Text
-    Set-ThemeButton -Button $btnRead -Palette $p
+    Set-ThemeColors -Control $summaryPanel -Back $p.List -Fore $p.ListText
+    $divider.BackColor = ConvertTo-ThemeColor $p.RowLine
+    foreach ($action in $chkTop, $btnRead) {
+        Set-ThemeColors -Control $action -Back $p.Back -Fore $p.Text
+        $action.FlatAppearance.MouseOverBackColor = if ($dark) { [Drawing.Color]::FromArgb(58,62,68) } else { [Drawing.Color]::Gainsboro }
+        $action.FlatAppearance.MouseDownBackColor = if ($dark) { [Drawing.Color]::FromArgb(71,77,85) } else { [Drawing.Color]::Silver }
+    }
+    $chkTop.FlatAppearance.CheckedBackColor = if ($dark) { [Drawing.Color]::FromArgb(39,65,85) } else { [Drawing.Color]::FromArgb(209,233,252) }
     Set-ThemeButton -Button $btnUpdate -Palette $p
     Set-ThemeColors -Control $limitPanel -Back $p.Back -Fore $p.Text
     $limitPanel.Invalidate()
@@ -5392,7 +5583,8 @@ function Update-AndonTheme {
     catch { }   # 古い Windows で効かなくても、色は塗れている
     $renderer = $null
     if ($dark) { $renderer = Get-DarkMenuRenderer }
-    foreach ($m in @($trayMenu, $menu, $miTheme.DropDown, $miLocalSessions.DropDown, $miOrcaSessions.DropDown)) {
+    foreach ($m in @($trayMenu, $menu, $miView.DropDown, $miUsage.DropDown, $miSessions.DropDown, $miAgents.DropDown,
+            $miTheme.DropDown, $miLocalSessions.DropDown, $miOrcaSessions.DropDown, $miOrcaRemote.DropDown)) {
         Set-MenuRenderer -Menu $m -Renderer $renderer   # $null（ライトか、組み立てられなかったとき）なら、既定の描き方
     }
     Update-ListView
@@ -5423,6 +5615,59 @@ $lv.Add_DrawColumnHeader({
 $lv.Add_DrawItem({ param($source, $e) $e.DrawDefault = $true })
 $lv.Add_DrawSubItem({ param($source, $e) $e.DrawDefault = $true })
 
+function Show-StatusBadge {
+    # 16 単位の正方形に描き、行の文字の高さに合わせる。フォントによらず記号の太さを揃える。
+    param($Graphics, $Bounds, $Color, $Symbol)
+    $saved = $Graphics.Save()
+    $path = [Drawing.Drawing2D.GraphicsPath]::new()
+    $pen = [Drawing.Pen]::new($Color, 1.5)
+    try {
+        $Graphics.SmoothingMode = 'AntiAlias'
+        $Graphics.TranslateTransform($Bounds.X, $Bounds.Y)
+        $Graphics.ScaleTransform($Bounds.Width / 16, $Bounds.Height / 16)
+        $pen.LineJoin = 'Round'
+        $path.AddArc(1, 1, 5, 5, 180, 90)
+        $path.AddArc(10, 1, 5, 5, 270, 90)
+        $path.AddArc(10, 10, 5, 5, 0, 90)
+        $path.AddArc(1, 10, 5, 5, 90, 90)
+        $path.CloseFigure()
+        $Graphics.DrawPath($pen, $path)
+        $pen.StartCap = $pen.EndCap = 'Round'
+        switch ($Symbol) {
+            '▷' {
+                $Graphics.DrawPolygon($pen, [Drawing.Point[]]@([Drawing.Point]::new(6,4), [Drawing.Point]::new(12,8), [Drawing.Point]::new(6,12)))
+            }
+            '>_' {
+                $Graphics.DrawLine($pen, 4, 5, 7, 8)
+                $Graphics.DrawLine($pen, 7, 8, 4, 11)
+                $Graphics.DrawLine($pen, 8, 11, 12, 11)
+            }
+            '✓' {
+                $Graphics.DrawLine($pen, 4, 8, 7, 11)
+                $Graphics.DrawLine($pen, 7, 11, 12, 5)
+            }
+            'Ⅱ' {
+                $Graphics.DrawLine($pen, 6, 5, 6, 11)
+                $Graphics.DrawLine($pen, 10, 5, 10, 11)
+            }
+            '×' {
+                $Graphics.DrawLine($pen, 5, 5, 11, 11)
+                $Graphics.DrawLine($pen, 5, 11, 11, 5)
+            }
+            '?' {
+                $Graphics.DrawArc($pen, 6, 4, 4, 4, 180, 270)
+                $Graphics.DrawLine($pen, 8, 8, 8, 9)
+                $Graphics.DrawLine($pen, 8, 12, 8, 12.1)
+            }
+            default {
+                $Graphics.DrawLine($pen, 8, 4, 8, 9)
+                $Graphics.DrawLine($pen, 8, 12, 8, 12.1)
+            }
+        }
+    }
+    finally { $pen.Dispose(); $path.Dispose(); $Graphics.Restore($saved) }
+}
+
 function Show-VerticalItem {
     <# 縦表示の 1 件を 3 段で描く（D-78、D-79）。上の段に状態と経過（待ちと完了は太字）。中の段にセッション名（入りきらなければ末尾を
        「…」で省略）と、右端に Claude Code か Codex かの印（D-175）、下の段にフォルダ（入りきらなければ途中を「…」で省略して最後のフォルダ名を残す。D-75）。中と下の段は太字にしない。
@@ -5436,17 +5681,57 @@ function Show-VerticalItem {
     $p = $script:Palette
     # 列は一覧の幅に合わせているが、合わせ直す前に描くこともあるので、右端まで塗る
     $rect = New-Object System.Drawing.Rectangle($b.Left, $b.Top, [Math]::Max($b.Width, $lvV.ClientSize.Width - $b.Left), $b.Height)
-    $back = $item.BackColor
-    $fore = $item.ForeColor
+    $entry = $script:State[[string]$item.Tag]
+    $rank = Get-Rank $entry
+    $kind = @('approval','done','busy','idle','idle')[$rank]
+    $symbol = @('!', '✓', '▷', 'Ⅱ', '×')[$rank]
+    if ($rank -eq 2 -and $entry.Status -eq 'shell') { $symbol = '>_' }
+    if ($rank -eq 0 -and $entry.WaitingFor -eq 'input needed') { $symbol = '?' }
+    # 待ちとエラーは、確認前後とも横表示と同じ赤系の背景とホバー色を使う（D-268）。
+    $askStyle = $null
+    if ($rank -eq 0) {
+        $askStyle = Get-RowStyle -Palette $p -Entry $entry
+        if (Test-EntrySeen $entry) { $kind = 'seenApproval' }
+    }
+    # 縦表示では淡い背景で状態を区別し、待機と無視は一覧の地色を残す。
+    $dark = $p.Name -eq 'Dark'
+    $back = switch ($kind) {
+        'done'     { if ($dark) { [Drawing.Color]::FromArgb(52,45,25) } else { [Drawing.Color]::FromArgb(255,246,207) } }
+        'busy' {
+            if ($entry.Status -eq 'shell') {
+                if ($dark) { [Drawing.Color]::FromArgb(34,45,42) } else { [Drawing.Color]::FromArgb(232,246,241) }
+            }
+            elseif ($dark) { [Drawing.Color]::FromArgb(23,46,31) }
+            else { [Drawing.Color]::FromArgb(218,244,225) }
+        }
+        default { $lvV.BackColor }
+    }
+    if ($askStyle) { $back = ConvertTo-ThemeColor $askStyle.Back }
+    $fore = $lvV.ForeColor
+    $iconColor = Get-AccentColor $kind
+    # 状態、セッション名、フォルダの順にコントラストを下げる。
+    $nameColor = if ($p.Name -eq 'Dark') { [Drawing.Color]::FromArgb(207, 211, 218) } else { [Drawing.Color]::FromArgb(54, 59, 66) }
+    $secondary = if ($p.Name -eq 'Dark') { [Drawing.Color]::FromArgb(158, 164, 173) } else { [Drawing.Color]::FromArgb(88, 94, 102) }
+    if ($rank -eq 4) { $fore = $nameColor = $secondary }
     if ($item.Selected -and $lvV.Focused) {
         $back = [System.Drawing.SystemColors]::Highlight
         $fore = [System.Drawing.SystemColors]::HighlightText
+        $iconColor = $nameColor = $secondary = $fore
     }
     elseif ($DrawArgs.ItemIndex -eq $script:VerticalHot) {
-        $style = $p.Rows[3]
-        $entry = $script:State[[string]$item.Tag]
-        if ($entry) { $style = Get-RowStyle -Palette $p -Entry $entry }
-        if ($style.Hover) { $back = ConvertTo-ThemeColor $style.Hover }
+        # マウスを乗せても状態の色を保つ。
+        if ($askStyle) {
+            $back = ConvertTo-ThemeColor $askStyle.Hover
+            if ($dark) { $secondary = [Drawing.Color]::FromArgb(210,205,205) }
+        }
+        elseif ($dark) {
+            $back = [Drawing.Color]::FromArgb(($back.R + 12), ($back.G + 12), ($back.B + 12))
+            $secondary = [Drawing.Color]::FromArgb(181,187,196)
+        }
+        else {
+            # ライトの待機の地色は Windows の色。ハイコントラストの黒では引けないので、0 で止める（例外になると、行が消える）
+            $back = [Drawing.Color]::FromArgb([Math]::Max(0, $back.R - 14), [Math]::Max(0, $back.G - 14), [Math]::Max(0, $back.B - 14))
+        }
     }
     $brush = New-Object System.Drawing.SolidBrush($back)
     $pen = New-Object System.Drawing.Pen((ConvertTo-ThemeColor $p.RowLine))
@@ -5472,25 +5757,33 @@ function Show-VerticalItem {
         if ($agent) {
             $agentWidth = [System.Windows.Forms.TextRenderer]::MeasureText($g, $agent, $lvV.Font, $unbounded, $flags).Width
         }
-        $layout = Get-VerticalItemLayout -Left $rect.Left -Top $rect.Top -Width $rect.Width -LineHeight $script:VerticalLine `
+        $size = $script:VerticalLine + [int](2 * $scale)
+        $margin = $script:VerticalPadding + [int](2 * $scale)
+        # 文字の左余白は Get-VerticalItemLayout でも加える。文字の描画時に空く分を補うため、アイコンだけ右に 1px 寄せる。
+        $inset = $size + 2 * $margin - $script:VerticalPadding
+        $badgeTop = $rect.Top + [int][Math]::Floor(($rect.Height - $size) / 2)
+        $badge = [Drawing.Rectangle]::new($rect.Left + $margin + 1, $badgeTop, $size, $size)
+        Show-StatusBadge $g $badge $iconColor $symbol
+        $layout = Get-VerticalItemLayout -Left ($rect.Left + $inset) -Top $rect.Top -Width ($rect.Width - $inset) -LineHeight $script:VerticalLine `
             -Padding $script:VerticalPadding -ElapsedWidth $elapsedWidth -Gap $script:VerticalGap -AgentWidth $agentWidth
         $toRect = { param($r) New-Object System.Drawing.Rectangle($r.Left, $r.Top, $r.Width, $r.Height) }
-        [System.Windows.Forms.TextRenderer]::DrawText($g, $item.Text, $item.Font, (& $toRect $layout.Status), $fore,
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $item.Text, $boldFont, (& $toRect $layout.Status), $fore,
             ($flags -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
         if ($elapsed) {
             [System.Windows.Forms.TextRenderer]::DrawText($g, $elapsed, $item.Font, (& $toRect $layout.Elapsed), $fore,
                 ($flags -bor [System.Windows.Forms.TextFormatFlags]::Right))
         }
         if ($name) {
-            [System.Windows.Forms.TextRenderer]::DrawText($g, $name, $lvV.Font, (& $toRect $layout.Name), $fore,
+            [System.Windows.Forms.TextRenderer]::DrawText($g, $name, $lvV.Font, (& $toRect $layout.Name), $nameColor,
                 ($flags -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
         }
         if ($agent) {
+            if (-not $item.Selected -and $rank -ne 4) { $fore = Get-AccentColor $agent }
             [System.Windows.Forms.TextRenderer]::DrawText($g, $agent, $lvV.Font, (& $toRect $layout.Agent), $fore,
                 ($flags -bor [System.Windows.Forms.TextFormatFlags]::Right))
         }
         if ($folder) {
-            [System.Windows.Forms.TextRenderer]::DrawText($g, $folder, $lvV.Font, (& $toRect $layout.Folder), $fore,
+            [System.Windows.Forms.TextRenderer]::DrawText($g, $folder, $lvV.Font, (& $toRect $layout.Folder), $secondary,
                 ($flags -bor [System.Windows.Forms.TextFormatFlags]::PathEllipsis))
         }
     }
@@ -5595,10 +5888,13 @@ $script:HoverKey = $null       # マウスを乗せている行のセッショ�
 $script:HoverPoint = $null     # 最後に見たマウスの場所（一覧の中の座標）。動いていない MouseMove を見分ける
 $script:HoverCursor = $null    # 窓を出したときのカーソルの場所（画面の座標）。文字を差し替えるときも、同じ場所を基に置く
 $script:HoverTipText = ''
+$script:HoverHeading = ''
+$script:HoverBody = ''
+$script:HoverHeadingHeight = 0
 # 画面の幅より長い行は折り返す（TextBoxControl は、空白のないパスも字の途中で折り返す）。& はそのまま出す
 $script:HoverTipFlags = [System.Windows.Forms.TextFormatFlags]'NoPrefix, WordBreak, TextBoxControl'
-$script:HoverTipPadX = [int](6 * $scale)
-$script:HoverTipPadY = [int](4 * $scale)
+$script:HoverTipPadX = [int](10 * $scale)
+$script:HoverTipPadY = [int](7 * $scale)
 $script:HoverShowMs = 500      # 行の上で止めてから、出すまで
 $script:HoverReshowMs = 100    # 出しているときに別の行へ動かしてから、出し直すまで
 $hoverShowTimer = New-Object System.Windows.Forms.Timer
@@ -5621,7 +5917,12 @@ try {
                 finally { $pen.Dispose() }
                 $rect = New-Object System.Drawing.Rectangle($script:HoverTipPadX, $script:HoverTipPadY,
                     [Math]::Max(0, $r.Width - 2 * $script:HoverTipPadX), [Math]::Max(0, $r.Height - 2 * $script:HoverTipPadY))
-                [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $script:HoverTipText, $source.Font, $rect, $source.ForeColor, $script:HoverTipFlags)
+                if ($script:HoverHeading) {
+                    [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $script:HoverHeading, $boldFont, $rect, $script:HoverHeadingColor, $script:HoverTipFlags)
+                    $rect.Y += $script:HoverHeadingHeight
+                    $rect.Height = [Math]::Max(0, $rect.Height - $script:HoverHeadingHeight)
+                }
+                [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $script:HoverBody, $source.Font, $rect, $source.ForeColor, $script:HoverTipFlags)
             }
             catch { }   # 描けなくても、andon は動き続ける
         })
@@ -5657,24 +5958,40 @@ function Show-HoverTip {
     if (-not $w) { return }
     if ($Refresh -and -not $w.Visible) { return }
     $text = ''
+    $entry = $null
     if (([string]$script:HoverKey).StartsWith($script:LimitKeyPrefix)) {
         $limit = @($script:LimitStates | Where-Object { $script:LimitKeyPrefix + $_.Agent -ceq $script:HoverKey }) | Select-Object -First 1
-        $text = Get-LimitTipText -State $limit -Now (Get-Date)
+        $text = Get-LimitTipText -State $limit -Now (Get-Date) -Remaining:($script:Vertical -and $miRemaining.Checked)
     }
     else {
-        $entry = $null
         if ($script:HoverKey) { $entry = $script:State[[string]$script:HoverKey] }
         $text = Get-HoverTipText -Entry $entry -Now (Get-Date)
     }
     if (-not $text) { Hide-HoverTip; return }
-    if ($Refresh -and $text -ceq $script:HoverTipText) { return }
+    if ($Refresh -and $text -ceq $script:HoverTipText -and $script:HoverTheme -eq $script:Palette.Name) { return }
     if (-not $Refresh -or $null -eq $script:HoverCursor) { $script:HoverCursor = [System.Windows.Forms.Cursor]::Position }
     $cursor = $script:HoverCursor
     $area = [System.Windows.Forms.Screen]::FromPoint($cursor).WorkingArea
     $room = New-Object System.Drawing.Size([Math]::Max(1, $area.Width - 2 * $script:HoverTipPadX), [int]::MaxValue)
-    $size = [System.Windows.Forms.TextRenderer]::MeasureText($text, $w.Font, $room, $script:HoverTipFlags)
-    $width = [Math]::Min($area.Width, $size.Width + 2 * $script:HoverTipPadX)
-    $height = [Math]::Min($area.Height, $size.Height + 2 * $script:HoverTipPadY)
+    # リミットの窓は従来どおり本文だけ。セッションは状態を見出しにして別に測る。
+    $script:HoverTheme = $script:Palette.Name
+    $script:HoverHeading = ''
+    $script:HoverHeadingHeight = 0
+    $script:HoverBody = $text
+    $headingWidth = 0
+    if ($entry) {
+        $room.Width = [Math]::Min($room.Width, [int](420 * $scale))
+        $script:HoverHeading, $script:HoverBody = $text -split "`n", 2
+        $kind = @('approval','done','busy','idle','idle')[(Get-Rank $entry)]
+        if (Test-EntrySeen $entry) { $kind = 'seenApproval' }
+        $script:HoverHeadingColor = Get-AccentColor $kind
+        $heading = [System.Windows.Forms.TextRenderer]::MeasureText($script:HoverHeading, $boldFont, $room, $script:HoverTipFlags)
+        $headingWidth = $heading.Width
+        $script:HoverHeadingHeight = $heading.Height + [int](4 * $scale)
+    }
+    $size = [System.Windows.Forms.TextRenderer]::MeasureText($script:HoverBody, $w.Font, $room, $script:HoverTipFlags)
+    $width = [Math]::Min($area.Width, [Math]::Max($headingWidth, $size.Width) + 2 * $script:HoverTipPadX)
+    $height = [Math]::Min($area.Height, $size.Height + $script:HoverHeadingHeight + 2 * $script:HoverTipPadY)
     $at = Get-HoverTipLocation -CursorX $cursor.X -CursorY $cursor.Y -Width $width -Height $height -Area $area `
         -Below ([int](22 * $scale)) -Above ([int](4 * $scale))
     $script:HoverTipText = $text
@@ -5764,6 +6081,15 @@ function Get-LimitKeyAt {
     <# $limitPanel の中の座標 $Point にある行のキー（$script:LimitKeyPrefix と、claude か codex）。行の上でなければ $null #>
     param([System.Drawing.Point]$Point)
     if (-not $limitPanel.Visible -or -not $limitPanel.ClientRectangle.Contains($Point)) { return $null }
+    if ($script:LimitLayout.Compact) {
+        $y = $Point.Y - $script:LimitPadding
+        if ($y -lt 0) { return $null }
+        foreach ($row in $script:LimitLayout.Rows) {
+            $y -= $row.Items.Count * $script:LimitLine
+            if ($y -lt 0) { return $script:LimitKeyPrefix + $row.State.Agent }
+        }
+        return $null
+    }
     $lines = 1
     if ($script:LimitLayout) { $lines = $script:LimitLayout.Lines }
     $index = [int][Math]::Floor(($Point.Y - $script:LimitPadding) / ($script:LimitLine * $lines))
@@ -5788,7 +6114,7 @@ function Update-LimitLayout {
     $rows = @(foreach ($state in $script:LimitStates) {
             $items = @(foreach ($segment in (Get-LimitSegments -State $state -Now $now)) {
                     $item = [pscustomobject]@{
-                        Text = $segment.Text; Level = $segment.Level; Rest = $segment.Rest; Timed = $segment.Timed; Width = (& $measure $segment.Text); RestWidth = 0
+                        Segment = $segment; Text = $segment.Text; Level = $segment.Level; Rest = $segment.Rest; Timed = $segment.Timed; Width = (& $measure $segment.Text); RestWidth = 0
                         Room = (& $measure ($segment.Text -replace ' \d%\z', ' 00%')); RestRoom = 0
                     }
                     if ($segment.Rest) { $item.RestWidth = & $measure $segment.Rest }
@@ -5799,6 +6125,26 @@ function Update-LimitLayout {
             [pscustomobject]@{ State = $state; Items = $items }
         })
     $left = $gap + $nameWidth + $gap
+    if ($script:Vertical) {
+        # いつの値か（「（10:00 時点）」）は、残り時間の幅には入らないので、別の行にする
+        foreach ($row in $rows) {
+            $last = $row.Items[-1]
+            if ($last.Rest -and -not $last.Timed) {
+                $row.Items += [pscustomobject]@{ Segment = [pscustomobject]@{ Text = $last.Rest; Used = $null }; Level = 0; Rest = '' }
+                $last.Rest = ''
+            }
+        }
+        $count = 0
+        foreach ($row in $rows) { $count += $row.Items.Count }
+        $script:LimitLayout = [pscustomobject]@{
+            Compact = $true; Width = $Width; Rows = $rows; Gap = $gap; NameWidth = $nameWidth; Left = $left
+            LabelWidth = (& $measure 'Fable'); PercentWidth = (& $measure '100%'); TimeWidth = (& $measure '00h00m')
+        }
+        $height = $count * $script:LimitLine + 2 * $script:LimitPadding
+        if ($limitPanel.Height -ne $height) { $limitPanel.Height = $height }
+        $limitPanel.Invalidate()
+        return
+    }
     $choice = Select-LimitLayout -Rows $rows -Left $left -Gap $gap -Width $Width
     $script:LimitLayout = [pscustomobject]@{
         Width = $Width; Lines = $choice.Lines; ShowRest = $choice.ShowRest; Rows = $rows; Gap = $gap; NameWidth = $nameWidth; Left = $left
@@ -5806,6 +6152,78 @@ function Update-LimitLayout {
     $height = $script:LimitLine * $choice.Lines * $rows.Count + 2 * $script:LimitPadding
     if ($limitPanel.Height -ne $height) { $limitPanel.Height = $height }
     $limitPanel.Invalidate()
+}
+
+function Show-CompactLimits {
+    param($Graphics, $Layout)
+    $line = $script:LimitLine
+    $top = $script:LimitPadding
+    $width = $limitPanel.ClientSize.Width - $Layout.Gap
+    $start = $Layout.Left + $Layout.LabelWidth
+    $end = $width - $Layout.PercentWidth
+    $withTime = $end - $start -ge $Layout.TimeWidth
+    if ($withTime) { $end -= $Layout.TimeWidth }
+    $barHeight = [Math]::Max(2, [int]($line / 4)) + [Math]::Max(1, [int]$scale)
+    $drawBar = {
+        param($Brush, [int]$Length)
+        if ($Length -le 0) { return }
+        # 短いバーでも、丸みの分だけ使用率が大きく見えないようにする。
+        $diameter = [Math]::Min($Length, $barHeight)
+        $path = [Drawing.Drawing2D.GraphicsPath]::new()
+        try {
+            $path.AddArc($start, $y, $diameter, $barHeight, 90, 180)
+            $path.AddArc(($start + $Length - $diameter), $y, $diameter, $barHeight, 270, 180)
+            $path.CloseFigure()
+            $Graphics.FillPath($Brush, $path)
+        }
+        finally { $path.Dispose() }
+    }
+    $sub = Get-AccentColor 'idle'
+    $track = if ($script:Palette.Name -eq 'Dark') { [Drawing.Brushes]::DimGray } else { [Drawing.Brushes]::LightGray }
+    $draw = {
+        param($Text, $X, $W, $Color, [switch]$Right)
+        if ($W -le 0 -or -not $Text) { return }
+        $flags = $script:LimitTextFlags -bor [Windows.Forms.TextFormatFlags]::EndEllipsis
+        if ($Right) { $flags = $flags -bor [Windows.Forms.TextFormatFlags]::Right }
+        [Windows.Forms.TextRenderer]::DrawText($Graphics, [string]$Text, $limitPanel.Font,
+            [Drawing.Rectangle]::new($X, $top, $W, $line), $Color, $flags)
+    }
+    foreach ($row in $Layout.Rows) {
+        $agent = Get-AccentColor $row.State.Agent
+        & $draw $row.State.Label $Layout.Gap $Layout.NameWidth $agent
+        foreach ($item in $row.Items) {
+            $segment = $item.Segment
+            if ($null -eq $segment.Used) {
+                & $draw $segment.Text $Layout.Left ($width - $Layout.Left) $sub
+            }
+            else {
+                $value = [Math]::Round([Math]::Max(0.0, [Math]::Min(100.0, [double]$segment.Used)))
+                if ($miRemaining.Checked) { $value = 100 - $value }
+                $color = $agent
+                if ($item.Level -eq 1) { $color = Get-AccentColor 'done' }
+                if ($item.Level -eq 2) { $color = Get-AccentColor 'approval' }
+                if ($row.State.Stale -or $row.State.Failures) { $color = $sub }
+                & $draw $segment.Label $Layout.Left ([Math]::Min($Layout.LabelWidth, $end - $Layout.Left)) $limitPanel.ForeColor
+                if ($end -gt $start) {
+                    $y = $top + [int](($line - $barHeight) / 2)
+                    $brush = [Drawing.SolidBrush]::new($color)
+                    $saved = $Graphics.Save()
+                    try {
+                        $Graphics.SmoothingMode = 'AntiAlias'
+                        $Graphics.PixelOffsetMode = 'Half'
+                        & $drawBar $track ($end - $start)
+                        & $drawBar $brush ([int](($end - $start) * $value / 100))
+                    }
+                    finally { $Graphics.Restore($saved); $brush.Dispose() }
+                }
+                & $draw "$value%" $end $Layout.PercentWidth $color -Right
+                if ($withTime) {
+                    & $draw ($item.Rest -replace '^あと | ', '') ($width - $Layout.TimeWidth) $Layout.TimeWidth $sub -Right
+                }
+            }
+            $top += $line
+        }
+    }
 }
 
 function Show-LimitRows {
@@ -5821,6 +6239,7 @@ function Show-LimitRows {
     try { $Graphics.DrawLine($pen, 0, 0, $limitPanel.Width, 0) } finally { $pen.Dispose() }
     $layout = $script:LimitLayout
     if (-not $layout) { return }
+    if ($layout.Compact) { Show-CompactLimits $Graphics $layout; return }
     $sub = ConvertTo-ThemeColor $p.SubText
     $top = $script:LimitPadding
     foreach ($row in $layout.Rows) {
@@ -5908,6 +6327,12 @@ function Update-ListView {
             @{ Expression = { Get-Rank $_ } }, `
             @{ Expression = { if ($_.Since) { $_.Since } else { [datetime]::MinValue } } })
     Update-CodexNames -Entries $entries
+    $summary = Get-ActionSummary $entries
+    $approvalLabel.Text = "許可待ち $($summary.Approval)"
+    $doneLabel.Text = "完了 $($summary.Done)"
+    $neutral = if ($script:Palette.Name -eq 'Dark') { [Drawing.Color]::White } else { [Drawing.Color]::Black }
+    $approvalLabel.ForeColor = if ($summary.Approval) { Get-AccentColor 'approval' } else { $neutral }
+    $doneLabel.ForeColor = if ($summary.Done) { Get-AccentColor 'done' } else { $neutral }
     $list = Get-ActiveList
     $selectedKey = $null
     if ($list.SelectedItems.Count -gt 0) { $selectedKey = $list.SelectedItems[0].Tag }
@@ -5926,6 +6351,13 @@ function Update-ListView {
             else { $name = Get-HorizontalName -Name $e.Name -Label $label }
             $texts = @((Get-StatusLabel $e), $elapsed, $name, (Get-EntryFolder $e))
             if ($script:Vertical) { $texts += $label }
+            if ($script:Vertical -and $miFolderOnly.Checked) {
+                $leaf = Get-CwdLeaf $e.Cwd
+                if ($leaf) {
+                    $texts[3] = $leaf
+                    if ($e.Remote.EnvName) { $texts[3] = "$($e.Remote.EnvName): $leaf" }
+                }
+            }
             # 行の色はテーマの色の組（Get-ThemePalette）から。実行中は見てほしい行ではないので、太字にしない
             $style = Get-RowStyle -Palette $script:Palette -Entry $e
             $back = [System.Drawing.Color]::Empty
@@ -6013,6 +6445,8 @@ function Update-ListLayout {
     $hide.Visible = $false
     $hide.Items.Clear()
     (Get-ActiveList).Visible = $true
+    $summaryPanel.Visible = $script:Vertical
+    $script:LimitLayout = $null
     Update-ListView
 }
 
@@ -6347,6 +6781,8 @@ $trayMenu.Add_Opening({
         $miLimits.Enabled = $script:LimitsShown -or [bool]$script:ClaudeExe -or [bool](Find-CodexCommand)
         foreach ($mi in $miThemeItems) { $mi.Checked = ([string]$mi.Tag -eq $script:ThemeChoice) }
         $miVertical.Checked = $script:Vertical
+        $miFolderOnly.Enabled = $script:Vertical
+        $miRemaining.Enabled = $script:Vertical -and $script:LimitsShown
         $miServerIdle.Checked = $script:ServerIdle
         $miDevice.Checked = $script:DeviceExport
         $miServerIdle.Enabled = $script:ShellProbeReady   # 見分けに使う型を作れなければ、選べない
@@ -6426,6 +6862,8 @@ $miDevice.Add_Click({
         try { Sync-DeviceBridge } catch { }
     })
 # 縦表示を切り替えたら、覚えて一覧を入れ替える
+$miFolderOnly.Add_Click({ Update-ListView })
+$miRemaining.Add_Click({ Update-LimitLayout -Width $form.ClientSize.Width })
 $miVertical.Add_Click({
         $script:Vertical = -not $script:Vertical
         try { Write-AndonSettings -Key $script:SettingsKey -Values ([ordered]@{ Vertical = [int]$script:Vertical }) }
@@ -6744,6 +7182,7 @@ $form.Add_FormClosed({
         # 消さずに終わると、マウスを重ねるまでトレイにアイコンが残る
         $tray.Visible = $false
         $tray.Dispose()
+        $counterFont.Dispose()
         if ($script:AppIcon) { $script:AppIcon.Dispose() }
         if ($script:PollProc -and -not $script:PollProc.HasExited) { try { Stop-ProcessTree -Id $script:PollProc.Id -StartTime $script:PollStartTime } catch { } }
         foreach ($client in @($script:CheckClient, $script:DownloadClient)) { if ($client) { try { $client.Dispose() } catch { } } }

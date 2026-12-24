@@ -183,7 +183,7 @@ Assert-Equal $script:State['22'].Name 'claude-review' 'Update-SessionState: 利�
 $autoNamed.status = 'idle'
 $null = Update-SessionState -Sessions @($autoNamed, $userNamed) -Now $t0.AddSeconds(5)
 $autoNotice = Get-AlertNotice -Entries @($script:State['21']) -Now $t0.AddSeconds(5)
-Assert-Equal $autoNotice.Text '完了: 日本語のフォルダ' '通知の本文も、フォルダの名前'
+Assert-Equal "$($autoNotice.Title)|$($autoNotice.Text)" '完了 · 日本語のフォルダ|Claude Code' '通知の題も、フォルダの名前。本文では繰り返さない'
 Assert-Equal (Get-HorizontalName -Name $script:State['21'].Name -Label (Get-AgentLabel $script:State['21'])) 'Claude · 日本語のフォルダ' '横の一覧は「Claude · フォルダの名前」'
 Assert-Equal (Get-VerticalName -Name $script:State['21'].Name -Cwd $script:State['21'].Cwd) '日本語のフォルダ' '縦表示の中の段も、フォルダの名前'
 $autoNamed.cwd = 'C:\work\別の日本語'
@@ -402,34 +402,57 @@ $null = Update-SessionState -Sessions @((New-Session 1 'idle'), (New-Session 2 '
 Assert-Equal $script:State['1'].AlertAt $t1 '完了した時刻を記録する'
 Assert-Equal (Get-AlertLevel @($script:State.Values)) 'done' '完了だけなら done'
 $notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t1
-Assert-Equal $notice.Title 'Claude Code が完了しました' '完了だけのときの題'
-Assert-Equal $notice.Text '完了: s1' '本文は状態とセッション名'
+Assert-Equal $notice.Title '完了 · s1' '題は、状態とセッション名'
+Assert-Equal $notice.Text 'Claude Code' '本文は種類。フォルダの名前は、セッション名と同じなら繰り返さない'
 Assert-Equal $notice.Key '1' '通知のクリックで開くセッション'
 
 $t2 = $t0.AddSeconds(10)
 $null = Update-SessionState -Sessions @((New-Session 1 'idle'), (New-Session 2 'busy'), (New-Session 3 'waiting' 'permission prompt')) -Now $t2
 Assert-Equal (Get-AlertLevel @($script:State.Values)) 'waiting' '待ちがあれば、完了があっても waiting'
 $notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t2
-Assert-Equal $notice.Title 'Claude Code が待っています' '待ちがあるときの題'
-Assert-Equal $notice.Text '許可待ち: s3' '前の回に通知したもの（s1 の完了）は含めない'
+Assert-Equal "$($notice.Title)|$($notice.Text)" '許可待ち · s3|Claude Code' '前の回に通知したもの（s1 の完了）は含めない'
 
 $t3 = $t0.AddSeconds(15)
 $null = Update-SessionState -Sessions @((New-Session 1 'idle'), (New-Session 2 'idle'), (New-Session 3 'waiting' 'permission prompt'),
     (New-Session 4 'waiting' 'input needed'), (New-Session 5 'waiting'), (New-Session 6 'waiting')) -Now $t3
 $notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t3
-Assert-Equal $notice.Text "質問待ち: s4`n待ち: s5`n待ち: s6`nほか 1 件" '待ちを先に 3 件まで並べ、残りは件数にする'
-Assert-Equal $notice.Key '4' '先頭の待ちを開く'
+Assert-Equal $notice.Title '質問待ち · s4（ほか 3 件）' '2 件以上なら、先頭の待ちを題にして、残りの件数を添える'
+Assert-Equal $notice.Text "待ち · s5（Claude Code）`n待ち · s6（Claude Code）`n完了 · s2（Claude Code）" '残りは、待ちを先に、種類を付けて本文に並べる'
+Assert-Equal $notice.Key '4' 'クリックで開くのは、題に出ているセッション'
+$notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t3 -MaxLines 2
+Assert-Equal "$($notice.Title)|$($notice.Text)" "質問待ち · s4（ほか 3 件）|待ち · s5（Claude Code）`n待ち · s6（Claude Code）`n…" '本文に並べきれなければ、最後を「…」にする'
 $script:State['2'].Unread = $false
 Assert-Equal (Get-AlertNotice -Entries @($script:State['2']) -Now $t3) $null '既読にした完了は通知しない'
 
 $noName = [pscustomobject]@{ Key = '9'; Status = 'waiting'; Unread = $true; Name = ''; Cwd = 'C:\work\proj'; WaitingFor = ''; AlertAt = $t3 }
-Assert-Equal (Get-AlertNotice -Entries @($noName) -Now $t3).Text '待ち: proj' 'セッション名がなければフォルダ名'
+$notice = Get-AlertNotice -Entries @($noName) -Now $t3
+Assert-Equal "$($notice.Title)|$($notice.Text)" '待ち · proj|Claude Code' 'セッション名がなければ、題はフォルダの名前'
+$noName.Name = 'api-refactor'
+$notice = Get-AlertNotice -Entries @($noName) -Now $t3
+Assert-Equal "$($notice.Title)|$($notice.Text)" '待ち · api-refactor|Claude Code · proj' '名前がフォルダの名前と違えば、本文にフォルダの名前も出す'
+$noName.Name = "a`r`n  b"
+Assert-Equal (Get-AlertNotice -Entries @($noName) -Now $t3).Title '待ち · a b' '名前の改行は空白にする（題の行を増やさない）'
+$noName.Name = ''; $noName.Cwd = ''
+$notice = Get-AlertNotice -Entries @($noName) -Now $t3
+Assert-Equal "$($notice.Title)|$($notice.Text)" '待ち · 9|Claude Code' '名前もフォルダもなくても、題と本文は空にしない（本文が空だと、通知を出せない）'
+# Windows の通知の題は 63 文字、本文は 255 文字まで。超えると、5.1 では後ろが黙って消える
 $noName.Name = 'x' * 300
-Assert-Equal (Get-AlertNotice -Entries @($noName) -Now $t3).Text.Length 250 '長い本文は通知に収まるよう切り詰める'
+$notice = Get-AlertNotice -Entries @($noName) -Now $t3
+Assert-Equal $notice.Title ('待ち · ' + 'x' * 57 + '…') '長い名前は、題が 63 文字に収まるように縮める'
+$noName.Name = 'x' * 56 + [char]::ConvertFromUtf32(0x1F431) + 'x' * 10
+Assert-Equal (Get-AlertNotice -Entries @($noName) -Now $t3).Title ('待ち · ' + 'x' * 56 + '…') '絵文字の途中では切らない'
+$noName.Name = 'x' * 300
+$long = @(foreach ($k in '9', 'a', 'b', 'c', 'd') { $o = $noName.PSObject.Copy(); $o.Key = $k; $o })
+$notice = Get-AlertNotice -Entries $long -Now $t3
+Assert-Equal "$($notice.Title.Length)|$($notice.Title.EndsWith('x…（ほか 4 件）'))" '63|True' '名前が長くても、題に「ほか N 件」を残す'
+$noticeLines = @($notice.Text -split "`n")
+Assert-Equal "$($noticeLines.Count)|$(@($noticeLines | Where-Object { $_.EndsWith('x…（Claude Code）') }).Count)|$($noticeLines[-1])|$($notice.Text.Length -le 250)" '4|3|…|True' '名前が長くても、本文の各行に種類を残し、全体を収める'
+$noName.Name = 's'; $noName.Cwd = 'C:\work\' + 'y' * 300
+Assert-Equal (Get-AlertNotice -Entries @($noName) -Now $t3).Text.Length 250 '長いフォルダの名前も、本文に収まるように縮める'
 
 # 通知に載せないセッション（$Quiet。Orca のセッションを通知しない設定のとき。D-136）
 $notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t3 -Quiet @{ '4' = $true }
-Assert-Equal $notice.Text "待ち: s5`n待ち: s6" 'Quiet にあるセッションは、通知に載せない'
+Assert-Equal "$($notice.Title)|$($notice.Text)" '待ち · s5（ほか 1 件）|待ち · s6（Claude Code）' 'Quiet にあるセッションは、通知に載せず、件数にも入れない'
 Assert-Equal $notice.Key '5' 'Quiet にあるセッションは、通知のクリックで開くセッションにもならない'
 Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t3 -Quiet @{ '4' = $true; '5' = $true; '6' = $true }) $null '新しい待ち・完了がどれも Quiet なら、通知しない'
 Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t3 -Quiet @{}).Key '4' 'Quiet が空なら、これまでと同じ'
@@ -1088,7 +1111,7 @@ Assert-True ((Get-QuietKeys -Entries @()) -is [hashtable]) '外すものがな�
 $quietNow = [datetime]'2026-01-01T13:00:00'
 foreach ($e in $gOrca, $gLocal) { $e.AlertAt = $quietNow }
 $notice = Get-AlertNotice -Entries @($gOrca, $gLocal) -Now $quietNow -Quiet (Get-QuietKeys -Entries @($gOrca, $gLocal) -LocalMode 2 -OrcaMode 1)
-Assert-Equal "$($notice.Key)|$($notice.Text)" '2|待ち: s2' '通知には、「表示して通知する」のグループのセッションだけを載せる'
+Assert-Equal "$($notice.Key)|$($notice.Title)" '2|待ち · s2' '通知には、「表示して通知する」のグループのセッションだけを載せる'
 
 $doneOrca = New-GroupEntry '11' 'orca' 'idle' $true
 $waitOrca = New-GroupEntry '12' 'orca' 'waiting' $true
@@ -1145,6 +1168,11 @@ try {
     Assert-Equal (Get-ItemProperty -LiteralPath (Join-Path $regRoot 'example.andon')).DisplayName 'andon' '表示名を書く'
     Assert-True (Register-AppUserModelId -Id 'example.andon' -DisplayName 'andon 2' -Root $regRoot) '登録済みでも書き直せる'
     Assert-Equal (Get-ItemProperty -LiteralPath (Join-Path $regRoot 'example.andon')).DisplayName 'andon 2' '書き直した表示名'
+    $noticeIcon = Join-Path $root 'andon.png'
+    Assert-True (Register-AppUserModelId -Id 'example.andon' -DisplayName 'andon' -IconPath $noticeIcon -Root $regRoot) 'アイコンも登録する'
+    Assert-Equal (Get-Item -LiteralPath (Join-Path $regRoot 'example.andon')).GetValue('IconUri') $noticeIcon 'アイコンの場所を書く'
+    Assert-True (Register-AppUserModelId -Id 'example.andon' -DisplayName 'andon' -IconPath (Join-Path $root 'no-such-file.png') -Root $regRoot) 'アイコンの画像がなくても、表示名は登録できる（ID を andon に戻さない）'
+    Assert-Equal ((Get-Item -LiteralPath (Join-Path $regRoot 'example.andon')).GetValueNames() -join ',') 'DisplayName' '画像がなければ、前に登録したアイコンの場所を消す'
 }
 finally {
     if (Test-Path -LiteralPath $regRoot) { Remove-Item -LiteralPath $regRoot -Recurse -Force }
@@ -1351,6 +1379,10 @@ $installText = Get-Content -LiteralPath (Join-Path $root 'install.ps1') -Raw -En
 Assert-True ($andonText.Contains("'Local\andon-device-bridge-stop'") -and $bridgeText.Contains("'Local\andon-device-bridge-stop'")) 'andon.ps1 が送る、ブリッジを止める合図の名前は、ブリッジが受けるものと同じ'
 Assert-True ($installText.Contains("'Local\andon-bridge'") -and $bridgeText.Contains("'Local\andon-bridge'")) 'install.ps1 が終わるのを待つブリッジの mutex の名前は、ブリッジが使うものと同じ'
 Assert-True ((Get-AndonPayload) -contains 'andon-device-bridge.ps1') '配るファイルに、ブリッジを入れる'
+Assert-True ((Get-AndonPayload) -contains 'andon.png' -and $andonText.Contains("-IconPath (Join-Path `$PSScriptRoot 'andon.png')")) '通知のアイコンを配り、同じフォルダのものを登録する'
+$noticeImage = [System.Drawing.Image]::FromFile((Join-Path $root 'andon.png'))
+try { Assert-Equal "$($noticeImage.RawFormat.Guid -eq [System.Drawing.Imaging.ImageFormat]::Png.Guid)|$($noticeImage.Width)x$($noticeImage.Height)|$($noticeImage.GetPixel(0, 0).A)" 'True|96x96|0' '通知のアイコンは、背景が透明な 96 px の PNG' }
+finally { $noticeImage.Dispose() }
 Assert-Equal (Test-AndonCommandLine -CommandLine 'powershell.exe -NoProfile -File "C:\x\andon-device-bridge.ps1" -ParentPid 1') $false 'ブリッジを、andon と取り違えて止めない'
 Assert-True ($andonText.Contains("ToolStripMenuItem('外部デバイスに表示する')")) 'トレイのメニューに「外部デバイスに表示する」を出す'
 Assert-Equal ([regex]::Matches($andonText, '(?m)^\s+try \{ Sync-DeviceBridge \} catch \{ \}').Count) 2 'メニューで切り替えたときと timer で、ブリッジをオン・オフに合わせる'
@@ -1866,7 +1898,7 @@ Assert-Equal (Get-VerticalName -Name '' -Cwd '\\server\share\proj') 'proj' '共�
 Assert-Equal (Get-VerticalName -Name 'api-refactor' -Cwd '') 'api-refactor' 'フォルダがなくても、名前は出す'
 Assert-Equal (Get-VerticalName -Name '' -Cwd '') '' 'どちらもなければ空'
 $noticeEntry = [pscustomobject]@{ Key = '9'; Status = 'waiting'; Unread = $true; Name = ''; Cwd = 'C:\work\proj'; WaitingFor = ''; AlertAt = $t0 }
-Assert-True ((Get-AlertNotice -Entries @($noticeEntry) -Now $t0).Text.EndsWith((Get-VerticalName -Name '' -Cwd 'C:\work\proj'))) '名前がないときの中の段は、通知の題と同じ（フォルダの名前）'
+Assert-True ((Get-AlertNotice -Entries @($noticeEntry) -Now $t0).Title.EndsWith((Get-VerticalName -Name '' -Cwd 'C:\work\proj'))) '名前がないときの中の段は、通知の題と同じ（フォルダの名前）'
 Assert-Equal (Get-VerticalRowHeight -LineHeight 15 -Padding 4) 53 '1 件の高さは、3 段の字と上下の余白'
 function Format-Box { param($B) return '{0},{1},{2},{3}' -f $B.Left, $B.Top, $B.Width, $B.Height }
 $layout = Get-VerticalItemLayout -Left 0 -Top 53 -Width 251 -LineHeight 15 -Padding 4 -ElapsedWidth 40 -Gap 8
@@ -1903,7 +1935,11 @@ Assert-Equal (Get-HorizontalName -Name 'proj-a : main (2)' -Label 'Codex') 'Code
 Assert-Equal (Get-HorizontalName -Name '' -Label 'Codex') 'Codex' '名前がなければ、印だけ（Codex のセッションには名前がない）'
 Assert-Equal (Get-HorizontalName -Name '  ' -Label 'Claude') 'Claude' '空白だけの名前も、ないものとして扱う'
 $labelEntry = [pscustomobject]@{ Key = 'codex:n'; Kind = 'codex'; Agent = ''; Status = 'waiting'; Unread = $true; Name = ''; Cwd = 'C:\work\proj'; WaitingFor = 'permission prompt'; AlertAt = $t0 }
-Assert-Equal (Get-AlertNotice -Entries @($labelEntry) -Now $t0).Text '許可要求: proj' '通知の本文には、印を付けない（題で分かる。D-177）'
+$notice = Get-AlertNotice -Entries @($labelEntry) -Now $t0
+Assert-Equal "$($notice.Title)|$($notice.Text)" '許可要求 · proj|Codex' '通知では、題に状態と名前、本文に種類を出す（D-267）'
+$claudeEntry = [pscustomobject]@{ Key = '1'; Kind = 'interactive'; Agent = ''; Status = 'idle'; Unread = $true; Name = 'docs'; Cwd = 'C:\work\site'; WaitingFor = ''; AlertAt = $t0 }
+$notice = Get-AlertNotice -Entries @($claudeEntry, $labelEntry) -Now $t0
+Assert-Equal "$($notice.Title)|$($notice.Text)|$($notice.Key)" '許可要求 · proj（ほか 1 件）|完了 · docs（Claude Code）|codex:n' 'Claude Code と Codex が同じ回に知らせたら、待ちを題にして、残りに種類を付ける'
 
 # 縦の一覧は GUI の部分（ドットソースの境界より後ろ）で作るので、つなぎ方を本文で確かめる
 Assert-True ($andonText -match '\$lvV\.Activation = ''OneClick''') '縦の一覧も、1 回のクリックで開く（Activation = OneClick）'
@@ -1932,10 +1968,10 @@ $subItemHandler = [regex]::Match($andonText, '\$lvV\.Add_DrawSubItem\(\{[^}]*\}\
 Assert-True ($subItemHandler.Success -and $subItemHandler.Value -notmatch 'DrawDefault') '縦の一覧の列は、Windows に描かせない（描いた行の上に描かれないように）'
 $verticalAst = $andonAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-VerticalItem' }, $true)
 Assert-True ($verticalAst -and $verticalAst.Extent.Text.Contains('PathEllipsis')) '下の段は、フォルダの途中を省略して最後のフォルダ名を残す（PathEllipsis。D-75）'
-$themeAdd = $andonText.IndexOf('$trayMenu.Items.Add($miTheme)')
-$verticalAdd = $andonText.IndexOf('$trayMenu.Items.Add($miVertical)')
+$themeAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miTheme)')
+$verticalAdd = $andonText.IndexOf('$miView.DropDownItems.Add($miVertical)')
 $exitAdd = $andonText.IndexOf('$trayMenu.Items.Add(''終了'')')
-Assert-True ($themeAdd -ge 0 -and $verticalAdd -gt $themeAdd -and $exitAdd -gt $verticalAdd) 'トレイのメニューの「縦表示」は、「テーマ」の下、「終了」の上（D-40）'
+Assert-True ($themeAdd -ge 0 -and $verticalAdd -gt $themeAdd -and $exitAdd -gt $verticalAdd) '「表示」ではテーマの下に縦表示を置く'
 
 Assert-True ($andonText.Contains("`$miShow = `$trayMenu.Items.Add('andon を表示')")) 'トレイのメニューの、ウィンドウを出す項目は「andon を表示」（D-164）'
 
@@ -1948,18 +1984,37 @@ function New-TipEntry {
     return [pscustomobject]@{ Key = '5'; Kind = $Kind; Agent = ''; Status = $Status; WaitingFor = $WaitingFor; Unread = $Unread; Name = $Name; Cwd = $Cwd; Since = $Since; Remote = $Remote }
 }
 $tipEntry = New-TipEntry
-Assert-Equal (Get-HoverTipText -Entry $tipEntry -Now $t0) "許可待ち · 3分`nClaude · api-refactor`nC:\work\backend" '出す文は 3 行。状態と経過、印とセッション名、フォルダ'
+Assert-Equal (Get-HoverTipText -Entry $tipEntry -Now $t0) "許可待ち（未確認） · 3分`nClaude · api-refactor`n状態を検知　11:57:00`nC:\work\backend" '未確認の許可待ちに経過と検知時刻を出す'
 $tipLines = @((Get-HoverTipText -Entry $tipEntry -Now $t0) -split "`n")
-Assert-Equal $tipLines[0] ('{0} · {1}' -f (Get-StatusLabel $tipEntry), (Format-Elapsed ($t0 - $tipEntry.Since))) '1 行目は、一覧の状態と経過と同じ文字'
+Assert-Equal $tipLines[0] ('{0}（未確認） · {1}' -f (Get-StatusLabel $tipEntry), (Format-Elapsed ($t0 - $tipEntry.Since))) '見出しは状態、未確認、経過'
 Assert-Equal $tipLines[1] (Get-HorizontalName -Name $tipEntry.Name -Label (Get-AgentLabel $tipEntry)) '2 行目は、横の一覧の「セッション」の列と同じ文字'
-Assert-Equal $tipLines[2] (Get-EntryFolder $tipEntry) '3 行目は、一覧の「フォルダ」と同じ文字'
+Assert-Equal $tipLines[-1] (Get-EntryFolder $tipEntry) '末尾にはフルパスを出す'
 $tipLongCwd = 'C:\work\' + (@(1..30 | ForEach-Object { 'folder-with-a-long-name-{0:00}' -f $_ }) -join '\')
 Assert-True ((Get-HoverTipText -Entry (New-TipEntry -Cwd $tipLongCwd) -Now $t0).EndsWith("`n" + $tipLongCwd)) '長いフォルダも、省略せずに全部出す'
-Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Cwd 'C:\work\R&D\proj a') -Now $t0).Split("`n")[2] 'C:\work\R&D\proj a' 'フォルダの & と空白は、そのまま出す'
+Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Cwd 'C:\work\R&D\proj a') -Now $t0).Split("`n")[-1] 'C:\work\R&D\proj a' 'フォルダの & と空白は、そのまま出す'
 Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Status 'idle' -WaitingFor '' -Unread $false -Name '' -Cwd 'C:\work\proj' -Since $null -Kind 'codex') -Now $t0) "待機`nCodex`nC:\work\proj" '経過がなければ状態だけ、名前がなければ印だけ'
-Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Status 'busy' -WaitingFor '' -Unread $false -Cwd '' -Since $t0.AddSeconds(-12)) -Now $t0) "実行中 · 12秒`nClaude · api-refactor" 'フォルダがなければ、3 行目は出さない'
+Assert-Equal (Get-HoverTipText -Entry (New-TipEntry -Status 'busy' -WaitingFor '' -Unread $false -Cwd '' -Since $t0.AddSeconds(-12)) -Now $t0) "実行中 · 12秒`nClaude · api-refactor`n状態を検知　11:59:48" 'フォルダがなければ時刻まで'
 $tipRemote = New-TipEntry -Status 'busy' -WaitingFor '' -Unread $false -Name 'proj-a : main' -Cwd '/home/dev/proj-a' -Since $t0.AddHours(-2).AddMinutes(-7) -Kind 'orca' -Remote ([pscustomobject]@{ EnvName = 'build-box' })
-Assert-Equal (Get-HoverTipText -Entry $tipRemote -Now $t0) "実行中 · 2時間7分`nClaude · proj-a : main`nbuild-box: /home/dev/proj-a" 'Orca のリモートのセッションは、一覧と同じく、ペアリング先の名前をフォルダの前に付ける'
+Assert-Equal (Get-HoverTipText -Entry $tipRemote -Now $t0) "実行中 · 2時間7分`nClaude · proj-a : main`n状態を検知　09:53:00`n起動元　Orca（リモート）`n接続先　build-box`n/home/dev/proj-a" 'Orca の接続先をフォルダと分ける'
+Assert-Equal (Format-HoverTime $t0.AddDays(-1) $t0) '2025/12/31 12:00:00' '前日は日付を付ける'
+$tipStart = [DateTimeOffset]::new($t0.AddHours(-1))
+foreach ($stamp in $tipStart.ToUnixTimeMilliseconds(), $tipStart.ToUnixTimeSeconds(), $tipStart.ToString('o')) {
+    Assert-Equal (Format-HoverTime $stamp $t0) '11:00:00' '開始時刻をローカル時刻にそろえる'
+}
+$tipShell = New-StateEntry '1234' 'shell' $tipStart.ToUnixTimeMilliseconds() $t0
+$tipShell.Sdk = $true
+$tipShell.Server = $true
+Assert-True ((Get-HoverTipText $tipShell $t0).Contains("バックグラウンド　dev サーバーのみ`nセッション開始　11:00:00`n起動元　SDK")) 'シェルの判定と開始時刻と起動元を出す'
+$tipShell.Server = $null
+$tipShell.StartedAt = 'invalid'
+$tipShell.Sdk = $false
+Assert-Equal (Get-HoverTipText $tipShell $t0) "シェル実行中`nClaude`n応答は終了し、シェルが動いています" '判定できない項目は推測しない'
+$tipAsk = New-StateEntry 'codex:0123456789' 'waiting' $null $t0
+$tipAsk.Kind = 'codex'
+$tipAsk.WaitingFor = 'approval'
+$tipAsk.AskWait = @{ Under = @{ Status = 'busy' } }
+Set-EntrySeen $tipAsk
+Assert-Equal (Get-HoverTipText $tipAsk $t0) "許可待ち（確認済み）`nCodex`n許可要求元　サブエージェント`nセッション ID　23456789" '確認済みの要求元と ID 末尾だけを出す'
 Assert-Equal (Get-HoverTipText -Entry $null -Now $t0) '' '行がなければ（セッションが終わったあと）、何も出さない'
 
 function Format-TipAt { param($P) return '{0},{1}' -f $P.Left, $P.Top }
@@ -2160,10 +2215,12 @@ $themeApply = Get-AndonFunctionText 'Update-AndonTheme'
 Assert-True ($themeApply.Contains('Set-MenuRenderer -Menu $m -Renderer $renderer') -and -not $themeApply.Contains('RenderMode')) 'テーマを塗るときは、メニューを描くものを Set-MenuRenderer で入れ替える（RenderMode で既定に戻さない）'
 
 Write-Host '== andon.ps1: セッションのグループの扱い（D-156〜D-162）'
-$localSessionsAdd = $andonText.IndexOf('$trayMenu.Items.Add($miLocalSessions)')
-$orcaSessionsAdd = $andonText.IndexOf('$trayMenu.Items.Add($miOrcaSessions)')
-$codexAdd = $andonText.IndexOf('$trayMenu.Items.Add($miCodex)')
-Assert-True ($codexAdd -ge 0 -and $localSessionsAdd -gt $codexAdd -and $orcaSessionsAdd -gt $localSessionsAdd -and $themeAdd -gt $orcaSessionsAdd) 'トレイのメニューの「ターミナルのセッション」「Orca のセッション」は、「Codex の状態を出す」の下、「テーマ」の上'
+$localSessionsAdd = $andonText.IndexOf('$miSessions.DropDownItems.Add($miLocalSessions)')
+$orcaSessionsAdd = $andonText.IndexOf('$miSessions.DropDownItems.Add($miOrcaSessions)')
+Assert-True ($localSessionsAdd -ge 0 -and $orcaSessionsAdd -gt $localSessionsAdd) '「セッションと通知」はターミナル、Orca の順'
+Assert-True ($andonText.Contains('$miAgents.DropDownItems.Add($miCodex)') -and $andonText.Contains('$miAgents.DropDownItems.Add($miRepair)')) 'Codex の設定と修復は同じサブメニューに置く'
+Assert-True ($andonText.Contains('$miUsage.DropDownItems.Add($miLimits)') -and $andonText.Contains('$miUsage.DropDownItems.Add(''残量で表示'')')) 'リミットと残量表示を利用状況にまとめる'
+Assert-True ((Get-AndonFunctionText 'Update-AndonTheme').Contains('$miView.DropDown, $miUsage.DropDown, $miSessions.DropDown, $miAgents.DropDown')) '設定のサブメニューもテーマに合わせる'
 Assert-True ($andonText.Contains("New-GroupModeMenu -Text 'ターミナルのセッション' -Group 'local'") -and $andonText.Contains("New-GroupModeMenu -Text 'Orca のセッション' -Group 'orca'")) 'メニューの名前は「ターミナルのセッション」と「Orca のセッション」（D-162）'
 $groupMenu = Get-AndonFunctionText 'New-GroupModeMenu'
 Assert-True ($groupMenu.Contains("Text = '表示して通知する'; Mode = `$script:ModeNotify") -and $groupMenu.Contains("Text = '表示するだけ（通知しない）'; Mode = `$script:ModeShow") -and $groupMenu.Contains("Text = '表示しない'; Mode = `$script:ModeHide")) 'グループごとに、表示して通知する・表示するだけ・出さないから選ぶ'
@@ -2184,8 +2241,8 @@ Assert-True ($alertAst -and $alertAst.Extent.Text.Contains('$quiet = Get-QuietKe
 
 Write-Host '== andon.ps1: Orca のリモートのセッションを画面に繋ぐ（D-141、D-145、D-147、D-149）'
 Assert-True ($andonText.Contains('$script:OrcaRemoteIds = @($script:Settings.OrcaRemote)')) '読むペアリング先は、設定に覚えたものだけ（既定は、どれも選んでいない）'
-$remoteAdd = $andonText.IndexOf('$trayMenu.Items.Add($miOrcaRemote)')
-Assert-True ($orcaSessionsAdd -ge 0 -and $remoteAdd -gt $orcaSessionsAdd -and $themeAdd -gt $remoteAdd) 'トレイのメニューの「Orca のリモートを出す」は、「Orca のセッション」の下、「テーマ」の上'
+$remoteAdd = $andonText.IndexOf('$miSessions.DropDownItems.Add($miOrcaRemote)')
+Assert-True ($orcaSessionsAdd -ge 0 -and $remoteAdd -gt $orcaSessionsAdd) 'Orca のリモート設定を Orca のセッションの下に置く'
 $startRemote = Get-AndonFunctionText 'Start-OrcaRemotePoll'
 Assert-True ($startRemote.Contains("@('worktree', 'ps', '--environment', `$EnvId, '--limit', [string]`$script:OrcaRemoteLimit, '--json')") -and $andonText.Contains('$script:OrcaRemoteLimit = 500') -and $startRemote.Contains('Test-OrcaId $EnvId')) 'ペアリング先は、形を確かめた ID で指定して読む'
 Assert-True ($startRemote.Contains('Get-OrcaCliPath -OrcaPath $app.Path') -and $startRemote.Contains('New-OrcaCliStartInfo')) 'CLI は、動いている Orca と同じフォルダのものを、ORCA_ の環境変数を渡さずに起動する'
@@ -2768,7 +2825,7 @@ try {
     Assert-Equal $script:State['202'].Status 'shell' 'busy から shell になる'
     Assert-Equal (Get-StatusLabel $script:State['202']) '完了' 'busy から shell になったものは完了'
     Assert-Equal $script:State['202'].AlertAt $ts.AddSeconds(5) 'shell になった時刻で通知する'
-    Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $ts.AddSeconds(5)).Text '完了: s202' '通知の本文は完了'
+    Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $ts.AddSeconds(5)).Title '完了 · s202' '通知の題は完了'
     [IO.File]::WriteAllText((Join-Path $sessions '202.json'), '{"pid":202,"status":"idle"}', $utf8)
     $alert = Update-SessionState -Sessions @((New-Session 201 'idle'), (New-Session 202 'idle')) -Now $ts.AddSeconds(10) -SessionsDir $sessions
     Assert-Equal $alert $false '未確認の shell から idle（裏のシェルが止まった）は通知しない'
@@ -3747,7 +3804,7 @@ function Get-TestVisible { return @($script:State.Values | Where-Object { Test-S
 $null = Update-CodexState @($resume, $peer) $t0
 Update-CodexNames (Get-TestVisible)
 Assert-Equal "$($script:State['codex:other'].Name)|$($row.Name)" 'resume #1|resume #2' '同じフォルダの行を ID 順に区別する'
-Assert-True ((Get-HoverTipText $row $t0).Contains('VS Code · resume')) '起動元と ID を示す'
+Assert-True ((Get-HoverTipText $row $t0).Contains("起動元　VS Code`nセッション ID　resume")) '起動元と ID を示す'
 $peer.Status = 'idle'
 $peer.HostKind = 'vscode'
 $peer.At = 2
@@ -3839,18 +3896,19 @@ Assert-Equal "$($script:State.ContainsKey('codex:v'))|$($script:State.ContainsKe
 
 $script:State = @{}
 $null = Update-SessionState -Sessions @((New-Session 1 'waiting' 'permission prompt')) -Now $t0
-Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t0).Title 'Claude Code が待っています' 'Claude のセッションの通知の題'
+Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t0).Text 'Claude Code' 'Claude のセッションの通知の本文'
 $script:State = @{}
 $null = Update-CodexState -Sessions @((New-CodexSession 'a' 'waiting' 1 -WaitingFor 'permission prompt')) -Now $t0
 $notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t0
-Assert-Equal "$($notice.Title)|$($notice.Text)|$($notice.Key)" 'Codex が許可を求めました|許可要求: a|codex:a' 'Codex のセッションの待ちの通知（名前がなければフォルダの名前）'
+Assert-Equal "$($notice.Title)|$($notice.Text)|$($notice.Key)" '許可要求 · a|Codex|codex:a' 'Codex のセッションの待ちの通知（名前がなければフォルダの名前）'
 $script:State['codex:a'].Unread = $false
 $repeat = New-CodexSession 'a' 'waiting' 2 -WaitingFor 'permission prompt'
 Assert-True (Update-CodexState @($repeat) $t0.AddSeconds(2)) '状態が同じでも次の許可要求を知らせる'
 Assert-True ($script:State['codex:a'].Unread -and $script:State['codex:a'].Since -eq $t0.AddSeconds(2)) '未確認と経過を更新する'
 Assert-Equal (Update-CodexState @($repeat) $t0.AddSeconds(3)) $false '同じ許可要求の再読は通知しない'
 $null = Update-CodexState -Sessions @((New-CodexSession 'a' 'idle' 3 -Done)) -Now $t0.AddSeconds(5)
-Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t0.AddSeconds(5)).Title 'Codex が完了しました' 'Codex のセッションの完了の通知の題'
+$notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t0.AddSeconds(5)
+Assert-Equal "$($notice.Title)|$($notice.Text)" '完了 · a|Codex' 'Codex のセッションの完了の通知'
 $script:State = @{}
 
 # ---------------------------------------------------------------------------
@@ -4213,6 +4271,132 @@ $next = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(5))
 $next.HostStart = 88
 $null = Update-CodexState @($next) $t0.AddSeconds(7)
 Assert-Equal $entry.Status 'busy' '別のプロセスで再開したら、前の待ちを残さない'
+
+# 待ちを尋ねる前に起動した許可要求の hook と、そのすぐあとの busy の hook が、デーモンの答えのあとに続けて届く。同じ待ちなので、1 回だけ知らせる
+foreach ($hold in $true, $false) {
+    foreach ($disconnect in $true, $false) {
+        $name = "許可要求と busy が続けて遅れる（預かる: $hold、切断: $disconnect）"
+        $script:State = @{}
+        $null = Update-CodexState @($cli) $t0 -HoldApproval:$hold
+        $entry = $script:State['codex:t1']
+        Assert-True (Send-TestApproval $client $t0.AddSeconds(6)).Alert "${name}: 待ちを通知する"
+        $entry.Unread = $false
+        $ask = New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(4)) -WaitingFor 'permission prompt'
+        Assert-Equal (Update-CodexState @($ask) $t0.AddSeconds(7) -HoldApproval:$hold) $false "${name}: 遅れた許可要求で通知しない"
+        if ($disconnect) { Disconnect-CodexDaemon }
+        $late = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(5))
+        Assert-Equal (Update-CodexState @($late) $t0.AddSeconds(8) -HoldApproval:$hold) $false "${name}: 遅れた busy で通知しない"
+        Assert-Equal "$($entry.Status)|$(Get-StatusLabel $entry)" $(if ($disconnect) { 'waiting|許可要求' } else { 'waiting|許可待ち' }) "${name}: 遅れた busy で待ちを消さない"
+        Assert-Equal (Send-TestApproval $client $t0.AddSeconds(9)).Alert $false "${name}: 同じ待ちを 2 回通知しない"
+        Assert-Equal "$($entry.Unread)|$($entry.Since -eq $t0.AddSeconds(6))" 'False|True' "${name}: 既読と経過を保つ"
+        Disconnect-CodexDaemon
+        Assert-Equal "$(Get-StatusLabel $entry)|$($entry.Unread)" '許可要求|False' "${name}: 切れても、待ちのまま残す"
+        Assert-Equal (Send-TestApproval $client $t0.AddSeconds(10)).Alert $false "${name}: つなぎ直しても通知しない"
+        $late.At = Get-TestTicks $t0.AddSeconds(11)
+        Assert-Equal "$(Update-CodexState @($late) $t0.AddSeconds(12) -HoldApproval:$hold)|$($entry.Status)" 'False|busy' "${name}: 待ちのあとに進んだら、実行中に戻す"
+        Assert-True (Send-TestApproval $client $t0.AddSeconds(13)).Alert "${name}: 進んだあとの次の待ちは通知する"
+        $ask.At = Get-TestTicks $t0.AddSeconds(12)
+        $null = Update-CodexState @($ask) $t0.AddSeconds(14) -HoldApproval:$hold
+        $ask.At = Get-TestTicks $t0.AddSeconds(15)
+        $told = @((Update-CodexState @($ask) $t0.AddSeconds(16) -HoldApproval:$hold), (Send-TestApproval $client $t0.AddSeconds(17)).Alert)
+        Assert-Equal @($told | Where-Object { $_ }).Count 1 "${name}: 次の許可要求は 1 回通知する"
+    }
+}
+# 続けて届いた 2 件目の許可要求は、確かめる前に遅れた busy が届いても、知らせる
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0 -HoldApproval
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+foreach ($second in 3, 4) {
+    $ask = New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds($second)) -WaitingFor 'permission prompt'
+    $null = Update-CodexState @($ask) $t0.AddSeconds(7) -HoldApproval
+}
+$late = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(5))
+$null = Update-CodexState @($late) $t0.AddSeconds(8) -HoldApproval
+Assert-Equal "$($entry.Status)|$((Send-TestApproval $client $t0.AddSeconds(9)).Alert)" 'waiting|True' '預かっている 2 件目の許可要求を、遅れた busy で落とさない'
+# 待ちのあとに起動した busy の hook。デーモンが待ちの終わりを知らせてこないあいだは、同じ待ちが続いている
+function Send-TestStatusChanged {
+    param($Client, [datetime]$Now, [string[]]$Flags = @())
+    return Invoke-CodexMessage $Client (ConvertTo-Json -Compress -Depth 6 @{ method = 'thread/status/changed'; params = @{ threadId = 't1'; status = @{ type = 'active'; activeFlags = $Flags } } }) $Now
+}
+foreach ($flag in 'waitingOnUserInput', 'waitingOnApproval') {
+    foreach ($asked in $true, $false) {
+        foreach ($hookFirst in $true, $false) {
+            if ($asked -and $flag -ne 'waitingOnApproval') { continue }
+            $name = "${flag}（許可要求の hook: $asked、次の hook が先: $hookFirst）"
+            $script:State = @{}
+            $null = Update-CodexState @($cli) $t0 -HoldApproval
+            $entry = $script:State['codex:t1']
+            Assert-True (Send-TestDaemonStatus $client $t0.AddSeconds(6) @($flag)).Alert "${name}: 待ちを通知する"
+            $entry.Unread = $false
+            if ($asked) { $null = Update-CodexState @((New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(5)) -WaitingFor 'permission prompt')) $t0.AddSeconds(7) -HoldApproval }
+            $null = Send-TestStatusChanged $client $t0.AddSeconds(7) @($flag)
+            $busy = New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(6.4))
+            Assert-Equal "$(Update-CodexState @($busy) $t0.AddSeconds(8) -HoldApproval)|$($entry.Status)" 'False|waiting' "${name}: 待ちのあとに起動した hook でも、待ちを消さない"
+            Assert-Equal "$((Send-TestDaemonStatus $client $t0.AddSeconds(9) @($flag)).Alert)|$($entry.Unread)|$($entry.Since -eq $t0.AddSeconds(6))" 'False|False|True' "${name}: 続いている待ちを 2 回通知しない"
+            # 答えて待ちが終わり、照会の前に次の待ちが始まった
+            $busy.At = Get-TestTicks $t0.AddSeconds(10)
+            if ($hookFirst) { $null = Update-CodexState @($busy) $t0.AddSeconds(11) -HoldApproval }
+            $null = Send-TestStatusChanged $client $t0.AddSeconds(11)
+            $null = Send-TestStatusChanged $client $t0.AddSeconds(11) @($flag)
+            if (-not $hookFirst) { $null = Update-CodexState @($busy) $t0.AddSeconds(11) -HoldApproval }
+            Assert-True (Send-TestDaemonStatus $client $t0.AddSeconds(12) @($flag)).Alert "${name}: 終わったあとの次の待ちは通知する"
+            $null = Send-TestStatusChanged $client $t0.AddSeconds(13)
+            $r = Send-TestDaemonStatus $client $t0.AddSeconds(14)
+            Assert-Equal "$($r.Alert)|$($entry.Status)" 'False|busy' "${name}: 待ちが終わったら、実行中に戻す"
+        }
+    }
+}
+# 待ちが続いているうちに切れたら、最後に届いた hook の表示に戻す
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+$null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(6.4)))) $t0.AddSeconds(8)
+Disconnect-CodexDaemon
+Assert-Equal $entry.Status 'busy' '待ちのあとに起動した hook が最後なら、切れたときは実行中に戻す'
+$null = Send-TestApproval $client $t0.AddSeconds(9)
+$null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(8.5)))) $t0.AddSeconds(10)
+Assert-Equal $entry.Status 'busy' '切れているあいだに終わったかもしれないので、つなぎ直したあとの hook は当てる'
+# 前の要求の hook を読まないうちに終わって、次の許可要求が届いた
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0 -HoldApproval
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+$null = Send-TestStatusChanged $client $t0.AddSeconds(8)
+$null = Send-TestStatusChanged $client $t0.AddSeconds(8) @('waitingOnApproval')
+$null = Update-CodexState @((New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(8)) -WaitingFor 'permission prompt')) $t0.AddSeconds(9) -HoldApproval
+Assert-True (Send-TestApproval $client $t0.AddSeconds(10)).Alert '待ちが終わったあとの許可要求は、前の要求の hook を読んでいなくても通知する'
+# 待ちのあいだに busy と次の許可要求の hook が届いてから、待ちが終わった。次の許可要求は、デーモンに確かめるまで知らせない
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0 -HoldApproval
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+$ask = New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(5)) -WaitingFor 'permission prompt'
+$null = Update-CodexState @($ask) $t0.AddSeconds(7) -HoldApproval
+$null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(6.4)))) $t0.AddSeconds(8) -HoldApproval
+$ask.At = Get-TestTicks $t0.AddSeconds(8)
+$null = Update-CodexState @($ask) $t0.AddSeconds(9) -HoldApproval
+$null = Send-TestStatusChanged $client $t0.AddSeconds(9)
+Assert-Equal (Resolve-CodexHolds $t0.AddSeconds(9)) $false '確かめている途中の許可要求を、前の待ちが終わったときに知らせない'
+Assert-Equal "$((Send-TestDaemonStatus $client $t0.AddSeconds(10)).Alert)|$($entry.Status)" 'False|busy' '自動のレビューに回った許可要求なら、知らせずに実行中に戻す'
+# hook だけで出している許可要求は、デーモンの待ちと違って、次の hook で実行中に戻す
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+foreach ($second in 5, 8) { $null = Update-CodexState @((New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds($second)) -WaitingFor 'permission prompt')) $t0.AddSeconds(9) }
+Assert-Equal (Get-StatusLabel $entry) '許可要求' '確かめていない次の許可要求は、hook のとおりに出す'
+$null = Update-CodexState @((New-CodexSession 't1' 'busy' (Get-TestTicks $t0.AddSeconds(8.5)))) $t0.AddSeconds(10)
+Assert-Equal $entry.Status 'busy' 'デーモンに確かめていない許可要求は、次の hook で実行中に戻す'
+# 許可要求の hook まで届いたあとに、別のプロセスで再開した
+$script:State = @{}
+$null = Update-CodexState @($cli) $t0
+$entry = $script:State['codex:t1']
+$null = Send-TestApproval $client $t0.AddSeconds(6)
+$null = Update-CodexState @((New-CodexSession 't1' 'waiting' (Get-TestTicks $t0.AddSeconds(4)) -WaitingFor 'permission prompt')) $t0.AddSeconds(7)
+$null = Update-CodexState @($next) $t0.AddSeconds(8)
+Assert-Equal $entry.Status 'busy' '許可要求の hook が届いていても、別のプロセスで再開したら、前の待ちを残さない'
 # 許可がすぐに下りると、解けたあとに、前のモデル呼び出しと許可要求の hook が続けて届く
 $script:State = @{}
 $null = Update-CodexState @($cli) $t0
@@ -4245,7 +4429,7 @@ $r = Send-TestThreadType $client $t0.AddSeconds(4) 'systemError'
 Assert-Equal "$($r.Changed)|$($r.Alert)|$($entry.Status)|$($entry.Unread)|$($entry.Since -eq $t0.AddSeconds(4))" 'True|True|error|True|True' 'エラーで止まったことを通知する'
 Assert-Equal "$(Get-StatusLabel $entry)|$(Get-Rank $entry)|$(Get-AlertLevel @($entry))" 'エラー|0|waiting' 'エラーは待ちと同じ赤で、「エラー」と出す'
 $notice = Get-AlertNotice -Entries @($entry) -Now $t0.AddSeconds(4)
-Assert-Equal "$($notice.Title)|$($notice.Text)" 'Codex でエラーが起きました|エラー: t1' 'エラーの通知の題'
+Assert-Equal "$($notice.Title)|$($notice.Text)" 'エラー · t1|Codex' 'エラーの通知'
 Assert-Equal @(Get-CodexDaemonEntries).Count 0 '止まったセッションは、もうデーモンに尋ねない'
 $null = Clear-GroupUnread -Entries @($entry) -Group (Get-EntryGroup $entry)
 Assert-Equal $entry.Unread $true '「表示しない」から戻しても、エラーは待ちと同じく未確認のまま'
@@ -4525,7 +4709,7 @@ Assert-Equal "$($r.Alert)|$($r.Changed)|$(Get-StatusLabel $Child)" 'True|True|�
 $null = Start-TestChild
 $r = Send-TestThreads 5 $waiting
 $notice = Get-AlertNotice -Entries @($Child) -Now $t0.AddSeconds(5)
-Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)|$($Child.Unread)|$($notice.Title)|$($notice.Text)" 'True|許可待ち|True|Codex が待っています|許可待ち: t1' 'サブエージェントが本当に待っていれば、親のセッションの許可待ちとして知らせる'
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)|$($Child.Unread)|$($notice.Title)|$($notice.Text)" 'True|許可待ち|True|許可待ち · t1|Codex' 'サブエージェントが本当に待っていれば、親のセッションの許可待ちとして知らせる'
 Assert-Equal "$((Send-TestThreads 6 $waiting).Alert)|$(Resolve-CodexHolds $t0.AddSeconds(20))|$($Child.Since -eq $t0.AddSeconds(5))" 'False|False|True' '同じ待ちは、1 回だけ知らせる'
 Assert-Equal "$(Update-CodexState @((New-ChildRecord 7 @{ child = 2 })) $t0.AddSeconds(9) -HoldApproval)|$(Get-StatusLabel $Child)" 'False|許可待ち' '待っているあいだに親が進んでも、待ちを消さず、知らせ直さない'
 $r = Send-TestThreads 10
@@ -4635,7 +4819,7 @@ Assert-Equal "$(Resolve-CodexHolds $t0.AddSeconds(9))|$(Get-StatusLabel $Child)|
 $null = Start-TestChild
 $null = Send-TestThreads 5 @{ t1 = @('waitingOnUserInput') }
 $r = Send-TestThreads 6 @{ child = @('waitingOnApproval'); t1 = @('waitingOnUserInput') }
-Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)|$((Get-AlertNotice -Entries @($Child) -Now $t0.AddSeconds(6)).Text)" 'True|許可待ち|許可待ち: t1' '親が質問で待っているあいだに、サブエージェントが許可を求めたら、知らせる'
+Assert-Equal "$($r.Alert)|$(Get-StatusLabel $Child)|$((Get-AlertNotice -Entries @($Child) -Now $t0.AddSeconds(6)).Title)" 'True|許可待ち|許可待ち · t1' '親が質問で待っているあいだに、サブエージェントが許可を求めたら、知らせる'
 $null = Send-TestThreads 7 @{ t1 = @('waitingOnUserInput') }
 Assert-Equal "$(Get-StatusLabel $Child)|$($Child.Since -eq $t0.AddSeconds(5))" '質問待ち|True' 'サブエージェントの許可が済んだら、親の質問待ちに戻す'
 
@@ -4916,12 +5100,13 @@ $t1 = $t0.AddSeconds(10)
 $alert = Update-OrcaRemoteState -Sessions @((New-RemoteSession 'a:1' 'idle' 11 -Done), (New-RemoteSession 'a:2' 'idle' 20 -Done), (New-RemoteSession 'a:3' 'blocked' 30)) -EnvId $envA -EnvName 'Work Laptop' -Now $t1
 Assert-Equal "$alert|$(Get-StatusLabel $script:State[$ka1])|$($script:State[$ka1].AlertAt -eq $t1)|$(Get-StatusLabel $script:State[$ka2])" 'True|完了|True|待機' '実行中から完了になったら知らせる。変わっていない完了は、知らせない'
 $notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t1
-Assert-Equal "$($notice.Title)|$($notice.Text)|$($notice.Key)" "Claude Code が完了しました|完了: n-a:1|$ka1" 'リモートのセッションの完了の通知'
+Assert-Equal "$($notice.Title)|$($notice.Text -like 'Claude Code · *')|$($notice.Key)" "完了 · n-a:1|True|$ka1" 'リモートのセッションの完了の通知'
 $script:State[$ka1].Unread = $false
 $t2 = $t0.AddSeconds(70)
 $alert = Update-OrcaRemoteState -Sessions @((New-RemoteSession 'a:1' 'idle' 11 -Done), (New-RemoteSession 'a:2' 'idle' 25 -Done -Agent 'codex')) -EnvId $envA -EnvName 'Work Laptop' -Now $t2
 Assert-Equal "$alert|$(Get-StatusLabel $script:State[$ka1])|$(Get-StatusLabel $script:State[$ka2])|$($script:State.ContainsKey($ka3))" 'True|待機|完了|False' '実行中を見ないまま次の完了になったら（時刻が変わった）、知らせる。既読にした完了は、変わらなければ既読のまま。一覧にないものは消す'
-Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t2).Title 'Codex が完了しました' 'リモートの Codex の通知の題'
+$notice = Get-AlertNotice -Entries @($script:State.Values) -Now $t2
+Assert-Equal "$($notice.Title)|$($notice.Text -like 'Codex · *')" '完了 · n-a:2|True' 'リモートの Codex の通知'
 Assert-Equal "$(Get-SessionAgent $script:State[$ka2])|$(Get-SessionAgent $script:State[$ka1])" 'codex|claude' 'リモートのセッションのエージェントの種類'
 Assert-Equal "$(Get-AgentLabel $script:State[$ka2])|$(Get-AgentLabel $script:State[$ka1])" 'Codex|Claude' 'リモートのセッションの印は、Orca が返すエージェントの種類（agentType）で決める'
 $t3 = $t0.AddSeconds(80)
@@ -4946,7 +5131,7 @@ $null = Update-SessionState -Sessions @((New-Session 1 'waiting')) -Now $t0
 $null = Update-OrcaRemoteState -Sessions @((New-RemoteSession 'a:1' 'waiting' 1)) -EnvId $envA -EnvName 'Work Laptop' -Now $t0
 $quiet = Get-QuietKeys -Entries @($script:State.Values) -LocalMode 2 -OrcaMode 1
 Assert-Equal (@($quiet.Keys) -join ',') $ka1 'リモートのセッションは、見分ける前でも Orca のセッション（「表示するだけ」で、通知から外す）'
-Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t0 -Quiet $quiet).Text '待ち: s1' 'Orca を「表示するだけ」にしていれば、リモートのセッションを通知に載せない'
+Assert-Equal (Get-AlertNotice -Entries @($script:State.Values) -Now $t0 -Quiet $quiet).Title '待ち · s1' 'Orca を「表示するだけ」にしていれば、リモートのセッションを通知に載せない'
 Assert-Equal (Update-SessionGroups -State $script:State -Processes @()) $true 'リモートのセッションのグループも、一覧を作るときに覚える'
 Assert-Equal "$($script:State[$ka1].Group)|$($script:State['1'].Group)" 'orca|unknown' 'リモートは orca。プロセスが一覧にないセッションは unknown'
 $script:State = @{}
@@ -5586,6 +5771,23 @@ Assert-Equal "$(& $lmChoice @((New-TestLimitRow '40,70, 40,70,')) 250),$(& $lmCh
 $lmRowNote = New-TestLimitRow '40,70,a 40,70,b 60,90,n,note'
 Assert-Equal (@(432, 431, 196, 195 | ForEach-Object { & $lmChoice @($lmRowNote) $_ }) -join ',') '1True,2True,2True,1False' 'いつの値かの文は、1 段に入らなければ 2 段にする。2 段で入らなくても、5h と 7d の残り時間は省かない'
 
+Write-Host '== 縦表示の集計'
+$approvalEntry = @{ Status = 'waiting'; WaitingFor = 'approval' }
+$summaryEntries = @(
+    $approvalEntry
+    @{ Kind = 'codex'; Status = 'waiting'; WaitingFor = 'permission prompt' }
+    @{ Status = 'waiting'; WaitingFor = 'input needed' }
+    @{ Status = 'busy' }
+    @{ Status = 'idle'; Unread = $true; Ignored = $true }
+    @{ Status = 'idle'; Unread = $true }
+    @{ Status = 'shell'; Unread = $true }
+)
+$counts = Get-ActionSummary $summaryEntries
+Assert-Equal "$($counts.Approval),$($counts.Done)" '2,2' '許可待ちと未読の完了だけを別々に数える'
+foreach ($entry in $summaryEntries) { Set-EntrySeen $entry }
+$counts = Get-ActionSummary $summaryEntries
+Assert-Equal "$($counts.Approval),$($counts.Done)" '0,0' '確認済みの許可待ちと既読の完了は数えない'
+
 Write-Host '== リミット: 下端の行を描く、つなぎ込み'
 $limitPanel = New-Object System.Windows.Forms.Panel
 try {
@@ -5695,8 +5897,92 @@ try {
     $keys = @(2, 3, 22, 23, 42, 43 | ForEach-Object { [string](Get-LimitKeyAt (New-Object System.Drawing.Point(10, $_))) }) -join ','
     Assert-Equal $keys ',#limit:claude,#limit:claude,#limit:codex,#limit:codex,' 'マウスの場所から、どの行の上かを決める'
     Assert-Equal ([string](Get-LimitKeyAt (New-Object System.Drawing.Point(-1, 10)))) '' '行の外では、何も出さない'
+    foreach ($fn in 'Get-AccentColor', 'Show-CompactLimits') { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
+    $script:Vertical = $true
+    $limitPanel.Width = 273
+    Set-LimitResult -State $a -Windows @((New-TestWindow '5h' '5 時間' 6 $null), (New-TestWindow '7d' '週' 20 $null), (New-TestWindow 'Fable' 'Fable' 14 $null)) -Now $lmNow
+    $script:LimitStates = @($a, $b)
+    Update-LimitLayout -Width 273
+    Assert-Equal $limitPanel.Height 86 '縦表示はモデル別も含めて枠ごとに 1 行、上下に 3px'
+    Assert-Equal (Get-LimitKeyAt ([Drawing.Point]::new(10, 62))) '#limit:claude' 'モデル別の最終行も Claude'
+    Assert-Equal (Get-LimitKeyAt ([Drawing.Point]::new(10, 63))) '#limit:codex' '次の行から Codex'
+    Assert-True ((Get-LimitTipText $a $lmNow -Remaining).Contains('5 時間: 94%')) '残量表示では詳細も残量にする'
+    $bmp = [Drawing.Bitmap]::new(273, 86)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    try {
+        $miRemaining = @{ Checked = $false }
+        Show-LimitRows $g
+        $mid = [int](($script:LimitLayout.Left + $script:LimitLayout.LabelWidth + 273 - $script:LimitLayout.Gap - $script:LimitLayout.PercentWidth - $script:LimitLayout.TimeWidth) / 2)
+        $usedPixel = $bmp.GetPixel($mid, 13).ToArgb()
+        $miRemaining.Checked = $true
+        Show-LimitRows $g
+        Assert-True ($usedPixel -ne $bmp.GetPixel($mid, 13).ToArgb()) '6% と残量 94% でバー中央の色が変わる'
+    }
+    finally { $g.Dispose(); $bmp.Dispose() }
+    # 取れなくなったら、いつの値かを、省略されない幅の行に出す（モデル別の枠の残り時間の幅では「（10:0…」になる）
+    $a.Failures = 1
+    Update-LimitLayout -Width 273
+    $staleItems = $script:LimitLayout.Rows[0].Items
+    Assert-Equal "$($staleItems.Count)|$($staleItems[2].Segment.Label)|$($staleItems[2].Rest)|$($staleItems[3].Segment.Text -match '^（.+ 時点）\z')|$($limitPanel.Height)" '4|Fable||True|106' '縦表示では、いつの値かを、モデル別の枠の下の行に出す'
+    Assert-Equal (Get-LimitKeyAt ([Drawing.Point]::new(10, 82))) '#limit:claude' 'いつの値かの行も Claude'
+    $a.Failures = 0
+
+    # 縦の一覧の行を、待機の地色が白のときと黒（ハイコントラスト）のときに描く。描く途中の例外は、画面では握りつぶされて行が消える
+    foreach ($fn in 'Show-StatusBadge', 'Show-VerticalItem') { . ([scriptblock]::Create((Get-AndonFunctionText $fn))) }
+    $script:Palette = Get-ThemePalette -Theme 'Light'
+    $script:VerticalLine = 17; $script:VerticalPadding = 3; $script:VerticalGap = 8; $script:VerticalHot = 0
+    $boldFont = New-Object System.Drawing.Font($limitPanel.Font, [System.Drawing.FontStyle]::Bold)
+    $script:State = @{ '1' = [pscustomobject]@{ Key = '1'; Status = 'idle'; Unread = $false } }
+    $cells = @('待機', '3分', 'proj', 'proj', 'Claude' | ForEach-Object { [pscustomobject]@{ Text = $_ } })
+    $row = [pscustomobject]@{ Tag = '1'; Text = '待機'; Font = $limitPanel.Font; Selected = $false; SubItems = $cells }
+    foreach ($ground in 'White', 'Black') {
+        $lvV = [pscustomobject]@{ BackColor = [Drawing.Color]::$ground; ForeColor = [Drawing.Color]::Gray; Focused = $false; Font = $limitPanel.Font; ClientSize = [Drawing.Size]::new(273, 57) }
+        $bmp = [Drawing.Bitmap]::new(273, 57)
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $drawn = ''
+        try {
+            $g.Clear([Drawing.Color]::Magenta)
+            Show-VerticalItem -DrawArgs ([pscustomobject]@{ Item = $row; Graphics = $g; ItemIndex = 0; Bounds = [Drawing.Rectangle]::new(0, 0, 273, 57) })
+            $p = $bmp.GetPixel(1, 1)
+            $drawn = "$($p.R),$($p.G),$($p.B)"
+        }
+        catch { $drawn = $_.Exception.Message }
+        finally { $g.Dispose(); $bmp.Dispose() }
+        Assert-Equal $drawn $(if ($ground -eq 'White') { '241,241,241' } else { '0,0,0' }) "マウスを乗せた待機の行を描ける（地色が $ground）"
+    }
+    # 待ちとエラーの行は、横の一覧と同じ赤にする。確認したら薄い赤で、待機の色にはしない（D-268）
+    foreach ($theme in 'Light', 'Dark') {
+        $script:Palette = Get-ThemePalette -Theme $theme
+        $lvV = [pscustomobject]@{ BackColor = [Drawing.Color]::White; ForeColor = [Drawing.Color]::Gray; Focused = $false; Font = $limitPanel.Font; ClientSize = [Drawing.Size]::new(273, 57) }
+        foreach ($case in @(@('許可待ち', 'interactive', 'waiting', 'permission prompt'), @('質問待ち', 'interactive', 'waiting', 'input needed'), @('待ち', 'interactive', 'waiting', ''), @('エラー', 'codex', 'error', ''))) {
+            $colors = @()
+            foreach ($seen in $false, $true) {
+                $asking = [pscustomobject]@{ Key = '1'; Kind = $case[1]; Status = $case[2]; WaitingFor = $case[3]; Unread = $true; Since = $t0; Seen = $null; Ignored = $false }
+                if ($seen) { Set-EntrySeen $asking }
+                $script:State = @{ '1' = $asking }
+                foreach ($hot in -1, 0) {
+                    $script:VerticalHot = $hot
+                    $bmp = [Drawing.Bitmap]::new(273, 57)
+                    $g = [Drawing.Graphics]::FromImage($bmp)
+                    try {
+                        Show-VerticalItem -DrawArgs ([pscustomobject]@{ Item = $row; Graphics = $g; ItemIndex = 0; Bounds = [Drawing.Rectangle]::new(0, 0, 273, 57) })
+                        $p = $bmp.GetPixel(1, 1)
+                        $colors += "$($p.R),$($p.G),$($p.B)"
+                    }
+                    finally { $g.Dispose(); $bmp.Dispose() }
+                }
+            }
+            $ask = $script:Palette.Rows[0]
+            $askSeen = $script:Palette.Rows['seen']
+            $expected = (($ask.Back -join ','), ($ask.Hover -join ','), ($askSeen.Back -join ','), ($askSeen.Hover -join ',')) -join '|'
+            Assert-Equal ($colors -join '|') $expected "縦の一覧の $($case[0]) は、確認前もあとも、横の一覧と同じ赤（$theme）"
+        }
+    }
+    $boldFont.Dispose()
 }
 finally {
+    $script:Vertical = $false
+    foreach ($fn in 'Get-AccentColor', 'Show-CompactLimits', 'Show-StatusBadge', 'Show-VerticalItem') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
     $limitPanel.Dispose()
     foreach ($fn in 'ConvertTo-ThemeColor', 'Get-LimitKeyAt', 'Update-LimitLayout', 'Show-LimitRows') { Remove-Item "Function:\$fn" -ErrorAction SilentlyContinue }
     $script:LimitStates = @()

@@ -183,6 +183,21 @@ def test_font():
     assert f24.width("待") == 24 and f24.width("1") == 12
 
 
+def test_vertical_layout():
+    from screen import folder_name, summary
+    assert folder_name("C:\\src\\app\\", 100, w16) == "app"
+    assert folder_name("dev: /home/src/app", 100, w16) == "dev: app"
+    assert folder_name("C:\\", 100, w16) == "C:\\"
+    st = State()
+    rows = [{"rank": r, "label": label} for r, label in (
+        (0, "許可要求"), (0, "許可待ち"), (0, "質問待ち"), (0, "エラー"),
+        (1, "完了"), (3, "許可待ち（確認済み）"), (3, "無視（許可待ち）"))]
+    st.apply({"pending": 5, "rows": rows}, 0)
+    assert summary(st) == (2, 1)
+    st.apply({"pending": 5, "rows": rows[:4]}, 0)
+    assert summary(st) is None
+
+
 def test_screen():
     try:
         import PIL  # noqa: F401

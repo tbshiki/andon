@@ -4,9 +4,9 @@ andon は、Claude Code や Codex のセッションの状態（実行中・許�
 クリックでそのセッションのウィンドウ（VS Code や Windows Terminal など）を前面に出す、
 Windows 向けの小さなツールです。
 VS Code のほか、cmd や PowerShell で起動したセッションも一覧に出ます。
-トレイのメニューの「Codex の状態を出す」で、Codex（OpenAI の Codex CLI）のセッションも一覧に出せます。
+トレイのメニューの「Claude と Codex」→「Codex の状態を出す」で、Codex（OpenAI の Codex CLI）のセッションも一覧に出せます。
 Claude Code がなくても Codex 単独で使えます。
-「Claude と Codex のリミットを出す」で、5 時間や週のリミットの使用率も出せます。
+「利用状況」→「Claude と Codex のリミットを出す」で、5 時間や週のリミットの使用率も出せます。
 使い方と詳しいことは、GitHub の README にあります。
 https://github.com/tbshiki/andon
 

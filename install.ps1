@@ -48,12 +48,13 @@ function Get-AndonPayload {
        名前は、英数字と . _ - だけにする（古い andon は、アップデートの zip を展開する前に、項目の名前をこの形に限って確かめる）
        - install.cmd: ダブルクリックで install.ps1 を実行する入口
        - README.txt: zip を開いた人が読む、入れ方の説明
+       - andon.png: 通知の送り元に出すアイコン（andon.ico はウィンドウとショートカット用）
        - andon-codex-hook.ps1: Codex の hooks から呼ばれ、Codex のセッションの状態を書く。名前を変えない
          （利用者の ~/.codex/hooks.json に、インストール先のこのファイルのパスが書かれ、Codex はそれを信頼している）
        - andon-device-bridge.ps1: 外部デバイスへの表示のブリッジ。andon が、トレイのメニューで選ばれているあいだ動かす
        - andon-claude-hook.ps1: Claude Code の hooks から呼ばれ、会話の圧縮の前と後の時刻を書く。名前を変えない
          （利用者の Claude Code の settings.json に、インストール先のこのファイルのパスが書かれる） #>
-    return @('andon.ps1', 'install.ps1', 'install.cmd', 'README.txt', 'andon.ico', 'LICENSE', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1', 'andon-claude-hook.ps1')
+    return @('andon.ps1', 'install.ps1', 'install.cmd', 'README.txt', 'andon.ico', 'andon.png', 'LICENSE', 'andon-codex-hook.ps1', 'andon-device-bridge.ps1', 'andon-claude-hook.ps1')
 }
 
 function New-AndonPackage {

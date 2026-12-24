@@ -190,7 +190,7 @@ class App:
             ("d5", 3, "shell", "シェル実行中", "Claude", "5 行目（横長では出ない）", "C:\\Users\\you\\src\\fifth", 60),
         ]
         self.state.apply({
-            "now": now, "alert": "waiting", "pending": 1,
+            "now": now, "alert": "waiting", "pending": 2,
             "rows": [{"key": k, "rank": r, "style": s, "label": l, "agent": a, "name": n, "folder": f, "since": now - ago}
                      for (k, r, s, l, a, n, f, ago) in rows],
         }, ticks)

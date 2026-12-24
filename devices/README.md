@@ -67,6 +67,8 @@ If the text is sideways or upside down, try 0 to 3 for `ROTATION` in `devices/co
 
 Check **外部デバイスに表示する** in andon's tray menu. The list appears on the CoreS3 in a few seconds.
 
+- The header counts pending approvals (許可待ち) and unread completions (完了). If the bridge message omits pending sessions, the header shows the total pending count instead.
+- Each row shows a status icon, elapsed time, session name, agent and folder name. Remote folders keep the environment name. The screen fits four rows in landscape and five in portrait.
 - The bridge looks for Espressif USB devices (VID 303A) and asks each one to identify itself. It sends the sessions only to a device that answers (see [protocol.md](protocol.md)), so other ESP32 boards do not receive them.
 - Hold a finger on the screen to mute or unmute the sound.
 - When nothing has arrived for six seconds, the CoreS3 shows 接続待ち (waiting for a connection). The numbers at the bottom are for troubleshooting: seconds since boot (`up`), bytes received (`rx`), time taken to draw once (`draw`), whether off-screen drawing is available (`cv`), and the screen size.
@@ -89,6 +91,7 @@ Run these from the root of the repository.
 python devices\tests\test_model.py   # logic, fonts, and screen layout (if Pillow is installed)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-DeviceBridge.ps1   # the bridge (run with pwsh too)
 python devices\tools\preview.py      # draws the screens as PNG files in devices\out\
+python devices\tools\preview.py --current  # redraws the exported sessions in devices\out\current.png
 ```
 
 ## Fonts
